@@ -229,3 +229,58 @@ fn every_production_resolver_site_passes_the_configured_strategy() {
         "production code must take the strategy from config, not the default: {defaults:?}"
     );
 }
+
+/// The public resolvers are named in one production file, the helper that builds every
+/// resolver's server list from `connection_pool.dns_servers`. A second file naming them is a
+/// resolver that ignores the operator's servers.
+#[test]
+fn only_the_helper_names_the_public_resolvers() {
+    for needle in ["GOOGLE", "CLOUDFLARE"] {
+        let files: Vec<String> = production_hits(needle)
+            .into_iter()
+            .map(|(loc, _)| loc.split(':').next().unwrap().to_string())
+            .collect();
+        let mut distinct = files.clone();
+        distinct.dedup();
+        assert_eq!(
+            distinct,
+            vec!["connection_pool.rs".to_string()],
+            "{needle} is named outside the helper in connection_pool.rs: {files:?}"
+        );
+    }
+}
+
+/// Every production `build_resolver` caller takes its server list from the helper.
+#[test]
+fn every_resolver_site_takes_its_servers_from_the_helper() {
+    let sites: Vec<(String, String)> = production_hits("build_resolver(")
+        .into_iter()
+        .filter(|(_, call)| !call.contains("fn build_resolver("))
+        .collect();
+    assert_eq!(
+        sites.len(),
+        4,
+        "the production build_resolver sites changed: {sites:?}"
+    );
+    // Calls of the helper, not its definition. Each site needs a call in its own file within
+    // the 15 lines above it, so a second site in a file that already calls the helper is
+    // still judged on its own.
+    let helper_calls: Vec<(String, usize)> = production_hits("upstream_resolver_config(")
+        .into_iter()
+        .filter(|(_, call)| !call.contains("fn upstream_resolver_config("))
+        .map(|(loc, _)| {
+            let (file, line) = loc.split_once(':').unwrap();
+            (file.to_string(), line.parse().unwrap())
+        })
+        .collect();
+    for (loc, _) in &sites {
+        let (file, line) = loc.split_once(':').unwrap();
+        let line: usize = line.parse().unwrap();
+        assert!(
+            helper_calls
+                .iter()
+                .any(|(f, l)| f == file && *l <= line && line - *l <= 15),
+            "{loc} builds a resolver without upstream_resolver_config in the 15 lines above: {helper_calls:?}"
+        );
+    }
+}

@@ -23,10 +23,11 @@ Eviction runs from two places:
    keys, and once more when it finishes, so a cycle that spends its whole budget on a journal
    backlog still starts a pass within one interval. The proxy holding the consolidation lock
    makes the comparison, and a proxy that has declined an object makes it for itself on every
-   cycle. Each proxy runs one pass at a time: while a pass is in flight, the comparison is
+   cycle; `cache.eviction_lock_not_taken_passes_total` counts the passes it starts that way. Each proxy runs one pass at a time: while a pass is in flight, the comparison is
    skipped. A cycle with no journal entries or size changes to apply still checks. It reads
    the stored size at most once a minute while the cache is under the trigger and no declined
-   object is waiting for room. So an idle fleet that is over its trigger evicts without
+   object is waiting for room. A proxy that has no staged size yet, just after it starts, checks
+   again on the next cycle rather than a minute later. So an idle fleet that is over its trigger evicts without
    waiting for new traffic.
 
    **Both capacity limits use that cadence**, each on its own figure: the byte limit above and
@@ -281,8 +282,10 @@ score.
 
 When a pass collects candidates, it checks each range's `last_accessed` timestamp and skips
 ranges cached within the last 60 seconds, unless the object has passed its expiry. New ranges
-get time to gather access statistics before they compete for space.
-
+get time to gather access statistics before they compete for space. A pass that falls short
+because of the window reports those bytes as
+`cache.eviction_last_result.protected_by_admission_window_bytes`, apart from the shortfall it
+cannot explain ([Metrics reference](METRICS_REFERENCE.md)).
 ```text
 Large file download in progress:
 - Range 0-8 MiB: cached 5 seconds ago → protected (within the admission window)
@@ -320,8 +323,13 @@ off the threads that serve requests, so its time grows with the number of bucket
 reading checkpoints one at a time took a median of 56 to 78 s for 25,600 checkpoints (100
 buckets) on EFS, and at most 108 s. On FSx for OpenZFS the median was 21 s and the maximum 27 s.
 On EFS with about 1,900 checkpoints, metrics collections that read every checkpoint one at a
-time, at least once each, took 8 to 16 s. The proxy's own recomputation, at 64 reads in flight,
-has not been timed at either size.
+time, at least once each, took 8 to 16 s. A probe reading about 62,600 checkpoints 64 at a time,
+as the recomputation does, took 9.4 to 16.7 s on EFS.
+
+Each bucket the proxy has cached keeps its shard checkpoints on the cache volume, a deleted
+bucket's included, until you remove them. While the checkpoints are read, new cache fills reach
+the other proxies later, so remove a deleted bucket's checkpoints as
+[Removing one bucket's cached data](CACHING.md#removing-one-buckets-cached-data) describes.
 
 The decisions that need the staged figure share one recomputation in each proxy. The check after
 the consolidation cycle, the pass's own read before it takes the lock, the count limit and the staged

@@ -16,6 +16,10 @@ ExecStart=/usr/local/bin/s3-proxy -c /etc/s3-proxy/config.yaml
 Restart=on-failure
 RestartSec=5
 
+# Open-file limit. Each client connection, upstream connection and open cache file
+# uses a file descriptor, so keep this above server.max_connections (default 10000).
+LimitNOFILE=65535
+
 # --- Privilege model ---
 # The proxy runs as root so that it can bind ports 80 and 443. To run it as a
 # dedicated user instead, set User=s3proxy and Group=s3proxy. In proxy-only

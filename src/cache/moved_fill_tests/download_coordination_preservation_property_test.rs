@@ -792,10 +792,6 @@ impl S3ClientApi for DelayedStub {
         self.inner.get_connection_pool()
     }
 
-    fn has_endpoint_overrides(&self) -> bool {
-        self.inner.has_endpoint_overrides()
-    }
-
     async fn set_metrics_manager(
         &self,
         metrics_manager: Arc<tokio::sync::RwLock<s3_proxy::metrics::MetricsManager>>,

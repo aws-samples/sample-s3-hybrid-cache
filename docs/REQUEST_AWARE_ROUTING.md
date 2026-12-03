@@ -7,10 +7,14 @@ and also route each request by object and byte range. This page gives a configur
 says when each of the router's three uses applies.
 
 **An encrypted client hop across a fleet.** The recommended client setting points
-`HTTP_PROXY` at a proxy's TLS proxy listener (port 3129), and a client neither spreads
-requests across several addresses behind that name nor fails over between them. A router
+`HTTP_PROXY` at a proxy's TLS proxy listener (port 3129). Against proxies, several
+addresses behind that name spread most clients per lookup, where the resolver rotates and the client
+keeps its order, and the AWS CRT transfer client per connection; most clients skip a proxy that
+refuses connections;
+a hung proxy costs a connect timeout, and a restart cuts requests in flight (see
+[Fleet behind one proxy name](GETTING_STARTED.md#fleet-behind-one-proxy-name)). A router
 gives those clients one address, terminates their TLS, and re-encrypts to each proxy's TLS
-proxy listener, without a managed load balancer. The DNS alternative spreads clients across
+proxy listener, without a managed load balancer. The DNS alternative, DNS on S3's own hostnames, spreads clients across
 the fleet but sends each request in cleartext; see
 [What a cleartext hop exposes](ARCHITECTURE.md#what-a-cleartext-hop-exposes).
 
@@ -74,15 +78,15 @@ already trust: one from your own PKI, or a publicly trusted one from ACM or Let'
 Those clients then need no change. Certificate loading, rotation and ACME integration are
 HAProxy's concern, and its [documentation](https://www.haproxy.org/#docs) covers them.
 
-Only the AWS CRT transfer client verifies the router's certificate; botocore-based clients
-(`aws s3api`, `aws s3` with the classic transfer client, boto3) encrypt the hop without
-verifying it. For them the hop is not protected against an active attacker who can
+Every SDK and data library measured, except the botocore-based ones, verifies the router's certificate. Botocore-based
+clients (`aws s3api`, `aws s3` with the classic transfer client, boto3) encrypt the hop without
+verifying it, as does the HeadObject request `aws s3` sends before a CRT download. For them the hop is not protected against an active attacker who can
 impersonate the router, whatever certificate you install. See the
 [per-client table](GETTING_STARTED.md#configuring-clients-to-trust-the-certificate).
 
 A self-signed certificate is the fallback, and every client host that verifies then needs a
-copy. Install it in the system trust store. `AWS_CA_BUNDLE` applies to the S3 endpoint, not
-to the proxy connection.
+copy. Install it in the system trust store. For the proxy connection, s3fs also reads
+`AWS_CA_BUNDLE` and botocore-based clients ignore it.
 
 Whichever you use, the certificate needs a SAN that covers the address or name clients dial.
 A client that verifies rejects a certificate without one.
@@ -92,17 +96,24 @@ A sidecar needs none of this: it binds to loopback, so there is no client TLS to
 ### Why a central router needs a virtual address
 
 With the DNS alternative, clients resolve the S3 hostname to several proxy addresses, and S3
-clients built on the AWS Common Runtime (the AWS CLI v2 and current SDKs) spread requests
-across the returned addresses and retry a different one when a connection fails.
+clients built on the AWS Common Runtime (the AWS CLI v2's CRT transfer client and the CRT-based SDK
+clients) spread requests across the returned addresses and retry a different one when a connection
+fails. The other SDKs connect per lookup.
 [Comparing the fleet routing options](GETTING_STARTED.md#comparing-the-fleet-routing-options)
 sets this against a Layer 4 load balancer.
 
-**`HTTP_PROXY` gets none of that.** The variable takes one URL. The client resolves its host
-once per connection, and neither spreads across several A records nor retries a sibling
-address on failure. Publishing several addresses for a central router therefore adds no
-failover: the CRT's multi-value handling applies to the destination it signs for, not to the
-`HTTP_PROXY` host. A central router needs one address that survives the loss of an HAProxy
-instance.
+**`HTTP_PROXY` takes one URL, and what a client does with several A records for its host
+depends on the client.** These behaviors were measured against proxies, not against an
+HAProxy router. With proxies refusing connections, most clients tried
+the next address from the same lookup, and the CRT retried on another cached address. A hung
+address cost each affected connection its client's connect timeout first: about 61 s for botocore
+clients, about 130 s for curl and .NET, 10 s for Go and Java 1.x, 3 s for the CRT, 2 s for the
+Java 2.x Apache client and 1 s or less for C++ and JavaScript. The Rust SDK and two Java 2.x HTTP
+clients try no second address. So several addresses for a central router should
+give failover for a router that refuses connections, which the client does without help; that
+was not measured on a router. A central
+router still needs one address that survives the loss of an HAProxy instance, because that
+failover needs no client behavior and no connect timeout.
 
 ### High availability
 
@@ -294,6 +305,15 @@ forwarded. It rides out a transient connection failure without replaying anythin
 `response-timeout`, `503` and so on) let a retry fire after the body has started moving, and
 HAProxy cannot replay a request body it has already streamed. A large `PUT` or `UploadPart`
 then fails instead of being retried.
+
+### Idle connections to the proxies
+
+Each proxy closes a keep-alive connection that sends no request within
+`server.header_read_timeout` (75 seconds by default), and HAProxy then removes the connection
+from its pool. `timeout server` does not apply to idle pooled connections, so leave it at the
+value above. If HAProxy sends a request on a connection as the proxy closes it, HAProxy closes
+the client's connection without a response, or answers `502` when it was still sending a
+request body. The AWS CLI and the AWS SDKs retry both.
 
 ### Deploying a sidecar
 

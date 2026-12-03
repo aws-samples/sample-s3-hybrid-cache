@@ -24,6 +24,8 @@ mod cache_match_patterns_behavior_test;
 mod common_harness_compiles;
 #[path = "compression_batch_size_config_test.rs"]
 mod compression_batch_size_config_test;
+#[path = "config_compat_test.rs"]
+mod config_compat_test;
 #[path = "dependency_advisories_bug_condition_test.rs"]
 mod dependency_advisories_bug_condition_test;
 #[path = "rules_reload_off_request_path_test.rs"]

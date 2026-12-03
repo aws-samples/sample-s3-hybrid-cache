@@ -389,10 +389,6 @@ impl S3ClientApi for OriginS3 {
         self.delegate.get_connection_pool()
     }
 
-    fn has_endpoint_overrides(&self) -> bool {
-        false
-    }
-
     async fn set_metrics_manager(
         &self,
         _metrics_manager: Arc<tokio::sync::RwLock<crate::metrics::MetricsManager>>,

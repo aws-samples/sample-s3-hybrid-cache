@@ -5,7 +5,7 @@ security model the software assumes, the risks that model leaves with you, and t
 yourself against this repository.
 
 
-**Applies to release 3.0.7. Last reviewed 2026-11-25.**
+**Applies to release 3.0.8. Last reviewed 2026-12-03.**
 
 Confirm the release you are reading with `grep '^version' Cargo.toml`. If it does not match the release
 named above, this document was written against a different release than the code in front of you.
@@ -172,10 +172,11 @@ the hop stays on loopback. Port 80 across a network, including DNS routing of S3
 proxies, suits only a network segment that is secure and where cleartext is acceptable.
 [What a cleartext hop exposes](docs/ARCHITECTURE.md#what-a-cleartext-hop-exposes) has a per-hop table showing which hops are cleartext under each deployment pattern.
 
-The TLS proxy listener protects against passive observation for every client, but only the AWS CRT
-transfer client verifies the proxy's certificate. botocore-based clients (`aws s3api`, `aws s3` with
-the classic transfer client, boto3) do not, so an attacker who can impersonate the proxy is not
-stopped by TLS on that hop. See the
+The TLS proxy listener protects against passive observation for every client. Every SDK and data
+library measured, except the botocore-based ones, verifies the proxy's certificate. Botocore-based clients
+(`aws s3api`, `aws s3` with the classic transfer client, boto3) do not, and neither does the HeadObject
+request `aws s3` sends before a CRT download. TLS on that hop then does not stop an attacker who
+can impersonate the proxy. See the
 [per-client table](docs/GETTING_STARTED.md#configuring-clients-to-trust-the-certificate).
 
 ### 6. The example configuration publishes the monitoring listeners on all interfaces
@@ -469,7 +470,8 @@ cargo fmt --check
 
 **The `unsafe` inventory.** Small. Every block is an operating-system call (privilege and
 process-liveness checks, a socket option, the file-creation mask, file-system and process-memory
-statistics) or the standard uninitialized-read-buffer idiom. None takes untrusted input.
+statistics, and reading the host's interface addresses) or the standard uninitialized-read-buffer
+idiom. None takes untrusted input.
 
 ```bash
 grep -rn 'unsafe {'    src/ --include='*.rs'   # count and read each
@@ -552,8 +554,8 @@ silence on a file is not evidence that the file was reviewed.
 | An attacker who can write to the cache volume: tampered data, metadata or stored response headers, file paths named in cached metadata, or oversized files (CWE-20, CWE-22, CWE-73, CWE-400) | Outside the model: position 2 and risk 2. The proxy acts on what the cache volume holds, including the file paths and sizes its metadata records, without authenticating it | The proxy does not authenticate what the volume holds, including the file paths and sizes its metadata records. Exclusive file creation in `src/disk_cache.rs` covers only the files the proxy creates | None | Restrict the cache volume to the proxies. The proxy acts on the file paths cached metadata names, with its own file permissions. Give it write access to only the cache, log and state directories, as the systemd sandbox under [Deployment hardening](#deployment-hardening) does |
 | Path traversal through object keys, bucket names or upload IDs (CWE-22) | Mitigated: every cache path built from a request stays under `cache_dir`. A path read from cached metadata falls under the row above | `parse_cache_key` and `get_sharded_path` in `src/disk_cache.rs`; `mpu_upload_dir` hashes an upload ID before it names a directory | None | Nothing beyond risk 2 |
 | A presigned URL stays usable after it expires, and signatures are not verified (CWE-613, CWE-347) | Accepted: risk 4. An expired SigV4 URL is refused before any cache lookup | `parse_presigned_url` and `PresignedUrlInfo::is_expired` in `src/presigned_url.rs`, called from `HttpProxy::handle_get_head_request` | [`cache.get_ttl` and `cache.head_ttl`](docs/CONFIGURATION.md#time-to-live-ttl-configuration) | Set both to `"0s"` for prefixes read through presigned URLs |
-| Upstream DNS goes to public resolvers, `/etc/hosts` is ignored, and `connection_pool.dns_servers` is not used on every path (CWE-319) | Disclosed: Upstream DNS under [Deployment hardening](#deployment-hardening) | `src/connection_pool.rs` builds the resolver that uses `dns_servers`; the paths Upstream DNS lists build their own | [`connection_pool.dns_servers`](docs/CONFIGURATION.md#dns-server-configuration) | Point it at resolvers you control that do not resolve S3's hostnames to the proxy |
-| Resource exhaustion by a client that can reach a listener (CWE-400, CWE-770) | Accepted under position 1: the proxy is not hardened against a hostile client that can reach its listeners. It enforces no connection cap, and some per-client state that a listener holds is not bounded. It does bound each wait on the origin during an upload, and S3's buffered answer to a write | The request limit in `HttpProxy::handle_request`; the buffered-byte ledger in `src/inflight_ledger.rs` | [`server.max_concurrent_requests`](docs/CONFIGURATION.md#max-concurrent-requests) and [`server.max_inflight_buffer_bytes`](docs/CONFIGURATION.md#in-flight-memory-ceiling) | Restrict who can reach the listeners. Limit connections at a load balancer, a firewall or the host ([Listening surface](#listening-surface)). `server.request_timeout` ([`request_timeout` is not enforced](docs/CONFIGURATION.md#request_timeout-is-not-enforced)) and `connection_pool.max_connections_per_ip` ([Configuration methods](docs/CONFIGURATION.md#configuration-methods)) are accepted and have no effect, so neither bounds a client |
+| Upstream DNS goes to public resolvers by default, over unencrypted DNS, and `/etc/hosts` is ignored (CWE-319) | Disclosed: Upstream DNS under [Deployment hardening](#deployment-hardening) | `upstream_resolver_config` in `src/connection_pool.rs` builds every resolver from `dns_servers` | [`connection_pool.dns_servers`](docs/CONFIGURATION.md#dns-server-configuration) | Point it at resolvers you control that do not resolve S3's hostnames to the proxy |
+| Resource exhaustion by a client that can reach a listener (CWE-400, CWE-770) | Partly mitigated under position 1: the data-plane listeners cap open connections and close a connection that sends no complete request head within a timeout, and a cap per client address is on by default (2,500). The proxy is not hardened against a hostile client that can reach its listeners, and some per-client state that a listener holds is not bounded. It does bound each wait on the origin during an upload, and S3's buffered answer to a write | `ConnectionLimiter` in `src/accept_policy.rs`; the request limit in `HttpProxy::handle_request`; the buffered-byte ledger in `src/inflight_ledger.rs` | [`server.max_connections`, `server.max_connections_per_source_ip` and `server.header_read_timeout`](docs/CONFIGURATION.md#connection-limits), [`server.max_concurrent_requests`](docs/CONFIGURATION.md#max-concurrent-requests) and [`server.max_inflight_buffer_bytes`](docs/CONFIGURATION.md#in-flight-memory-ceiling) | Restrict who can reach the listeners. Set `max_connections_per_source_ip` to `0` where many clients share one address, as behind a load balancer that does not preserve client addresses, and limit connections per client at the load balancer, a firewall or the host ([Listening surface](#listening-surface)). `server.request_timeout` ([`request_timeout` is not enforced](docs/CONFIGURATION.md#request_timeout-is-not-enforced)) and `connection_pool.max_connections_per_ip` ([Configuration methods](docs/CONFIGURATION.md#configuration-methods)) are accepted and have no effect, so neither bounds a client |
 | Uploads to the origin have no overall deadline (CWE-400) | Mitigated: each wait on the origin is bounded, and an upload that keeps moving is never cut off | The upstream write path in `src/signed_request_proxy.rs` | [`connection_pool.connection_timeout` and `connection_pool.upstream_write_idle_timeout`](docs/CONFIGURATION.md#upstream-write-timeout) | Nothing beyond the settings |
 | Insecure defaults: no destination policy until an allowlist is set, cached objects served without authorization within the TTL, data-plane listeners on all interfaces (CWE-1188) | By design, with each default stated: the HTTP forwarding paths are unchecked without an allowlist (risk 8), hits within `cache.get_ttl` skip S3 (risk 1), and the data-plane listeners accept on all interfaces ([Listening surface](#listening-surface)) | `src/config.rs` holds the defaults ([Configuration reference](docs/CONFIGURATION.md)) | `server.tls.connect_allowlist`, [`cache.get_ttl`](docs/CONFIGURATION.md#time-to-live-ttl-configuration) | Set the allowlist, set TTLs to `"0s"` where S3 must authorize every read, and restrict who can reach the ports |
 | A request that loops back through the proxy on the HTTP paths (CWE-400) | Detected, with the exceptions in [Request loops](docs/ERROR_HANDLING.md#9-request-loops-via-and-508-loop-detected) | `HttpProxy::loop_rejection` in `src/http_proxy.rs` and `via_loop_detected` in `src/signed_request_proxy.rs` | None | Make sure the names clients send resolve to the origin, not to the proxies |
@@ -643,9 +645,9 @@ everything else read-only, and a missing path fails at write time rather than at
 
 **Upstream DNS.** By default the proxy resolves origin hostnames through the Google and Cloudflare
 public resolvers over unencrypted DNS and never reads `/etc/hosts`; `connection_pool.dns_servers`
-replaces them for upstream requests through the connection pool. The HTTPS passthrough on port 443,
+replaces them for every upstream lookup: the connection pool, the HTTPS passthrough on port 443,
 CONNECT tunnels through the TLS proxy listener, and destination-policy lookups on the HTTP forwarding
-path always use the public resolvers. The proxy never reads `/etc/hosts` because an on-host
+path. The proxy never reads `/etc/hosts` because an on-host
 deployment uses it to send S3 traffic to the proxy itself. Set `connection_pool.dns_servers` to
 resolvers you control that do not resolve S3 hostnames to the proxy. See [Configuration reference](docs/CONFIGURATION.md).
 
@@ -704,8 +706,9 @@ The 9090 metrics default applies whenever a configuration file is given. With no
 the metrics endpoint defaults to 8080, the health check's port, and only one of the two starts, so
 run the proxy with a configuration file.
 
-The data-plane listeners do not limit the number of open connections, per client or in total. Limit
-connections at a load balancer, a firewall, or the host.
+The data-plane listeners limit open connections in total (`server.max_connections`, 10,000 by
+default) and per client address (`server.max_connections_per_source_ip`, 2,500 by default). Limit
+connections per client at a load balancer, a firewall, or the host as well.
 
 ## Where verification happens
 

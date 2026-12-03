@@ -4,10 +4,11 @@
 //! This module handles Layer 3/4 transparent TCP tunneling without TLS termination,
 //! preserving end-to-end TLS encryption and certificate validation.
 
+use crate::accept_policy::ConnectionLimiter;
 use crate::connection_pool::EndpointOverrides;
 use crate::destination_policy::{DestinationPolicy, OwnAddresses};
 use crate::{ProxyError, Result};
-use hickory_resolver::config::ResolverConfig;
+
 use hickory_resolver::TokioResolver;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -29,28 +30,25 @@ pub struct TcpProxy {
     destination_policy: Arc<DestinationPolicy>,
     /// Addresses a tunnel is never relayed to, because they lead back to a proxy.
     own_addresses: Arc<OwnAddresses>,
+    /// The data-plane connection caps, shared with the other listeners through
+    /// [`Self::with_connection_limiter`]. Unlimited until then.
+    connection_limiter: Arc<ConnectionLimiter>,
 }
 
 impl TcpProxy {
-    /// Create a new TCP proxy instance with an external DNS resolver that uses the
-    /// configured address-family strategy for upstream lookups.
+    /// Create a new TCP proxy instance with an external DNS resolver that asks
+    /// `dns_servers` (the public resolvers when empty) and uses the configured
+    /// address-family strategy for upstream lookups.
     pub fn new_with_dns_ip_strategy(
         listen_addr: SocketAddr,
         overrides: EndpointOverrides,
         destination_policy: Arc<DestinationPolicy>,
         dns_ip_strategy: crate::config::DnsIpStrategy,
+        dns_servers: &[String],
         own_addresses: Arc<OwnAddresses>,
     ) -> Self {
-        use hickory_resolver::config::{CLOUDFLARE, GOOGLE};
         // Use external DNS servers to bypass /etc/hosts (same as connection pool)
-        let mut config = ResolverConfig::default();
-        for ns in GOOGLE.udp_and_tcp() {
-            config.add_name_server(ns);
-        }
-        for ns in CLOUDFLARE.udp_and_tcp() {
-            config.add_name_server(ns);
-        }
-
+        let config = crate::connection_pool::upstream_resolver_config(dns_servers);
         let resolver = crate::connection_pool::build_resolver(config, dns_ip_strategy)
             .expect("Failed to build DNS resolver");
 
@@ -68,7 +66,14 @@ impl TcpProxy {
             overrides,
             destination_policy,
             own_addresses,
+            connection_limiter: Arc::new(ConnectionLimiter::unlimited()),
         }
+    }
+
+    /// Count this listener's connections against `limiter`.
+    pub fn with_connection_limiter(mut self, limiter: Arc<ConnectionLimiter>) -> Self {
+        self.connection_limiter = limiter;
+        self
     }
 
     /// Start the TCP proxy server
@@ -83,6 +88,18 @@ impl TcpProxy {
                         Ok((client_stream, client_addr)) => {
                             debug!("TCP connection from {}", client_addr);
 
+                            // Closed with no response: the bytes are the client's own TLS, so
+                            // there is nothing the passthrough could answer in.
+                            let connection_permit =
+                                match self.connection_limiter.try_acquire(client_addr.ip()) {
+                                    Ok(permit) => permit,
+                                    Err(reason) => {
+                                        self.connection_limiter.record_refusal(reason, client_addr);
+                                        drop(client_stream);
+                                        continue;
+                                    }
+                                };
+
                             // Set socket options for better performance and reliability
                             if let Err(e) = Self::configure_socket(&client_stream) {
                                 warn!(
@@ -96,6 +113,7 @@ impl TcpProxy {
                             let policy = self.destination_policy.clone();
                             let own_addresses = Arc::clone(&self.own_addresses);
                             tokio::spawn(async move {
+                                let _connection_permit = connection_permit;
                                 if let Err(e) =
                                     Self::handle_connection(client_stream, client_addr, resolver, overrides, policy, own_addresses).await
                                 {
@@ -1094,7 +1112,7 @@ mod address_order_tests {
         let carve_out: HashSet<IpAddr> = carved_out.iter().map(|a| a.parse().unwrap()).collect();
         let policy = Arc::new(DestinationPolicy::new(port, None, carve_out));
         let resolver = crate::connection_pool::build_resolver(
-            ResolverConfig::default(),
+            hickory_resolver::config::ResolverConfig::default(),
             crate::config::DnsIpStrategy::Ipv6AndIpv4,
         )
         .unwrap();

@@ -29,6 +29,54 @@ pub fn build_resolver(
         .build()
 }
 
+/// The server list behind every upstream name lookup the proxy makes: the connection pool, the
+/// HTTP-path destination policy, `CONNECT` and the port-443 SNI passthrough.
+///
+/// `dns_servers` entries that parse as IP addresses are used, on port 53. An empty list means
+/// the Google and Cloudflare public resolvers. An entry that does not parse is skipped with a
+/// warning; `Config` validation refuses a non-empty list in which no entry parses.
+///
+/// OTLP metrics export is the one lookup this does not cover: `reqwest` resolves the collector
+/// name through the system resolver (`getaddrinfo`, `/etc/hosts` and `/etc/resolv.conf`).
+pub(crate) fn upstream_resolver_config(dns_servers: &[String]) -> ResolverConfig {
+    upstream_resolver_config_on(dns_servers, None)
+}
+/// [`upstream_resolver_config`] with every configured server's connections moved to `port`,
+/// so a test can point the resolver at a local stub.
+#[cfg(test)]
+pub(crate) fn upstream_resolver_config_on_port(
+    dns_servers: &[String],
+    port: u16,
+) -> ResolverConfig {
+    upstream_resolver_config_on(dns_servers, Some(port))
+}
+fn upstream_resolver_config_on(dns_servers: &[String], port: Option<u16>) -> ResolverConfig {
+    use hickory_resolver::config::{NameServerConfig, CLOUDFLARE, GOOGLE};
+    let mut resolver_config = ResolverConfig::default();
+    if dns_servers.is_empty() {
+        for ns in GOOGLE.udp_and_tcp().chain(CLOUDFLARE.udp_and_tcp()) {
+            resolver_config.add_name_server(ns);
+        }
+        return resolver_config;
+    }
+    for dns_server in dns_servers {
+        match dns_server.parse::<std::net::IpAddr>() {
+            Ok(ip) => {
+                let mut ns_config = NameServerConfig::udp_and_tcp(ip);
+                if let Some(port) = port {
+                    for connection in ns_config.connections.iter_mut() {
+                        connection.port = port;
+                    }
+                }
+                resolver_config.add_name_server(ns_config);
+            }
+            Err(e) => {
+                warn!("Invalid DNS server address '{}': {}", dns_server, e);
+            }
+        }
+    }
+    resolver_config
+}
 /// The resolver options `build_resolver` uses.
 pub fn resolver_options(strategy: crate::config::DnsIpStrategy) -> ResolverOpts {
     let mut opts = ResolverOpts::default();
@@ -755,6 +803,8 @@ pub struct ConnectionPoolManager {
     dns_refresh_count: u64,
     /// Parsed endpoint overrides (exact + suffix) for PrivateLink etc.
     overrides: EndpointOverrides,
+    /// `connection_pool.endpoint_overrides_tls12_only`: offer override-matched hosts TLS 1.2 only.
+    endpoint_overrides_tls12_only: bool,
     /// Per-endpoint IP distributors for round-robin request distribution
     pub ip_distributors: HashMap<String, IpDistributor>,
     /// Resolved IPs per endpoint (for DNS refresh tracking)
@@ -768,29 +818,10 @@ pub struct ConnectionPoolManager {
 impl ConnectionPoolManager {
     /// Create a new connection pool manager with configuration
     pub fn new_with_config(config: crate::config::ConnectionPoolConfig) -> Result<Self> {
-        use hickory_resolver::config::{NameServerConfig, CLOUDFLARE, GOOGLE};
-        let mut resolver_config = ResolverConfig::default();
-
+        let resolver_config = upstream_resolver_config(&config.dns_servers);
         if config.dns_servers.is_empty() {
-            for ns in GOOGLE.udp_and_tcp() {
-                resolver_config.add_name_server(ns);
-            }
-            for ns in CLOUDFLARE.udp_and_tcp() {
-                resolver_config.add_name_server(ns);
-            }
             info!("DNS resolver initialized with default servers: Google DNS + Cloudflare DNS (bypassing /etc/hosts)");
         } else {
-            for dns_server in &config.dns_servers {
-                match dns_server.parse::<std::net::IpAddr>() {
-                    Ok(ip) => {
-                        let ns_config = NameServerConfig::udp_and_tcp(ip);
-                        resolver_config.add_name_server(ns_config);
-                    }
-                    Err(e) => {
-                        warn!("Invalid DNS server address '{}': {}", dns_server, e);
-                    }
-                }
-            }
             info!(
                 "DNS resolver initialized with custom servers: {:?} (bypassing /etc/hosts)",
                 config.dns_servers
@@ -829,6 +860,7 @@ impl ConnectionPoolManager {
             default_dns_refresh_interval: config.dns_refresh_interval,
             dns_refresh_count: 0,
             overrides,
+            endpoint_overrides_tls12_only: config.endpoint_overrides_tls12_only,
             ip_distributors,
             resolved_ips: HashMap::new(),
             last_dns_refresh: HashMap::new(),
@@ -851,6 +883,11 @@ impl ConnectionPoolManager {
         Arc::clone(&self.lookup)
     }
 
+    /// Whether override-matched hosts are limited to TLS 1.2
+    /// (`connection_pool.endpoint_overrides_tls12_only`).
+    pub(crate) fn endpoint_overrides_tls12_only(&self) -> bool {
+        self.endpoint_overrides_tls12_only
+    }
     /// Look up an endpoint override — exact match first, then longest-suffix match.
     /// Returns the IPs if found, None otherwise.
     pub fn resolve_override(&self, endpoint: &str) -> Option<&Vec<IpAddr>> {
@@ -2873,5 +2910,144 @@ mod tests {
                 "draw {draw}: suffix-only IPs must map to the smallest registered host"
             );
         }
+    }
+}
+
+/// The resolver every upstream lookup uses asks `connection_pool.dns_servers`, shown against a
+/// local UDP stub that answers two names and counts the queries it receives.
+#[cfg(test)]
+mod upstream_resolver_stub_tests {
+    use super::*;
+    use crate::destination_policy::{DestinationPolicy, RejectionReason};
+    use std::collections::HashSet;
+    use std::net::Ipv4Addr;
+    use std::sync::atomic::AtomicUsize;
+    const PUBLIC_NAME: &str = "s3.stub.test";
+    const PUBLIC_ANSWER: Ipv4Addr = Ipv4Addr::new(52, 218, 0, 1);
+    const PRIVATE_NAME: &str = "private.stub.test";
+    const PRIVATE_ANSWER: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 5);
+    /// The question name of a DNS query as `a.b.c`, and the byte offset just past the question.
+    fn question(packet: &[u8]) -> Option<(String, usize, u16)> {
+        let mut at = 12;
+        let mut labels = Vec::new();
+        loop {
+            let len = *packet.get(at)? as usize;
+            at += 1;
+            if len == 0 {
+                break;
+            }
+            labels.push(String::from_utf8_lossy(packet.get(at..at + len)?).to_string());
+            at += len;
+        }
+        let qtype = u16::from_be_bytes([*packet.get(at)?, *packet.get(at + 1)?]);
+        Some((labels.join("."), at + 4, qtype))
+    }
+    /// A UDP DNS stub on 127.0.0.1 answering `A` queries for the two names (NODATA for
+    /// anything else). Returns its port and the number of queries it has received.
+    async fn start_stub() -> (u16, Arc<AtomicUsize>) {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let queries = Arc::new(AtomicUsize::new(0));
+        let counter = queries.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let Ok((n, from)) = socket.recv_from(&mut buf).await else {
+                    return;
+                };
+                counter.fetch_add(1, Ordering::SeqCst);
+                let packet = &buf[..n];
+                let Some((name, end, qtype)) = question(packet) else {
+                    continue;
+                };
+                let answer = match (name.as_str(), qtype) {
+                    (PUBLIC_NAME, 1) => Some(PUBLIC_ANSWER),
+                    (PRIVATE_NAME, 1) => Some(PRIVATE_ANSWER),
+                    _ => None,
+                };
+                let mut reply = Vec::new();
+                reply.extend_from_slice(&packet[0..2]);
+                reply.extend_from_slice(&[0x81, 0x80, 0, 1, 0, answer.is_some() as u8, 0, 0, 0, 0]);
+                reply.extend_from_slice(&packet[12..end]);
+                if let Some(ip) = answer {
+                    reply.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+                    reply.extend_from_slice(&ip.octets());
+                }
+                let _ = socket.send_to(&reply, from).await;
+            }
+        });
+        (port, queries)
+    }
+    fn resolver_for(port: u16) -> hickory_resolver::TokioResolver {
+        build_resolver(
+            upstream_resolver_config_on_port(&["127.0.0.1".to_string()], port),
+            crate::config::DnsIpStrategy::Ipv4Only,
+        )
+        .expect("resolver builds")
+    }
+    #[test]
+    fn an_empty_list_means_the_public_resolvers_and_a_list_replaces_them() {
+        assert_eq!(upstream_resolver_config(&[]).name_servers().len(), 8);
+        let one = upstream_resolver_config(&["10.0.0.2".to_string()]);
+        assert_eq!(one.name_servers().len(), 1);
+        assert_eq!(
+            one.name_servers()[0].ip,
+            "10.0.0.2".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(
+            upstream_resolver_config(&["bogus".to_string(), "10.0.0.3".to_string()])
+                .name_servers()
+                .len(),
+            1
+        );
+    }
+    /// The destination policy's lookups reach the configured server and its answers are
+    /// classified: the public answer is allowed, the private one refused.
+    #[tokio::test]
+    async fn the_policy_resolver_asks_the_configured_server() {
+        let (port, queries) = start_stub().await;
+        let resolver = resolver_for(port);
+        let policy = DestinationPolicy::new(80, None, HashSet::new());
+        let allowed = tokio::time::timeout(
+            Duration::from_secs(10),
+            policy.check(PUBLIC_NAME, 80, &resolver),
+        )
+        .await
+        .expect("lookup finishes");
+        assert_eq!(allowed.unwrap(), vec![std::net::IpAddr::V4(PUBLIC_ANSWER)]);
+        assert!(queries.load(Ordering::SeqCst) >= 1, "the stub saw no query");
+        let refused = policy.check(PRIVATE_NAME, 80, &resolver).await;
+        assert!(
+            matches!(refused, Err(RejectionReason::IpRangeBlocked { .. })),
+            "{refused:?}"
+        );
+    }
+    /// A name in `endpoint_overrides` is answered from the map: the resolver, which points at
+    /// a port nothing listens on, is never consulted, and the override address is still
+    /// classified.
+    #[tokio::test]
+    async fn an_overridden_name_never_reaches_dns() {
+        let resolver = resolver_for(9);
+        let mut raw = HashMap::new();
+        raw.insert("s3.override.test".to_string(), vec!["10.0.0.7".to_string()]);
+        raw.insert(
+            "bad.override.test".to_string(),
+            vec!["169.254.169.254".to_string()],
+        );
+        let carve_out: HashSet<std::net::IpAddr> = ["10.0.0.7".parse().unwrap()].into();
+        let policy = DestinationPolicy::new(80, None, carve_out)
+            .with_endpoint_overrides(EndpointOverrides::from_config(&raw));
+        let started = Instant::now();
+        let allowed = policy.check("s3.override.test", 80, &resolver).await;
+        assert_eq!(
+            allowed.unwrap(),
+            vec!["10.0.0.7".parse::<std::net::IpAddr>().unwrap()]
+        );
+        assert!(started.elapsed() < Duration::from_secs(2), "waited on DNS");
+        let refused = policy.check("bad.override.test", 80, &resolver).await;
+        assert!(
+            matches!(refused, Err(RejectionReason::IpRangeBlocked { .. })),
+            "{refused:?}"
+        );
     }
 }

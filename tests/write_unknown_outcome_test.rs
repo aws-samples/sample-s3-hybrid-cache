@@ -432,16 +432,18 @@ async fn a_complete_with_no_answer_invalidates_the_cached_copy() {
     assert_next_get_reaches_the_origin(&p, cached, "CompleteMultipartUpload").await;
 }
 
-/// A chunked 200 cut at a chunk boundary is a failure the client is told about, and the
-/// request was sent in full, so the key's cached copy is dropped as for any unknown outcome.
+/// A completion's `200` is passed to the client as it arrives, so a chunked body cut at a
+/// chunk boundary reaches the client as that head and then a body that ends in an error
+/// (`write_response_passthrough_test`). The request was sent in full and S3 answered
+/// `200`, so the key's cached copy is dropped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_complete_answered_by_a_cut_chunked_body_is_a_502_and_invalidates_the_cached_copy() {
+async fn a_complete_answered_by_a_cut_chunked_body_keeps_its_200_and_invalidates_the_cached_copy() {
     let (p, cached) = cached_proxy().await;
     let cut = [("x-fixture-cut-chunked", "1")];
     let body = b"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"0123456789abcdef0123456789abcdef\"</ETag></Part></CompleteMultipartUpload>".to_vec();
     let uri = format!("{KEY}?uploadId=upload-1");
     let (status, _, _) = send(&p, "POST", &uri, &cut, body).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(status, StatusCode::OK);
     assert_next_get_reaches_the_origin(
         &p,
         cached,

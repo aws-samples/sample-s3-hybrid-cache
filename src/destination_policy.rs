@@ -174,6 +174,9 @@ pub struct DestinationPolicy {
     /// Set of IPs from `endpoint_overrides` that are allowed even if they fall
     /// in prohibited ranges (e.g., PrivateLink ENIs in 10.x.x.x).
     endpoint_override_ips: HashSet<IpAddr>,
+    /// The `endpoint_overrides` map itself. A name listed here is answered from it, never
+    /// from DNS, and its addresses are classified like any resolved answer.
+    endpoint_overrides: crate::connection_pool::EndpointOverrides,
 }
 
 impl DestinationPolicy {
@@ -195,7 +198,19 @@ impl DestinationPolicy {
             allowed_port,
             connect_allowlist,
             endpoint_override_ips,
+            endpoint_overrides: crate::connection_pool::EndpointOverrides::from_config(
+                &std::collections::HashMap::new(),
+            ),
         }
+    }
+    /// Answer names listed in `endpoint_overrides` from the map instead of DNS in
+    /// [`Self::check`], as the connection pool and the SNI passthrough already do.
+    pub fn with_endpoint_overrides(
+        mut self,
+        endpoint_overrides: crate::connection_pool::EndpointOverrides,
+    ) -> Self {
+        self.endpoint_overrides = endpoint_overrides;
+        self
     }
 
     /// Returns the allowed port for this policy.
@@ -208,7 +223,8 @@ impl DestinationPolicy {
     /// Decision flow:
     /// 1. Reject if port != allowed_port → `PortNotAllowed`
     /// 2. If allowlist configured and hostname doesn't match → `AllowlistMiss`
-    /// 3. Resolve hostname via DNS
+    /// 3. Take the addresses from `endpoint_overrides` when the name is listed there,
+    ///    otherwise resolve the hostname via DNS
     /// 4. Classify each resolved IP as prohibited or allowed
     /// 5. If ALL IPs are prohibited AND none in endpoint_override_ips → `IpRangeBlocked`
     /// 6. Otherwise → return the non-prohibited IPs (plus any override-allowed IPs)
@@ -238,6 +254,11 @@ impl DestinationPolicy {
             }
         }
 
+        // 3. A name in endpoint_overrides never reaches DNS, so an overridden name that public
+        // DNS cannot resolve (or that no configured resolver answers) is still reachable.
+        if let Some(override_ips) = self.endpoint_overrides.resolve(host) {
+            return self.classify_ips(host, override_ips);
+        }
         // 3. DNS resolution
         let resolved_ips: Vec<IpAddr> = match resolver.lookup_ip(host).await {
             Ok(lookup) => lookup.iter().collect(),
@@ -758,46 +779,14 @@ fn open_ipv6_socket(kind: libc::c_int) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Every IPv4 and IPv6 address `getifaddrs` lists.
+/// Every IPv4 and IPv6 address `getifaddrs` lists, read by `if-addrs`. Its `link-local` feature
+/// keeps the `fe80::` addresses it otherwise drops.
 #[cfg(unix)]
 fn getifaddrs_addresses() -> std::io::Result<HashSet<IpAddr>> {
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: `getifaddrs` writes the head of a list it allocates, freed below.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let mut addresses = HashSet::new();
-    let mut node = head;
-    // SAFETY: `node` is null or an element of the list `getifaddrs` returned, not yet freed.
-    while let Some(ifa) = unsafe { node.as_ref() } {
-        // SAFETY: `ifa_addr` is null or points at a sockaddr `getifaddrs` filled in, which lives
-        // until `freeifaddrs`; `as_ref` maps null to `None`.
-        if let Some(addr) = unsafe { ifa.ifa_addr.as_ref() } {
-            let family = libc::c_int::from(addr.sa_family);
-            if family == libc::AF_INET {
-                // SAFETY: the family says this sockaddr is a `sockaddr_in`, which `getifaddrs`
-                // allocated in full. `read_unaligned` copies it without relying on the
-                // alignment of a pointer typed as the shorter `sockaddr`.
-                let sin = unsafe {
-                    std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in>().cast_const())
-                };
-                addresses.insert(IpAddr::V4(Ipv4Addr::from(u32::from_be(
-                    sin.sin_addr.s_addr,
-                ))));
-            } else if family == libc::AF_INET6 {
-                // SAFETY: the family says this sockaddr is a `sockaddr_in6`, which `getifaddrs`
-                // allocated in full; copied as for `sockaddr_in` above.
-                let sin6 = unsafe {
-                    std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in6>().cast_const())
-                };
-                addresses.insert(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)));
-            }
-        }
-        node = ifa.ifa_next;
-    }
-    // SAFETY: `head` came from a successful `getifaddrs` and is freed once.
-    unsafe { libc::freeifaddrs(head) };
-    Ok(addresses)
+    Ok(if_addrs::get_if_addrs()?
+        .iter()
+        .map(if_addrs::Interface::ip)
+        .collect())
 }
 
 /// No interface read off Unix: only the configured addresses are refused.

@@ -20,7 +20,7 @@ spaces inside their brackets or quotes, so split on the delimiters rather than o
 | # | Field | Quoting | What the proxy writes |
 |---|---|---|---|
 | 1 | `bucket_owner` | | The bucket name, not an owner ID. The proxy cannot resolve a canonical owner |
-| 2 | `bucket` | | Bucket parsed from the request URI |
+| 2 | `bucket` | | The bucket, from the `Host` for a virtual-hosted request and from the request URI's first path segment otherwise, as in the cache key. For a regional access point request it is `<name>-<account>-s3alias`, the proxy's cache-key name for the access point, not the access point's own alias. For a Multi-Region Access Point it is `<alias>.mrap` |
 | 3 | `time` | `[...]` | `[19/Aug/2026:13:01:39 +0000]`, format `%d/%b/%Y:%H:%M:%S %z`, UTC |
 | 4 | `remote_ip` | | Client address as seen by the proxy |
 | 5 | `requester` | | Always `-` |
@@ -121,7 +121,7 @@ parameter with no `=` passes through unchanged.
 ### Free-text fields are escaped
 
 Six fields carry text from the request: 1 (`bucket_owner`) and 2 (`bucket`), parsed from the
-request path; 8 (`request_uri`); 15 (`referer`) and 16 (`user_agent`), from client headers; and
+`Host` or the request path; 8 (`request_uri`); 15 (`referer`) and 16 (`user_agent`), from client headers; and
 21 (`host_header`). Four characters are escaped in each, to keep the value inside its quotes and
 on one line:
 

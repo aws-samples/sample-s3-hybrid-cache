@@ -151,6 +151,8 @@ use common::{CapturedRequest, StubResponse, StubS3Client};
 /// `forward_request` future resolves, the cache entry is observable to
 /// waiters.
 const FETCHER_BODY: &[u8] = b"OK-CONTENT-FROM-FETCHER";
+/// The changed object's new version, distinct from the [`FETCHER_BODY`] the cache holds.
+const NEW_VERSION_BODY: &[u8] = b"NEW-VERSION-AFTER-THE-OVERWRITE";
 
 /// The authorization value we use for the fetcher. Any plausible SigV4
 /// string is fine — the stub routes on exact match.
@@ -757,9 +759,13 @@ fn prop_case_b_expired_cache_stampede(participant_count: u8) -> TestResult {
 /// A stampede on an expired entry whose object has since been overwritten. The fill of the new
 /// version replaces the entry through the journal, so a waiter on the same proxy can find no
 /// `.meta` and fetch for itself. This records how many authoritative round-trips that costs
-/// today: one per participant, four for four, on five of five runs (the fleet probe that
-/// prompted it saw two). The property above covers the unchanged object, where the bound is
-/// one.
+/// today: one per participant, four for four, on five of five runs. The local run of the
+/// property above that prompted it saw two, most likely its shrunk two-participant case, so no
+/// fleet figure differs from this one. The property above covers the unchanged object, where the
+/// bound is one.
+///
+/// The new version's bytes differ from the cached ones, and every participant must receive them:
+/// a participant served the superseded entry fails the test.
 #[test]
 #[ignore = "records today's cost, one authoritative round-trip per participant, on a changed object; fewer is not yet the contract here"]
 fn changed_object_stampede_authoritative_count() {
@@ -782,10 +788,10 @@ fn changed_object_stampede_authoritative_count() {
         let stub = StubS3Client::new()
             .with_response_for_etag(
                 CACHED_ETAG,
-                new_version(StubResponse::ok(Bytes::from_static(FETCHER_BODY))),
+                new_version(StubResponse::ok(Bytes::from_static(NEW_VERSION_BODY))),
             )
             .with_default(
-                new_version(StubResponse::ok(Bytes::from_static(FETCHER_BODY)))
+                new_version(StubResponse::ok(Bytes::from_static(NEW_VERSION_BODY)))
                     .with_delay(FETCHER_FLIGHT_HOLD),
             );
         let s3_client = stub.clone().into_trait_object();
@@ -811,10 +817,16 @@ fn changed_object_stampede_authoritative_count() {
             Arc::clone(&config),
         )
         .await;
-        for (i, (status, _body)) in results.iter().enumerate() {
+        for (i, (status, body)) in results.iter().enumerate() {
             assert!(
                 status.is_success(),
                 "participant #{i} received {status:?}"
+            );
+            assert!(
+                body.as_ref() == NEW_VERSION_BODY,
+                "PARTICIPANT #{i} WAS NOT SERVED THE NEW VERSION: got {:?}, want {:?}",
+                String::from_utf8_lossy(body.as_ref()),
+                String::from_utf8_lossy(NEW_VERSION_BODY)
             );
         }
         let captured = stub.captured();

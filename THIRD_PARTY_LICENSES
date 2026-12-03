@@ -81,6 +81,7 @@
 ** iana-time-zone-haiku v0.1.2 - https://github.com/strawlab/iana-time-zone (MIT OR Apache-2.0)
 ** idna v1.1.0 - https://github.com/servo/rust-url/ (MIT OR Apache-2.0)
 ** idna_adapter v1.2.1 - https://github.com/hsivonen/idna_adapter (Apache-2.0 OR MIT)
+** if-addrs v0.15.0 - https://github.com/messense/if-addrs (MIT OR BSD-3-Clause)
 ** indexmap v2.12.1 - https://github.com/indexmap-rs/indexmap (Apache-2.0 OR MIT)
 ** ipconfig v0.3.2 - https://github.com/liranringel/ipconfig (MIT/Apache-2.0)
 ** ipnet v2.11.0 - https://github.com/krisprice/ipnet (MIT OR Apache-2.0)

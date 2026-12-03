@@ -682,7 +682,8 @@ cache:
 
 - A larger `range_merge_gap_threshold` makes fewer, larger S3 fetches when the proxy fills gaps in
   a partly cached range.
-- With the write cache on, a GET after a multipart upload through the proxy is usually a cache hit;
+- With the write cache on, the proxy caches a multipart upload's object as the upload completes,
+  when its parts were cached. The first GET after it can go to S3, and later GETs are cache hits;
   see [Write-through ordering](#write-through-ordering).
 - The RAM cache serves hot ranges and parts from memory.
 - GetObjectPart requests are cached as ranges, so a repeated part read makes no S3 request.
@@ -816,9 +817,10 @@ A write-cached PUT or CompleteMultipartUpload works like this:
    instead of serving it from the cache. Other proxies sharing the volume can serve the old object
    until then.
 3. A GET right after a PUT is served from S3 until the background store publishes the new object,
-   and is a cache hit from then on. A CompleteMultipartUpload waits at most 250 ms for its cache
-   store before responding. A GET after it is therefore usually a cache hit when the upload's parts
-   were cached, and is served from S3 until the store publishes when the store takes longer.
+   and is a cache hit from then on. The end of a CompleteMultipartUpload's response waits at
+   most 250 ms for its cache store, which usually publishes the object within that time when the
+   upload's parts were cached. The first GET after a CompleteMultipartUpload can be forwarded to
+   S3, and the GETs after it are served from the cache once the store has published.
 
 **Other proxies' RAM caches.** Another proxy sharing the volume can serve the old object from its
 own RAM for a short time. A RAM range hit can be up to `cache.ram_cache_verification_interval`
@@ -944,7 +946,10 @@ sudo systemctl start s3-proxy  # On every proxy
 ### Removing one bucket's cached data
 
 To remove one bucket's entries without emptying the volume, stop every proxy that shares the cache
-volume. Then run this with `CACHE_DIR` set to the `cache_dir` from the proxy configuration:
+volume. The proxy forwards a request for a bucket whose name starts with `_` or `.` to S3 and never
+caches it, and `metadata/_journals` and `metadata/_shard_state` are the proxy's own directories, so
+`BUCKET` must not start with either character. Then run this with `CACHE_DIR` set to the
+`cache_dir` from the proxy configuration:
 
 ```bash
 CACHE_DIR=/cache  # The cache_dir from the proxy configuration
@@ -962,6 +967,16 @@ metadata update for the bucket is still waiting to be applied, since one would r
 for data you have removed. It reports an error for a pattern that matches no file, which is
 harmless; a printed file name is not. If it lists a file, start the proxies, wait 10 minutes, stop
 them and run it again.
+
+If it then lists only files under `metadata/_shard_state/staged_pending/`, remove the bucket's data
+and leave its `_write_ledger` and `_shard_state` entries in place, because the listed files' write
+cache credits still need them:
+
+```bash
+rm -rf "metadata/${BUCKET:?}" "ranges/$BUCKET"  # Leaves _write_ledger and _shard_state in place
+```
+
+Run the two `rm` lines in the first code block above once the `grep` prints nothing.
 
 The size figures still count the removed bytes, so eviction can start early by up to that amount
 until the daily validation scan. To recount at startup instead, also delete

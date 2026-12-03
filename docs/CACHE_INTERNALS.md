@@ -743,11 +743,6 @@ AP alias (path-style, forwarded as-is):
   Path: /myname-abcdef123456-s3alias/data/file.txt
   Cache key: myname-abcdef123456-s3alias/data/file.txt
   (alias in first path segment provides namespace separation)
-
-MRAP alias (path-style, forwarded as-is):
-  Host: accesspoint.s3-global.amazonaws.com
-  Path: /mrymoq6iot5o4.mrap/data/file.txt
-  Cache key: mrymoq6iot5o4.mrap/data/file.txt
 ```
 
 Path-style AP alias requests require the base AP domain to resolve to S3 IP addresses. The proxy uses external DNS, which cannot resolve `s3-accesspoint.{region}.amazonaws.com`, so this pattern does not work in practice. Use the regular S3 endpoint with AP aliases instead (see [Access point alias usage](GETTING_STARTED.md#access-point-alias-usage)).

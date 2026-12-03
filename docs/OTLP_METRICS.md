@@ -177,8 +177,12 @@ by roughly the proxy count. See [What to alarm on](LOCAL_NVME_CACHE.md#what-to-a
 | `cache.eviction_oracle_refreshes_total` | Gauge (count) | Times a rebuilt cross-instance activity set replaced the one an eviction pass started with. Per-proxy |
 | `cache.eviction_oracle_stale_verdicts_total` | Gauge (count) | Eviction candidates kept because the activity set was older than `ram_cache_flush_interval` while its rebuild was still running. Should stay `0`. Per-proxy |
 | `cache.eviction_oracle_last_walk_ms` | Gauge (ms) | Duration of the most recent journal walk behind the activity set. Compare against half `ram_cache_flush_interval`. Not exported until a pass has built a set. Per-proxy |
+| `cache.eviction_lock_not_taken_passes_total` | Gauge (count) | Read-cache eviction passes this proxy started on its own declined objects during a consolidation cycle in which it did not take the consolidation lock. See [Metrics reference](METRICS_REFERENCE.md). Per-proxy |
+| `cache.eviction_last_result.protected_by_admission_window_bytes` | Gauge (bytes) | The part of the last read cache eviction pass's shortfall held by ranges cached less than 60 seconds before the pass. Not exported while the in-progress component is unreadable. See [Metrics reference](METRICS_REFERENCE.md) |
 | `cache.read_disabled_invalidations_total` | Gauge | Eager cache purges triggered by `read_cache_enabled=false` rules |
 | `cache.ttl_revalidations_total` | Gauge | TTL-driven conditional revalidations against S3 |
+| `cache.ttl_revalidations_304_total` | Gauge | Those revalidations S3 answered `304` |
+| `cache.ttl_revalidations_200_total` | Gauge | Those revalidations S3 answered with the object's data (`200` or `206`) |
 | `cache.metadata_read_stale_handles_total` | Gauge | Stale file handle errors (`ESTALE`) observed while reading a `.meta`, including retried ones. Should read `0`. Per-proxy |
 | `cache.metadata_read_stale_handle_misses_total` | Gauge | `.meta` reads a stale handle turned into an S3 fetch after retries. Should read `0`. Per-proxy |
 | `cache.tee_abandoned_total_put` | Gauge | Streamed PUT and UploadPart bodies whose cache writer stalled for up to 5 s, less when the write's 1-second cache budget is spent; the upload went to S3 uncached. Per-proxy |
@@ -235,6 +239,17 @@ always-zero `idle_timeout_closures`; see
 | `request_metrics.access_log_records_dropped` | Gauge | Cumulative access-log records dropped since process start; see [Metrics reference](METRICS_REFERENCE.md) |
 | `request_metrics.average_response_time_ms` | Gauge (ms) | Cumulative average response time |
 | `request_metrics.active_requests` | Gauge | Active TCP connections, not requests in flight: with HTTP/1 keep-alive one connection serves many sequential requests. See [METRICS.md](METRICS.md#request-completion-metrics) |
+
+### Connection limits
+
+| Metric | Type | Description |
+|---|---|---|
+| `connection_limits.open_connections` | Gauge | Connections open now on the HTTP listener, the HTTPS passthrough and the TLS proxy listener together. Per-proxy |
+| `connection_limits.max_connections` | Gauge | `server.max_connections`; `0` = no cap |
+| `connection_limits.max_connections_per_source_ip` | Gauge | `server.max_connections_per_source_ip`; `0` = no cap |
+| `connection_limits.refused_connection_cap_total` | Gauge (count) | Connections closed at accept by `max_connections`. Per-proxy |
+| `connection_limits.refused_per_source_cap_total` | Gauge (count) | Connections closed at accept by `max_connections_per_source_ip`. Per-proxy |
+| `connection_limits.header_read_timeouts_total` | Gauge (count) | Connections closed by `server.header_read_timeout` before their first request head arrived in full. Per-proxy. See [Metrics reference](METRICS_REFERENCE.md#connection_limits) |
 
 ### Process
 

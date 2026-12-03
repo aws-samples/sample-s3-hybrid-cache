@@ -109,7 +109,8 @@ timestamp, uptime_seconds, cache, compression, connection_pool,
 eviction_coordination, signed_put, cache_size, atomic_metadata,
 consolidation, cache_hit_buffer, fill_visibility, orphan_reclaim, eviction_worklist, coalescing, cache_rules,
 page_cache, request_metrics, bucket_traffic, download_bandwidth, hedged_requests,
-inflight_memory, write_cache, write_ledger, metrics_collection, volume_snapshot
+inflight_memory, write_cache, write_ledger, metrics_collection, volume_snapshot,
+connection_limits
 ```
 
 **`timestamp`** is not a number and not RFC3339. It serializes as an object:
@@ -281,7 +282,8 @@ process's activity.
 | `bytes_freed` | gauge | In `legacy` mode, what the pass actually freed. In `authored` mode, what it listed for executors toward `bytes_requested`; those bytes leave the disk as executors run, so the figure is not yet freed |
 | `shortfall_bytes` | gauge | `bytes_requested − bytes_freed`, saturating. In `legacy` mode, `0` means the target was reached. In `authored` mode it is the part of `bytes_requested` the pass could not list for executors, and `0` means the work list covers the target, not that the bytes have left the disk |
 | `unevictable_in_progress_bytes` | gauge (nullable) | **A named component of `shortfall_bytes`**: the part of it attributable to multipart parts staged under `mpus_in_progress/`, which eviction cannot free at any candidate count because its candidates are published ranges. `min(P, shortfall_bytes)`, so it is genuinely part of the total; the raw unclamped figure is `cache.in_progress_part_bytes`. **`null` means UNREADABLE**, inherited from that gauge |
-| `unexplained_shortfall_bytes` | gauge (nullable) | The rest of the shortfall: in `legacy` mode, bytes eviction could in principle have freed and did not; in `authored` mode, bytes the selection could in principle have listed and did not. `null` when the component above is unreadable, because a residual computed against an unknown term is not a residual |
+| `protected_by_admission_window_bytes` | gauge (nullable) | **A named component of `shortfall_bytes`**: the bytes of candidates the pass's selection reached and skipped because they were cached less than 60 seconds before it ([Admission window protection](EVICTION.md#admission-window-protection)), up to what the shortfall holds after `unevictable_in_progress_bytes`. They become evictable once the window passes. `null` when the in-progress component is unreadable, and in a document written by a build without the field |
+| `unexplained_shortfall_bytes` | gauge (nullable) | The rest of the shortfall, after both components above: in `legacy` mode, bytes eviction could in principle have freed and did not; in `authored` mode, bytes the selection could in principle have listed and did not. `null` when the in-progress component is unreadable, because a residual computed against an unknown term is not a residual |
 | `reached_target` | bool | In `legacy` mode, whether the pass met its target. In `authored` mode, whether the work list covers the target; the listed bytes leave the disk as executors run, and the next pass's `bytes_requested` shows what is still resident |
 | `ranges_evicted` | gauge | Ranges removed, for context on whether the pass did any work at all. In `authored` mode, ranges listed for executors |
 | `mode` | string | Which pass wrote the document. `legacy`: the eviction-lock holder selected and deleted. `authored`: the lock holder wrote a work list for every proxy's executors and deleted nothing itself. That happens whenever at least one proxy has written a journal entry in the last hour and every such proxy supports the work list. See [Which proxy deletes](EVICTION.md#which-proxy-deletes). A document written by a build without the field reads as `legacy` |
@@ -293,7 +295,8 @@ process's activity.
 > makes it diagnosable:
 >
 > ```
-> shortfall_bytes == unevictable_in_progress_bytes + unexplained_shortfall_bytes
+> shortfall_bytes == unevictable_in_progress_bytes + protected_by_admission_window_bytes
+>                    + unexplained_shortfall_bytes
 > ```
 >
 > A pass reporting `bytes_freed: 0` with the whole shortfall in the in-progress component
@@ -301,8 +304,9 @@ process's activity.
 > `cache.incomplete_upload_ttl`. The same `bytes_freed: 0` with the whole shortfall
 > unexplained means the candidate set was exhausted or eviction is not finding what it
 > should, which is a different problem with a different fix. The total alone cannot tell
-> them apart.
-
+> them apart. With the whole shortfall in `protected_by_admission_window_bytes`, every
+> candidate was cached less than 60 seconds before the pass, and a pass after the window can
+> free it.
 > **How these three figures are derived depends on `write_cache.staged_authority_epoch`.**
 > Names, units and scopes are the same at either epoch:
 >
@@ -532,6 +536,7 @@ A nested object, per-proxy, reset on restart.
 | `cache.eviction_demand_backoff_skips_total` | counter | Read-cache eviction passes this proxy started for a declined object and then skipped, because earlier passes for declined objects, on this proxy or a peer, freed too little to make room. After such a pass the next one waits one `consolidation_interval` from when it ended, twice that after two in a row, and so on up to 1 hour. A pass that makes room ends the wait, as does usage going over `eviction_trigger_percent` or falling far enough to make room. Passes over `eviction_trigger_percent` never wait. Per-proxy, reset on restart |
 | `cache.eviction_demand_dedup_skips_total` | counter | Read-cache eviction passes this proxy started for a declined object and then skipped, because another read-cache pass, on this proxy or a peer, completed after the object was declined. So declines that a pass has already answered, on any proxy, start no second pass. A decline in the same second as that pass completed starts one more, and a peer's pass is compared using both hosts' clocks. Per-proxy, reset on restart |
 | `cache.eviction_demand_passes_total` | counter | Read-cache eviction passes this proxy started because an admission declined an object for `max_cache_size` while the cache was at or under `eviction_trigger_percent`. Counted when the pass starts, so it includes passes that then lose the eviction lock or skip. A pass skips when a pass already ran for the decline, or while the delay after a pass that made no room still holds. A pass that runs frees down to `eviction_target_percent`, which leaves room for the declined object when the read cache holds enough to evict. Only objects up to half of `max_cache_size` minus the eviction target start a pass. Per-proxy, reset on restart |
+| `cache.eviction_lock_not_taken_passes_total` | counter | Read-cache eviction passes this proxy started on its own declined objects during a consolidation cycle in which it did not take the consolidation lock, because another proxy held it or taking it failed. A pass the lock holder starts is not counted. Per-proxy, reset on restart |
 | `cache.eviction_demand_refusals_over_cap_total` | counter | `max_cache_size` declines of an object larger than half of `max_cache_size` minus the eviction target, which is 10% of `max_cache_size` at the default target. These start no eviction pass, so the object stays uncached until other cached objects take the cache over `eviction_trigger_percent`. Per-proxy, reset on restart |
 | `cache.hostname_collisions_total` | counter | Times this proxy has detected another proxy sharing its hostname on this cache volume. Proxies sharing one volume must have distinct hostnames: every instance id on the volume is `hostname:pid`, and each proxy decides whether another process of its own host has stopped by testing that process id locally. Anything above zero is a deployment error, not a transient: see [Each proxy needs its own hostname](SHARED_STORAGE.md#each-proxy-needs-its-own-hostname). Requests are served normally. When the other proxy has a different process id, no cached data or figure is wrong. The cleanup shortcuts that rest on the process-id test turn off for the life of the process, so files left by a stopped proxy are removed on their age alone. When the other proxy holds this one's whole identity (the same hostname and the same process id), this proxy also stops caching writes, counted as `hostname_not_unique` below. Ranges it staged before the detection can then keep duplicate sequence numbers and understate the staged figure until the hostnames are made distinct. It counts one per colliding proxy, not one per check, so it stops rising once each has been seen. The first detection also logs one ERROR naming both identities. Per-proxy, reset on restart |
 | `cache.read_fills_declined_max_cache_size_total` | counter | GET-miss fills this process served from S3 without storing, because the cache had already reached `max_cache_size`. Per-proxy, reset on restart. The client's response is unaffected. A rising figure means eviction is not keeping pace with miss ingest, not that anything failed; it stops rising on its own once the total falls back below the limit. The figure it reads is the fleet's cache total, refreshed every 5 seconds, plus what this proxy has admitted since a consolidation cycle last folded its own additions into that total. A proxy therefore decides against a figure that accounts for its own fills. Those admissions are counted without netting the evictions the same proxy made in the same window. So a cache sitting at `max_cache_size`, with eviction keeping pace, can decline some fills it has room for until the next consolidation cycle folds both into the total. A record the proxy renamed aside as corrupt, or retired at its 256-record cap, can keep the over-decline going for longer. The cache stays within `max_cache_size` plus the fills in flight on each proxy plus what each other proxy has admitted, at its own offered (attempted) rate, over the age of the figure it reads. That age is the 5-second refresh plus the elapsed time of one consolidation cycle: close to `cache.shared_storage.consolidation_interval` on healthy storage, and several times longer when admission alone saturates a small file system. Eviction reclaims the overshoot. Write-cache declines against the same limit are counted in `signed_put.skipped_puts_total` under `disk_safety`; free-space declines are `cache.capacity_guard.declines_total` |
@@ -558,8 +563,9 @@ A nested object, per-proxy, reset on restart.
 | `metadata_parse_duration_ms` | windowed | Mean `.meta` parse time |
 | `metadata_file_size_bytes` | gauge | Last observed `.meta` size |
 | `ttl_revalidations_total` | counter | Conditional GET/HEAD sent to S3 before serving cached bytes. Two causes, not one: TTL expiry, and a write-cached entry whose `Last-Modified` is not yet known. The second revalidates while the entry is still fresh by TTL, so this counter moves on the first read of every written object even under a generous `get_ttl`; see [Cache freshness](CACHE_FRESHNESS.md) |
+| `ttl_revalidations_304_total` | counter | The revalidations in `ttl_revalidations_total` that S3 answered `304 Not Modified`. Per-proxy, reset on restart |
+| `ttl_revalidations_200_total` | counter | The revalidations in `ttl_revalidations_total` that S3 answered with the object's data: `200` for a whole object, `206` for a range. Any other answer moves neither counter. Per-proxy, reset on restart |
 | `read_cache_disabled_invalidations_total` | counter | Cached entries invalidated eagerly because a rule sets `read_cache_enabled: false` |
-
 ### Error and integrity counters
 
 All counters. `corruption_metadata_total`, `corruption_missing_range_total`,
@@ -841,6 +847,26 @@ concurrency_sheds = request_metrics.rejected_requests - inflight_memory.rejected
 Size `max_concurrent_requests` from measured `permits_held_peak` under representative
 load, not from request rate. See
 [Max concurrent requests](CONFIGURATION.md#max-concurrent-requests).
+
+---
+
+## `connection_limits`
+
+Always present. The connection caps of the HTTP listener, the HTTPS passthrough and the TLS
+proxy listener, counted together, and the connections they closed. See
+[Connection limits](CONFIGURATION.md#connection-limits).
+
+| Field | Kind | Meaning |
+|---|---|---|
+| `open_connections` | gauge | Connections open now on the three listeners. A `CONNECT` tunnel through the TLS proxy listener counts until it closes |
+| `max_connections` | config | `server.max_connections`. `0` = no cap |
+| `max_connections_per_source_ip` | config | `server.max_connections_per_source_ip`. `0` = no cap |
+| `refused_connection_cap_total` | counter | Connections closed at accept because `max_connections` were open |
+| `refused_per_source_cap_total` | counter | Connections closed at accept because their client address had `max_connections_per_source_ip` open |
+| `header_read_timeouts_total` | counter | Connections on the HTTP listener or the TLS proxy listener closed by `server.header_read_timeout` before their first request: a first request head that did not arrive in full, a connection that sent nothing, or a TLS handshake that did not finish. A keep-alive connection closed after its first request is not counted |
+
+A rise in either `refused_*` counter means clients open more connections than the cap allows;
+raise the cap, or add proxies.
 
 ---
 

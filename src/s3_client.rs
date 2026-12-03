@@ -42,9 +42,7 @@ pub struct S3Client {
     metrics_manager:
         Arc<tokio::sync::RwLock<Option<Arc<tokio::sync::RwLock<crate::metrics::MetricsManager>>>>>,
     health_tracker: Arc<IpHealthTracker>,
-    /// True when endpoint_overrides is configured (PrivateLink destinations).
-    /// Used to lock outbound TLS to 1.2 for VPC interface endpoint compatibility.
-    has_endpoint_overrides: bool,
+
     /// Per-destination upstream transport overrides, parsed once at construction
     /// and shared (via `Arc`) with the `CustomHttpsConnector`. Held here so the
     /// IP-distribution rewrite can be skipped for matched targets (task 4.2).
@@ -329,10 +327,6 @@ pub trait S3ClientApi: Send + Sync {
     fn ip_distribution_enabled(&self) -> bool {
         true
     }
-    /// True when the client was built with endpoint overrides (PrivateLink
-    /// destinations). Consumers use this to decide whether to lock outbound
-    /// TLS to 1.2.
-    fn has_endpoint_overrides(&self) -> bool;
 
     /// Install the metrics manager reference used for connection keepalive and
     /// error-closure tracking.
@@ -409,9 +403,6 @@ impl S3ClientApi for S3Client {
     fn ip_distribution_enabled(&self) -> bool {
         self.ip_distribution_enabled
     }
-    fn has_endpoint_overrides(&self) -> bool {
-        S3Client::has_endpoint_overrides(self)
-    }
 
     async fn set_metrics_manager(
         &self,
@@ -485,9 +476,10 @@ impl S3Client {
         let root_store = tls_trust_store::root_cert_store()
             .map_err(|e| ProxyError::TlsError(format!("Failed to load native certs: {}", e)))?;
 
-        if !config.endpoint_overrides.is_empty() {
+        if config.endpoint_overrides_tls12_only && !config.endpoint_overrides.is_empty() {
             info!(
-                "Endpoint overrides configured — TLS 1.2 will be used for PrivateLink destinations"
+                "Endpoint overrides configured with endpoint_overrides_tls12_only — hosts matched \
+                 by endpoint_overrides are limited to TLS 1.2"
             );
         }
 
@@ -501,7 +493,8 @@ impl S3Client {
             Arc::new(UpstreamOverrides::from_config(&config.upstream_overrides));
 
         // Create custom HTTPS connector with pool manager, health tracker, and config.
-        // Per-host TLS version selection (TLS 1.2 for PrivateLink, default otherwise)
+        // Per-host TLS version selection (TLS 1.2 and 1.3 for every host, 1.2 only for
+        // override-matched hosts under endpoint_overrides_tls12_only)
         // is handled at connection time via build_tls_config_for_host.
         let mut https_connector = CustomHttpsConnector::new(
             Arc::clone(&pool_manager),
@@ -564,7 +557,7 @@ impl S3Client {
             ip_distribution_enabled: config.ip_distribution_enabled,
             metrics_manager: metrics_ref,
             health_tracker,
-            has_endpoint_overrides: !config.endpoint_overrides.is_empty(),
+
             upstream_overrides,
             inflight_ledger: Arc::new(crate::inflight_ledger::InflightLedger::disabled()),
             probe_connector,
@@ -630,12 +623,6 @@ impl S3Client {
         &self,
     ) -> Arc<tokio::sync::RwLock<crate::connection_pool::ConnectionPoolManager>> {
         Arc::clone(&self.pool_manager)
-    }
-
-    /// Whether endpoint_overrides is configured (PrivateLink destinations present).
-    /// When true, outbound TLS should be locked to 1.2 for VPC interface endpoint compatibility.
-    pub fn has_endpoint_overrides(&self) -> bool {
-        self.has_endpoint_overrides
     }
 
     /// Forward request to S3 endpoint with connection pooling and retries

@@ -1061,8 +1061,8 @@ impl LoggerManager {
         host_header: Option<String>,
         error_code: Option<String>,
     ) -> AccessLogEntry {
-        // Extract bucket and key from request URI
-        let (bucket, key) = self.parse_s3_uri(&request_uri);
+        // The bucket comes from the Host where the cache key takes it from there
+        let (bucket, key) = self.parse_s3_uri_for_host(&request_uri, host_header.as_deref());
 
         // Determine operation type based on HTTP method and URI
         let operation = match method {
@@ -1103,6 +1103,18 @@ impl LoggerManager {
         }
     }
 
+    /// Bucket and key of a request. A virtual-hosted or access point `Host` names the bucket,
+    /// as in `CacheManager::generate_cache_key`, and the whole path is the key; any other
+    /// `Host` leaves the bucket as the path's first segment.
+    pub fn parse_s3_uri_for_host(&self, uri: &str, host: Option<&str>) -> (String, String) {
+        if let Some(namespace) = host.and_then(crate::cache::host_cache_namespace) {
+            let path = uri.split('?').next().unwrap_or(uri);
+            let key = path.strip_prefix('/').unwrap_or(path);
+            let key = if key.is_empty() { "-" } else { key };
+            return (namespace, key.to_string());
+        }
+        self.parse_s3_uri(uri)
+    }
     /// Parse S3 URI to extract bucket and key
     pub fn parse_s3_uri(&self, uri: &str) -> (String, String) {
         // Remove query parameters

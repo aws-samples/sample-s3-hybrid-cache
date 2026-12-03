@@ -320,10 +320,6 @@ impl s3_proxy::S3ClientApi for VersionedS3 {
         ))
     }
 
-    fn has_endpoint_overrides(&self) -> bool {
-        false
-    }
-
     async fn set_metrics_manager(
         &self,
         _metrics_manager: Arc<tokio::sync::RwLock<s3_proxy::metrics::MetricsManager>>,

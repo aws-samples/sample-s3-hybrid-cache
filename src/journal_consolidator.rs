@@ -8074,13 +8074,19 @@ impl JournalConsolidator {
                 self.clear_fitting_eviction_demand(trigger_size, demand);
             }
         }
-        let staging_over = match self.staging_byte_trigger() {
+        let staging_verdict = match self.staging_byte_trigger() {
             Some(trigger) => self.staging_idle_nudge_due(trigger, state.as_ref()).await,
-            None => false,
+            None => Some(false),
         };
+        let staging_over = staging_verdict.unwrap_or(false);
         if !bytes_over && !staging_over {
-            if let Ok(mut memo) = self.idle_eviction_memo.lock() {
-                *memo = Some(std::time::Instant::now());
+            // An unknown staging verdict is not an under-trigger one: memoised, it would hold
+            // the first staging pass on an idle volume off for `IDLE_EVICTION_MEMO_TTL` after
+            // the first figure lands. Left unset, the next idle cycle reads again.
+            if staging_verdict.is_some() {
+                if let Ok(mut memo) = self.idle_eviction_memo.lock() {
+                    *memo = Some(std::time::Instant::now());
+                }
             }
             return (false, total_size);
         }
@@ -8174,7 +8180,13 @@ impl JournalConsolidator {
             self.clear_read_tier_barren();
             return false;
         }
-        self.maybe_trigger_eviction_gated(Some(figure)).await
+        // Counted as `eviction_trigger_fires` is: the trigger decided to start a pass.
+        let fires_before = self.eviction_trigger_fires.load(Ordering::Relaxed);
+        let spawned = self.maybe_trigger_eviction_gated(Some(figure)).await;
+        if self.eviction_trigger_fires.load(Ordering::Relaxed) != fires_before {
+            crate::cache::note_lock_not_taken_pass(&self.cache_dir);
+        }
+        spawned
     }
     /// [`crate::cache::observe_eviction_usage`] with the refusals' own figure
     /// ([`crate::cache::whole_cache_usage`], in memory) and this process's trigger. No I/O.
@@ -8424,6 +8436,13 @@ impl JournalConsolidator {
     /// does not nudge; the end-of-cycle nudge and the pass's own pre-lock read then decide.
     /// `None` at epoch 0.
     async fn staging_fold_nudge_verdict(&self) -> Option<bool> {
+        self.staging_fold_verdict()
+            .await
+            .map(|verdict| verdict.unwrap_or(false))
+    }
+    /// [`Self::staging_fold_nudge_verdict`] with the unknown verdict kept: `Some(None)` at
+    /// epoch 1 when this process holds no figure yet, `None` at epoch 0.
+    async fn staging_fold_verdict(&self) -> Option<Option<bool>> {
         if !crate::staged_authority::fold_authority_active(&self.cache_dir) {
             return None;
         }
@@ -8433,11 +8452,8 @@ impl JournalConsolidator {
             .ok()
             .and_then(|g| g.as_ref().and_then(|w| w.upgrade()));
         Some(match cm {
-            Some(cm) => cm
-                .staging_byte_arm_over_trigger_memo_only()
-                .await
-                .unwrap_or(false),
-            None => false,
+            Some(cm) => cm.staging_byte_arm_over_trigger_memo_only().await,
+            None => Some(false),
         })
     }
 
@@ -8450,12 +8466,17 @@ impl JournalConsolidator {
         }
     }
 
-    /// Whether the idle cycle nudges the staging tier: [`Self::staging_fold_nudge_verdict`] at
-    /// epoch 1, the counter in `state` at epoch 0.
-    async fn staging_idle_nudge_due(&self, trigger: u64, state: Option<&SizeState>) -> bool {
-        match self.staging_fold_nudge_verdict().await {
-            Some(over) => over,
-            None => state.is_some_and(|s| s.write_cache_size > trigger),
+    /// Whether the idle cycle nudges the staging tier: [`Self::staging_fold_verdict`] at epoch
+    /// 1, the counter in `state` at epoch 0. `None` when the epoch-1 verdict is unknown (this
+    /// process holds no figure yet): the cycle does not nudge, and does not record its memo.
+    async fn staging_idle_nudge_due(
+        &self,
+        trigger: u64,
+        state: Option<&SizeState>,
+    ) -> Option<bool> {
+        match self.staging_fold_verdict().await {
+            Some(verdict) => verdict,
+            None => Some(state.is_some_and(|s| s.write_cache_size > trigger)),
         }
     }
 
@@ -16254,6 +16275,44 @@ mod tests {
              by a tick taken before it fell below"
         );
     }
+    /// A read-tier pass a cycle starts without the consolidation lock (the lock-not-taken arms,
+    /// `maybe_evict_on_own_demand`) is counted in `eviction_lock_not_taken_passes`; a pass the
+    /// lock winner starts is not.
+    ///
+    /// Red side: no such counter moved, so the suite could not tell a non-holder's pass from
+    /// a holder's (`eviction_demand_passes_total` counts passes on demand alone, from either).
+    #[tokio::test]
+    async fn a_pass_started_without_the_consolidation_lock_is_counted() {
+        let tmp = TempDir::new().unwrap();
+        let (consolidator, _journal_manager) = barren_memo_consolidator(&tmp);
+        crate::cache::register_eviction_demand(tmp.path(), 1000, 80);
+        crate::cache::note_size_refusal(tmp.path(), 50);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            consolidator.maybe_evict_on_own_demand(Some(1000)),
+        )
+        .await
+        .expect("the loser's evaluation returned");
+        let spawned = consolidator.eviction_trigger_fires();
+        let after_loser = crate::cache::eviction_lock_not_taken_passes(tmp.path());
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            consolidator.maybe_trigger_eviction_gated(Some(1000)),
+        )
+        .await
+        .expect("the gated trigger returned");
+        let observed = (
+            spawned,
+            after_loser,
+            crate::cache::eviction_lock_not_taken_passes(tmp.path()),
+        );
+        assert_eq!(
+            observed,
+            (1, 1, 1),
+            "(passes the loser's trigger started, counter after the loser's pass, counter after \
+             the winner's): the lock-not-taken pass must count once and the winner's not at all"
+        );
+    }
     /// Review issue 5: the lock loser's under-trigger verdict clears the barren memo, as every
     /// other under-trigger site does, so a cache that re-crosses its trigger authors at once.
     ///
@@ -16921,6 +16980,42 @@ mod tests {
         wait_staging_idle(&cache_manager).await;
     }
 
+    /// T2g: at epoch 1 an idle cycle with no staged figure yet (the unknown verdict of
+    /// `staging_fold_nudge_verdict`) records no memo, so the first idle cycle after a figure
+    /// over the trigger lands nudges at once rather than after `IDLE_EVICTION_MEMO_TTL`.
+    ///
+    /// Red side: the unknown verdict read as under the trigger. The idle path recorded its
+    /// memo, and the next cycle, with the fold's figure over the trigger, returned on the memo
+    /// without nudging: the first staging pass on an idle volume waited out the memo.
+    #[tokio::test]
+    async fn at_epoch_1_an_idle_cycle_with_no_staged_figure_records_no_memo() {
+        let tmp = TempDir::new().unwrap();
+        let (consolidator, _journal_manager, cache_manager) = staging_inloop_fixture(&tmp);
+        activate_epoch_1_for_nudges(&tmp);
+        crate::staged_fold::invalidate_authority_snapshot_for_tests(tmp.path());
+        write_size_state_fields(&tmp, 0, 0, 0);
+        assert_eq!(
+            cache_manager
+                .staging_byte_arm_over_trigger_memo_only()
+                .await,
+            None,
+            "FIXTURE: this process holds no staged figure yet"
+        );
+        consolidator.maybe_evict_on_idle_cycle().await;
+        assert!(
+            consolidator.idle_eviction_memo.lock().unwrap().is_none(),
+            "with the staged verdict unknown the idle path must not record its memo"
+        );
+        epoch_1_nudge_state(&tmp, 1_000, 0).await;
+        consolidator.maybe_evict_on_idle_cycle().await;
+        assert_eq!(
+            consolidator.staging_trigger_nudges(),
+            1,
+            "the first idle cycle with the fold's figure over the trigger (1,000 > 950) must \
+             nudge, not wait out a memo recorded while the verdict was unknown"
+        );
+        wait_staging_idle(&cache_manager).await;
+    }
     /// T2f: the in-loop and idle checks never derive the authority figure.
     /// With the memo expired they answer from it rather than re-reading every shard checkpoint
     /// on the consolidation loop. The predicate is this directory's checkpoint-read tally, which

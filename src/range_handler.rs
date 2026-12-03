@@ -1413,10 +1413,15 @@ impl RangeHandler {
                 "if-unmodified-since".to_string(),
                 if_unmodified_since.clone(),
             );
-        } else if let Some(last_modified) = cache_last_modified.as_ref().filter(|lm| !lm.is_empty())
+        } else if let Some(last_modified) = cache_last_modified
+            .as_ref()
+            .filter(|lm| !lm.is_empty())
+            .filter(|_| cache_etag.as_ref().is_some_and(|etag| !etag.is_empty()))
         {
-            // Add cache validation header only if client didn't specify one, and never
-            // an empty one (S3 ignores it, so it would carry a sentinel for nothing).
+            // Add cache validation header only if client didn't specify one, never an
+            // empty one (S3 ignores it, so it would carry a sentinel for nothing), and only
+            // beside a cached ETag. With no ETag nothing cached is merged with the answer, so
+            // the header guards nothing and a `412` would cost a round trip.
             conditional_headers.insert("if-unmodified-since".to_string(), last_modified.clone());
         }
 
@@ -2931,6 +2936,57 @@ mod tests {
         RangeHandler::new(cache_manager, disk_cache_manager)
     }
 
+    fn cached_range(etag: &str, last_modified: &str) -> Range {
+        Range {
+            start: 0,
+            end: 99,
+            data: Vec::new(),
+            etag: etag.to_string(),
+            last_modified: last_modified.to_string(),
+            compression_algorithm: crate::compression::CompressionAlgorithm::Lz4,
+        }
+    }
+    /// The cached `Last-Modified` goes upstream as `If-Unmodified-Since` only beside a cached
+    /// ETag. With no ETag it is the only validator, nothing cached is merged with the answer
+    /// (`forward_range_request_to_s3` refetches the whole range), and a `412` would cost a
+    /// round trip for nothing.
+    #[test]
+    fn test_if_unmodified_since_is_injected_only_alongside_a_cached_etag() {
+        let handler = create_test_range_handler();
+        let client = HashMap::new();
+        let last_modified = "Wed, 21 Oct 2015 07:28:00 GMT";
+        let without_etag = handler
+            .build_conditional_headers_for_range(&client, &[cached_range("", last_modified)]);
+        assert!(
+            !without_etag.contains_key("if-unmodified-since"),
+            "an entry with an empty ETag sent If-Unmodified-Since alone: {without_etag:?}"
+        );
+        assert!(!without_etag.contains_key("if-match"), "{without_etag:?}");
+        let with_etag = handler.build_conditional_headers_for_range(
+            &client,
+            &[cached_range("\"abc\"", last_modified)],
+        );
+        assert_eq!(
+            with_etag.get("if-match").map(String::as_str),
+            Some("\"abc\"")
+        );
+        assert_eq!(
+            with_etag.get("if-unmodified-since").map(String::as_str),
+            Some(last_modified)
+        );
+        let mut client_ius = HashMap::new();
+        client_ius.insert(
+            "if-unmodified-since".to_string(),
+            "client value".to_string(),
+        );
+        let kept = handler
+            .build_conditional_headers_for_range(&client_ius, &[cached_range("", last_modified)]);
+        assert_eq!(
+            kept.get("if-unmodified-since").map(String::as_str),
+            Some("client value"),
+            "a client's own If-Unmodified-Since is always preserved"
+        );
+    }
     #[test]
     fn test_parse_valid_range_header() {
         let handler = create_test_range_handler();

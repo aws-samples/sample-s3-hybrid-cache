@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
+use hyper::body::Frame;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -68,6 +69,8 @@ pub fn etag_of(raw_path: &str) -> String {
     format!("\"etag-{}\"", raw_path.replace('/', "-"))
 }
 
+/// A GET or HEAD's `If-None-Match` and `Referer`, as the origin received them.
+pub type ConditionalReferer = (Option<String>, Option<String>);
 #[derive(Default)]
 struct MockState {
     objects: HashMap<String, Bytes>,
@@ -86,9 +89,15 @@ struct MockState {
     /// The `If-None-Match` of each GET and HEAD that reached the origin, per path, in order
     /// (`None` for a request without one).
     if_none_match: HashMap<String, Vec<Option<String>>>,
+    /// The `(If-None-Match, Referer)` of each GET and HEAD that reached the origin, per path,
+    /// in order.
+    conditional_referers: HashMap<String, Vec<ConditionalReferer>>,
     /// Answer CreateMultipartUpload with upload ID [`UPLOAD_ID`] and UploadPart `200` with ETag
     /// `"part-etag-N"`, ahead of `write_reply`.
     stage_uploads: bool,
+    /// Cut the body of a `200` to a GET with no `Range` and no `partNumber` after this many
+    /// bytes, then fail it, as an upstream break mid-body does.
+    cut_whole_get: Option<usize>,
 }
 
 /// The upload ID the origin gives every CreateMultipartUpload while it stages uploads.
@@ -180,6 +189,17 @@ impl MockOrigin {
             .unwrap_or_default()
     }
 
+    /// The `(If-None-Match, Referer)` of each GET and HEAD that reached the origin for
+    /// `raw_path`.
+    pub fn conditional_referers(&self, raw_path: &str) -> Vec<ConditionalReferer> {
+        self.state
+            .lock()
+            .unwrap()
+            .conditional_referers
+            .get(raw_path)
+            .cloned()
+            .unwrap_or_default()
+    }
     /// Remove `raw_path`, so a GET or HEAD of it is answered `404 NoSuchKey`.
     pub fn remove(&self, raw_path: &str) {
         self.state.lock().unwrap().objects.remove(raw_path);
@@ -189,6 +209,37 @@ impl MockOrigin {
     /// (see `MockState::stage_uploads`).
     pub fn set_stage_uploads(&self, on: bool) {
         self.state.lock().unwrap().stage_uploads = on;
+    }
+    /// Cut every whole-object `200` GET body after `cut` bytes from now on (see
+    /// `MockState::cut_whole_get`); `None` sends bodies whole.
+    pub fn set_cut_whole_get(&self, cut: Option<usize>) {
+        self.state.lock().unwrap().cut_whole_get = cut;
+    }
+    /// [`Self::handle`], with the body cut when `MockState::cut_whole_get` applies.
+    async fn handle_cut(
+        self,
+        req: Request<Incoming>,
+    ) -> Result<Response<BoxBody<Bytes, std::io::Error>>, hyper::Error> {
+        let cut = self.state.lock().unwrap().cut_whole_get;
+        let whole_get = req.method() == Method::GET
+            && req.headers().get("range").is_none()
+            && !req.uri().query().unwrap_or("").contains("partNumber=");
+        let (parts, body) = self.handle(req).await?.into_parts();
+        let body = match cut {
+            Some(cut) if whole_get && parts.status == StatusCode::OK => {
+                let bytes = match body.collect().await {
+                    Ok(collected) => collected.to_bytes(),
+                    Err(never) => match never {},
+                };
+                let frames: Vec<Result<Frame<Bytes>, std::io::Error>> = vec![
+                    Ok(Frame::data(bytes.slice(..cut.min(bytes.len())))),
+                    Err(std::io::Error::other("the mock cut the body")),
+                ];
+                StreamBody::new(futures::stream::iter(frames)).boxed()
+            }
+            _ => body.map_err(|never| match never {}).boxed(),
+        };
+        Ok(Response::from_parts(parts, body))
     }
 
     async fn handle(self, req: Request<Incoming>) -> Result<Response<Full<Bytes>>, hyper::Error> {
@@ -211,6 +262,11 @@ impl MockOrigin {
                 .is_some_and(|v| v.eq_ignore_ascii_case(value))
         };
         let append_md5 = header_is("x-amz-te", "append-md5");
+        let referer = req
+            .headers()
+            .get("referer")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
         let checksum_mode = header_is("x-amz-checksum-mode", "ENABLED");
         let if_none_match = req
             .headers()
@@ -267,6 +323,10 @@ impl MockOrigin {
                 .entry(path.clone())
                 .or_default()
                 .push(if_none_match.clone());
+            st.conditional_referers
+                .entry(path.clone())
+                .or_default()
+                .push((if_none_match.clone(), referer.clone()));
             (
                 st.objects.get(&path).cloned(),
                 st.etag.clone().unwrap_or_else(|| etag_of(&path)),
@@ -388,7 +448,7 @@ impl MockOrigin {
                         let Ok((stream, _)) = accept else { break };
                         let mock = self.clone();
                         tokio::spawn(async move {
-                            let service = service_fn(move |req| mock.clone().handle(req));
+                            let service = service_fn(move |req| mock.clone().handle_cut(req));
                             let _ = http1::Builder::new()
                                 .serve_connection(TokioIo::new(stream), service)
                                 .await;
@@ -416,14 +476,17 @@ pub struct RigOptions {
     pub ram_cache: bool,
     /// `cache.write_cache_enabled`.
     pub write_cache: bool,
+    /// The Referer the proxy adds to the requests it sends (`server.add_referer_header`), or
+    /// `None` for none.
+    pub referer: Option<String>,
 }
-
 impl Default for RigOptions {
     fn default() -> Self {
         Self {
             consolidate: true,
             compression: true,
             get_ttl: Duration::from_secs(3600),
+            referer: None,
             ram_cache: false,
             write_cache: true,
         }
@@ -536,6 +599,7 @@ impl Rig {
             s3_proxy::metrics::MetricsManager::new(),
         ));
         let serve_metrics = Arc::clone(&metrics);
+        let serve_referer = options.referer.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -548,6 +612,7 @@ impl Rig {
                         let inflight_tracker = Arc::clone(&inflight_tracker);
                         let request_semaphore = Arc::clone(&request_semaphore);
                         let metrics = Arc::clone(&serve_metrics);
+                        let referer = serve_referer.clone();
                         tokio::spawn(async move {
                             let service = service_fn(move |req: Request<Incoming>| {
                                 let config = Arc::clone(&config);
@@ -558,11 +623,12 @@ impl Rig {
                                 let request_semaphore = Arc::clone(&request_semaphore);
                                 let inflight_ledger = s3_client.get_inflight_ledger();
                                 let metrics = Arc::clone(&metrics);
+                                let referer = referer.clone();
                                 async move {
                                     HttpProxy::handle_request(
                                         req, peer, config, cache_manager, s3_client, range_handler,
-                                        request_semaphore, Some(metrics), None, inflight_tracker, None,
-                                        None, None, inflight_ledger,
+                                        request_semaphore, Some(metrics), None, inflight_tracker,
+                                        referer, None, None, inflight_ledger,
                                     )
                                     .await
                                 }

@@ -20,6 +20,8 @@
 //! 58 test files that declare it.
 #![allow(clippy::duplicate_mod)]
 
+#[path = "access_log_host_bucket_test.rs"]
+mod access_log_host_bucket_test;
 #[path = "bench_metadata_cli_test.rs"]
 mod bench_metadata_cli_test;
 #[path = "cache_hit_buffer_metrics_test.rs"]

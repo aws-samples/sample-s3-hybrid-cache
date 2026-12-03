@@ -30,7 +30,6 @@ use bytes::Bytes;
 use hickory_resolver::TokioResolver;
 use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
 use hyper::header::{HeaderName, HeaderValue};
-use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
@@ -666,6 +665,47 @@ pub(crate) fn maybe_add_referer(
         referer_value
     );
     headers.insert("Referer".to_string(), referer_value.clone());
+}
+/// [`maybe_add_referer`] for a request the proxy builds from the client's headers, such as a
+/// revalidation: the `Authorization` it checks is the one in `headers`.
+pub(crate) fn add_proxy_referer(
+    headers: &mut HashMap<String, String>,
+    proxy_referer: &Option<String>,
+) {
+    let auth = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+        .map(|(_, v)| v.clone());
+    maybe_add_referer(headers, proxy_referer, auth.as_deref());
+}
+/// What the proxy appends to its Referer on a revalidation it built: a request carrying an
+/// `If-None-Match` or `If-Modified-Since` the proxy supplied for its cached entry. S3 server
+/// access logs then show `Hybrid Cache for Amazon S3/<version> (<host>) revalidation`, so a
+/// revalidation S3 answered `304`, one that returned data and a miss can be told apart, and a
+/// query on the unmarked prefix still matches all three.
+pub(crate) const REVALIDATION_REFERER_MARK: &str = " revalidation";
+
+/// [`add_proxy_referer`] for a request built to revalidate a cached entry: `outgoing` is the
+/// request about to be sent and `client` the client's headers it was built from. The marked
+/// value ([`REVALIDATION_REFERER_MARK`]) goes on only when the proxy supplied the validator, that
+/// is when `outgoing` carries `If-None-Match` or `If-Modified-Since` and `client` carries
+/// neither. A client's own conditional request passed through takes the plain value.
+pub(crate) fn add_revalidation_referer(
+    outgoing: &mut HashMap<String, String>,
+    client: &HashMap<String, String>,
+    proxy_referer: &Option<String>,
+) {
+    let is_validator = |k: &String| {
+        k.eq_ignore_ascii_case("if-none-match") || k.eq_ignore_ascii_case("if-modified-since")
+    };
+    if outgoing.keys().any(is_validator) && !client.keys().any(is_validator) {
+        let marked = proxy_referer
+            .as_ref()
+            .map(|referer| format!("{referer}{REVALIDATION_REFERER_MARK}"));
+        add_proxy_referer(outgoing, &marked);
+    } else {
+        add_proxy_referer(outgoing, proxy_referer);
+    }
 }
 
 /// Result of detecting a path-style AP/MRAP alias in the request URL.
@@ -1563,6 +1603,9 @@ pub struct HttpProxy {
     range_handler: Arc<RangeHandler>,
     request_semaphore: Arc<Semaphore>,
     active_connections: Arc<AtomicUsize>,
+    /// The data-plane connection caps and header-read timeout, shared with the HTTPS
+    /// passthrough and the TLS listener.
+    connection_limiter: Arc<crate::accept_policy::ConnectionLimiter>,
     metrics_manager: Option<Arc<tokio::sync::RwLock<crate::metrics::MetricsManager>>>,
     logger_manager: Option<Arc<Mutex<LoggerManager>>>,
     /// In-flight request tracker for download coalescing
@@ -1684,21 +1727,23 @@ impl HttpProxy {
                 }
 
                 // HTTP path uses port 80 (the HTTP proxy's operating port)
-                let policy = Arc::new(DestinationPolicy::new(
-                    config.server.http_port,
-                    connect_allowlist,
-                    endpoint_override_ips,
-                ));
+                let policy = Arc::new(
+                    DestinationPolicy::new(
+                        config.server.http_port,
+                        connect_allowlist,
+                        endpoint_override_ips,
+                    )
+                    .with_endpoint_overrides(
+                        crate::connection_pool::EndpointOverrides::from_config(
+                            &config.connection_pool.endpoint_overrides,
+                        ),
+                    ),
+                );
 
                 // Create a dedicated resolver for policy checks
-                use hickory_resolver::config::{ResolverConfig, CLOUDFLARE, GOOGLE};
-                let mut resolver_config = ResolverConfig::default();
-                for ns in GOOGLE.udp_and_tcp() {
-                    resolver_config.add_name_server(ns);
-                }
-                for ns in CLOUDFLARE.udp_and_tcp() {
-                    resolver_config.add_name_server(ns);
-                }
+                let resolver_config = crate::connection_pool::upstream_resolver_config(
+                    &config.connection_pool.dns_servers,
+                );
                 let resolver = Arc::new(
                     crate::connection_pool::build_resolver(
                         resolver_config,
@@ -1738,6 +1783,9 @@ impl HttpProxy {
         ));
         let request_semaphore = Arc::new(Semaphore::new(config.server.max_concurrent_requests));
         let active_connections = Arc::new(AtomicUsize::new(0));
+        let connection_limiter = Arc::new(crate::accept_policy::ConnectionLimiter::from_config(
+            &config.server,
+        ));
 
         // Build proxy identification Referer header value at startup
         let proxy_referer = if config.server.add_referer_header {
@@ -1777,6 +1825,7 @@ impl HttpProxy {
             range_handler,
             request_semaphore,
             active_connections,
+            connection_limiter,
             metrics_manager: None,
             logger_manager: None,
             inflight_tracker: Arc::new(InFlightTracker::new()),
@@ -1857,6 +1906,12 @@ impl HttpProxy {
     /// Get active connections counter for metrics reporting
     pub fn get_active_connections(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.active_connections)
+    }
+
+    /// The connection caps and header-read timeout this proxy's listeners share. `main` hands
+    /// it to the HTTPS passthrough and the TLS listener, and to metrics.
+    pub fn get_connection_limiter(&self) -> Arc<crate::accept_policy::ConnectionLimiter> {
+        Arc::clone(&self.connection_limiter)
     }
 
     /// Get reference to config for TLS proxy listener
@@ -1942,6 +1997,18 @@ impl HttpProxy {
                         Ok((stream, addr)) => {
                             debug!("HTTP connection from {}", addr);
 
+                            // Closed with no response: answering would mean reading a request,
+                            // which is the work the cap exists to refuse.
+                            let connection_permit =
+                                match self.connection_limiter.try_acquire(addr.ip()) {
+                                    Ok(permit) => permit,
+                                    Err(reason) => {
+                                        self.connection_limiter.record_refusal(reason, addr);
+                                        drop(stream);
+                                        continue;
+                                    }
+                                };
+
                             // Set TCP_NODELAY to disable Nagle's algorithm for lower latency
                             if let Err(e) = stream.set_nodelay(true) {
                                 warn!("Failed to set TCP_NODELAY for {}: {}", addr, e);
@@ -1978,6 +2045,7 @@ impl HttpProxy {
                                     destination_policy,
                                     policy_resolver,
                                     inflight_ledger,
+                                    connection_permit,
                                 )
                                 .await
                                 {
@@ -2044,13 +2112,17 @@ impl HttpProxy {
         destination_policy: Option<Arc<DestinationPolicy>>,
         policy_resolver: Option<Arc<TokioResolver>>,
         inflight_ledger: Arc<crate::inflight_ledger::InflightLedger>,
+        connection_permit: crate::accept_policy::ConnectionPermit,
     ) -> Result<()> {
         let io = TokioIo::new(stream);
+        let requests_started = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let requests_seen = Arc::clone(&requests_started);
 
         // Track active connection
         active_connections.fetch_add(1, Ordering::Relaxed);
 
         let service = service_fn(move |req| {
+            requests_seen.fetch_add(1, Ordering::Relaxed);
             let config = Arc::clone(&config);
             let cache_manager = Arc::clone(&cache_manager);
             let s3_client = Arc::clone(&s3_client);
@@ -2085,7 +2157,13 @@ impl HttpProxy {
             }
         });
 
-        if let Err(err) = http1::Builder::new().serve_connection(io, service).await {
+        let limiter = connection_permit.limiter();
+        let result = crate::accept_policy::http1_builder(limiter.header_read_timeout())
+            .serve_connection(io, service)
+            .await;
+        if result.as_ref().is_err_and(|err| err.is_timeout()) {
+            limiter.on_header_read_timeout(requests_started.load(Ordering::Relaxed), addr);
+        } else if let Err(err) = result {
             // Check if this is a client-initiated cancellation or write error
             let err_str = err.to_string();
             if err_str.contains("connection closed")
@@ -5149,6 +5227,7 @@ impl HttpProxy {
                     &s3_client,
                     &range_handler,
                     resolved_settings.get_ttl,
+                    proxy_referer,
                     permit.clone(),
                 )
                 .await
@@ -5655,6 +5734,11 @@ impl HttpProxy {
                                             );
                                         }
 
+                                        add_revalidation_referer(
+                                            &mut validation_headers,
+                                            &header_map,
+                                            proxy_referer,
+                                        );
                                         // Build S3 request context for conditional validation
                                         let validation_context =
                                             crate::s3_client::build_s3_request_context(
@@ -5669,6 +5753,17 @@ impl HttpProxy {
                                         let validation_asked_at = std::time::SystemTime::now();
                                         match s3_client.forward_request(validation_context).await {
                                             Ok(response) => {
+                                                // S3's answer to the revalidation `record_ttl_revalidation` counted above.
+                                                if let Some(ref mm) = metrics_manager {
+                                                    let mm = mm.clone();
+                                                    let status = response.status;
+                                                    tokio::spawn(async move {
+                                                        mm.read()
+                                                            .await
+                                                            .record_ttl_revalidation_outcome(status)
+                                                            .await;
+                                                    });
+                                                }
                                                 // R8 — same rule as the range path: the
                                                 // response's ETag decides currency, not
                                                 // the status. This site is not exposed
@@ -6513,7 +6608,22 @@ impl HttpProxy {
                         "SSE-C PUT",
                     )
                     .await;
-                    Self::settle_request_spelling(&cache_manager, spelling, effect, &budget).await;
+                    Self::settle_request_spelling(
+                        &cache_manager,
+                        spelling.clone(),
+                        effect,
+                        &budget,
+                    )
+                    .await;
+                    Self::settle_write_after_result(
+                        &response,
+                        &cache_manager,
+                        Some(cache_key.as_str()),
+                        "PUT",
+                        spelling,
+                        &budget,
+                        "SSE-C PUT",
+                    );
                 }
             }
             return Ok(response);
@@ -6831,7 +6941,23 @@ impl HttpProxy {
             {
                 Ok(response) => {
                     let effect = crate::signed_request_proxy::write_effect(&response, false);
-                    Self::settle_request_spelling(&cache_manager, spelling, effect, &budget).await;
+                    Self::settle_request_spelling(
+                        &cache_manager,
+                        spelling.clone(),
+                        effect,
+                        &budget,
+                    )
+                    .await;
+                    // The handler settles the canonical key on the result itself.
+                    Self::settle_write_after_result(
+                        &response,
+                        &cache_manager,
+                        None,
+                        "PUT",
+                        spelling,
+                        &budget,
+                        "signed PUT",
+                    );
                     Ok(response)
                 }
                 Err(crate::ProxyError::RequestBodyTooLarge {
@@ -6949,7 +7075,16 @@ impl HttpProxy {
             "signed PUT",
         )
         .await;
-        Self::settle_request_spelling(cache_manager, spelling, effect, budget).await;
+        Self::settle_request_spelling(cache_manager, spelling.clone(), effect, budget).await;
+        Self::settle_write_after_result(
+            &response,
+            cache_manager,
+            Some(cache_key),
+            "PUT",
+            spelling,
+            budget,
+            "signed PUT",
+        );
 
         Ok(response)
     }
@@ -6992,7 +7127,17 @@ impl HttpProxy {
                     "unsigned PUT",
                 )
                 .await;
-                Self::settle_request_spelling(cache_manager, spelling, effect, budget).await;
+                Self::settle_request_spelling(cache_manager, spelling.clone(), effect, budget)
+                    .await;
+                Self::settle_write_after_result(
+                    &response,
+                    cache_manager,
+                    Some(cache_key),
+                    "PUT",
+                    spelling,
+                    budget,
+                    "unsigned PUT",
+                );
                 Ok(response)
             }
             Err(e) => {
@@ -7276,7 +7421,18 @@ impl HttpProxy {
         {
             Ok(response) => {
                 let effect = crate::signed_request_proxy::write_effect(&response, false);
-                Self::settle_request_spelling(&cache_manager, spelling, effect, &budget).await;
+                Self::settle_request_spelling(&cache_manager, spelling.clone(), effect, &budget)
+                    .await;
+                // The handler settles the canonical key on the result itself.
+                Self::settle_write_after_result(
+                    &response,
+                    &cache_manager,
+                    None,
+                    "PUT",
+                    spelling,
+                    &budget,
+                    "unsigned PUT",
+                );
                 Ok(response)
             }
             Err(crate::ProxyError::RequestBodyTooLarge {
@@ -7575,13 +7731,34 @@ impl HttpProxy {
                 Ok(response) => {
                     let effect = crate::signed_request_proxy::write_effect(&response, false);
                     if is_completion {
+                        // One write, one budget: the settle at the head and the settle on
+                        // the result share it.
+                        let budget = cache_manager.write_delay_budget();
                         Self::settle_completed_multipart_upload(
                             &uri,
                             &host,
                             &cache_manager,
                             effect,
+                            &budget,
                         )
                         .await;
+                        // Again on the result, before the end of the response reaches the
+                        // client: S3 sends the `200` before it has completed the upload.
+                        let (uri, host, cache_manager) =
+                            (uri.clone(), host.clone(), Arc::clone(&cache_manager));
+                        crate::signed_request_proxy::after_result(
+                            &response,
+                            move |result| async move {
+                                Self::settle_completed_multipart_upload(
+                                    &uri,
+                                    &host,
+                                    &cache_manager,
+                                    result.effect(),
+                                    &budget,
+                                )
+                                .await;
+                            },
+                        );
                     }
                     Ok(response)
                 }
@@ -7594,6 +7771,7 @@ impl HttpProxy {
                             &host,
                             &cache_manager,
                             crate::signed_request_proxy::WriteEffect::Applied,
+                            &cache_manager.write_delay_budget(),
                         )
                         .await;
                     }
@@ -11397,6 +11575,11 @@ impl HttpProxy {
                                         );
                                     }
 
+                                    add_revalidation_referer(
+                                        &mut validation_headers,
+                                        &client_headers,
+                                        proxy_referer,
+                                    );
                                     // Build S3 request context for conditional validation
                                     let validation_context =
                                         crate::s3_client::build_s3_request_context(
@@ -11411,6 +11594,17 @@ impl HttpProxy {
                                     let validation_asked_at = std::time::SystemTime::now();
                                     match s3_client.forward_request(validation_context).await {
                                         Ok(response) => {
+                                            // S3's answer to the revalidation `record_ttl_revalidation` counted above.
+                                            if let Some(ref mm) = metrics_manager {
+                                                let mm = mm.clone();
+                                                let status = response.status;
+                                                tokio::spawn(async move {
+                                                    mm.read()
+                                                        .await
+                                                        .record_ttl_revalidation_outcome(status)
+                                                        .await;
+                                                });
+                                            }
                                             // R8 — THE RESPONSE'S ETag IS THE
                                             // AUTHORITY, NOT ITS STATUS.
                                             //
@@ -13528,6 +13722,10 @@ impl HttpProxy {
                         range_spec.start, range_spec.end, reason.as_str(), cache_key
                     );
                     BUFFERED_SERVE_HEALING_REFETCHES_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    // The streamed cache-miss path adds no Referer of its own, so the refetch
+                    // takes the proxy's here, as every other request the proxy sends to S3 does.
+                    let mut header_map = header_map;
+                    add_proxy_referer(&mut header_map, proxy_referer);
                     return Self::stream_range_from_s3_with_caching(
                         method,
                         forward_uri,
@@ -14876,11 +15074,15 @@ impl HttpProxy {
         let mut is_ram_hit = false;
         // Both cache-recovery paths below may need a complete upstream range
         // fetch. Build the request representation once so a cache hole degrades
-        // to a miss instead of becoming a response-construction failure.
-        let fallback_headers: HashMap<String, String> = crate::s3_client::header_map_to_string_map(
-            headers,
-            crate::s3_client::NonTextHeaderValue::Empty,
-        );
+        // to a miss instead of becoming a response-construction failure. The
+        // merge fallback's refetch is a request the proxy builds, so it carries
+        // the proxy's Referer; every forward below adds the same one.
+        let mut fallback_headers: HashMap<String, String> =
+            crate::s3_client::header_map_to_string_map(
+                headers,
+                crate::s3_client::NonTextHeaderValue::Empty,
+            );
+        add_proxy_referer(&mut fallback_headers, proxy_referer);
         let host_header = headers
             .get(hyper::header::HOST)
             .and_then(|value| value.to_str().ok());
@@ -15118,11 +15320,12 @@ impl HttpProxy {
                             }
                         }
 
-                        let s3_headers_map: HashMap<String, String> =
+                        let mut s3_headers_map: HashMap<String, String> =
                             crate::s3_client::header_map_to_string_map(
                                 &s3_headers,
                                 crate::s3_client::NonTextHeaderValue::Empty,
                             );
+                        add_proxy_referer(&mut s3_headers_map, proxy_referer);
 
                         // Build absolute URI for S3 request. The authority carries any
                         // explicit upstream port from the signed Host header so the
@@ -16720,6 +16923,7 @@ impl HttpProxy {
 
         // The fill's version witness, before the revalidation request.
         let fill_witness = cache_manager.capture_fill_witness(&cache_key).await;
+        add_revalidation_referer(&mut conditional_headers, &headers, proxy_referer);
         let context = build_s3_request_context(
             method.clone(),
             uri.clone(),
@@ -17170,6 +17374,7 @@ impl HttpProxy {
         s3_client: &Arc<dyn S3ClientApi + Send + Sync>,
         range_handler: &Arc<RangeHandler>,
         get_ttl: Duration,
+        proxy_referer: &Option<String>,
         permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     ) -> Option<std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible>> {
         let metadata = match cache_manager.get_metadata_cached(cache_key).await {
@@ -17189,6 +17394,7 @@ impl HttpProxy {
         }
         let mut validation_headers = header_map.clone();
         validation_headers.insert("if-none-match".to_string(), etag.clone());
+        add_revalidation_referer(&mut validation_headers, header_map, proxy_referer);
         let context = build_s3_request_context(
             Method::HEAD,
             uri.clone(),
@@ -17648,6 +17854,7 @@ impl HttpProxy {
             );
         }
 
+        add_revalidation_referer(&mut conditional_headers, &headers, proxy_referer);
         let context = build_s3_request_context(
             method.clone(),
             uri.clone(),
@@ -18285,6 +18492,7 @@ impl HttpProxy {
             );
         }
 
+        add_revalidation_referer(&mut conditional_headers, &headers, proxy_referer);
         let context = build_s3_request_context(
             method.clone(),
             uri.clone(),
@@ -18492,15 +18700,7 @@ impl HttpProxy {
         if !last_modified.is_empty() {
             conditional_headers.insert("if-modified-since".to_string(), last_modified);
         }
-        let auth_header_owned: Option<String> = conditional_headers
-            .get("authorization")
-            .or_else(|| conditional_headers.get("Authorization"))
-            .cloned();
-        maybe_add_referer(
-            &mut conditional_headers,
-            proxy_referer,
-            auth_header_owned.as_deref(),
-        );
+        add_revalidation_referer(&mut conditional_headers, &headers, proxy_referer);
         let context = build_s3_request_context(
             method.clone(),
             uri.clone(),
@@ -21001,9 +21201,15 @@ impl HttpProxy {
                         fill_witness.clone(),
                     )
                     .await
-                } else if s3_response.status == StatusCode::OK && full_object {
+                } else if s3_response.status == StatusCode::OK
+                    && full_object
+                    && whole_object_200_fits_range_spec(&s3_response.headers, &range_spec)
+                {
                     // The no-Range fetch: the `200` body is the whole
                     // object, which is exactly `range_spec`, so it is cached as that range.
+                    // An `x-amz-te: append-md5` answer (the object plus S3's MD5 trailer) or
+                    // one whose `Content-Length` is not the range's does not fit, and takes the
+                    // uncached arm below.
                     debug!("S3 returned 200 OK for a full-object fetch, streaming with caching");
                     Self::convert_s3_response_to_http_with_caching(
                         s3_response,
@@ -21022,7 +21228,8 @@ impl HttpProxy {
                     // A `200` to a ranged fetch is the whole object, not `range_spec`: S3
                     // answers a client `If-Range` naming another version this way. Pass it
                     // through uncached. Committing it as `range_spec` would label the
-                    // object's leading bytes as the requested offset.
+                    // object's leading bytes as the requested offset. A no-Range fetch's
+                    // `200` that does not fit `range_spec` is passed through the same way.
                     debug!(
                         "S3 answered a ranged fetch with 200 (whole object); passing it through uncached: cache_key={}, range={}-{}",
                         cache_key, range_spec.start, range_spec.end
@@ -21437,6 +21644,16 @@ impl HttpProxy {
         what: &str,
     ) {
         use crate::signed_request_proxy::WriteEffect;
+        // UNSHARDABLE-KEY GUARD. A key that cannot be sharded (a bucket root, or a bucket
+        // named with a leading `_` or `.`) is never cached, so there is nothing to settle, and
+        // a stamp would land at the `metadata/` root fallback, where no walk or reaper looks.
+        if !CacheManager::is_shardable_cache_key(cache_key) {
+            debug!(
+                "Cache bypass (unshardable_cache_key): {} settles nothing: cache_key={}",
+                what, cache_key
+            );
+            return;
+        }
         let (result, verb) = match effect {
             WriteEffect::Applied => (
                 cache_manager
@@ -21459,6 +21676,35 @@ impl HttpProxy {
             );
         }
     }
+    /// [`Self::settle_write`] for `cache_key`, when given, and [`Self::settle_request_spelling`]
+    /// for `spelling` again, on the result of `response`'s passed-through body and before the
+    /// end of that body reaches the client ([`crate::signed_request_proxy::after_result`]). A
+    /// CompleteMultipartUpload, CopyObject or UploadPartCopy `200` arrives before S3 has done
+    /// the write, so the settle its head ran can be followed by a GET that caches the replaced
+    /// version; this one runs once S3's result is in, with the effect the result has. Nothing
+    /// for a buffered response.
+    fn settle_write_after_result(
+        response: &Response<BoxBody<Bytes, hyper::Error>>,
+        cache_manager: &Arc<CacheManager>,
+        cache_key: Option<&str>,
+        operation: &'static str,
+        spelling: Option<(String, &'static str)>,
+        budget: &crate::cache::CacheDelayBudget,
+        what: &'static str,
+    ) {
+        let cache_manager = Arc::clone(cache_manager);
+        let cache_key = cache_key.map(str::to_string);
+        let budget = budget.clone();
+        crate::signed_request_proxy::after_result(response, move |result| async move {
+            let effect = result.effect();
+            if let Some(cache_key) = &cache_key {
+                Self::settle_write(&cache_manager, cache_key, operation, effect, &budget, what)
+                    .await;
+            }
+            Self::settle_request_spelling(&cache_manager, spelling, effect, &budget).await;
+        });
+    }
+
     /// Invalidate and stamp, as a single-object write does, the cache key of each of
     /// `object_keys` in the bucket behind `bucket_prefix`.
     /// `operation` is `"DELETE"` or `"PUT"`, both of which stamp the write-order marker;
@@ -21511,6 +21757,13 @@ impl HttpProxy {
         budget: &crate::cache::CacheDelayBudget,
     ) {
         use futures::StreamExt;
+        // A key that cannot be sharded is never cached, so it is never settled (the guard in
+        // `settle_write`): a DeleteObjects or form POST names keys in a bucket the proxy
+        // reserves, such as `_x`, with its body.
+        let cache_keys: Vec<String> = cache_keys
+            .into_iter()
+            .filter(|k| CacheManager::is_shardable_cache_key(k))
+            .collect();
         if effect == crate::signed_request_proxy::WriteEffect::NotApplied {
             return;
         }
@@ -21684,21 +21937,21 @@ impl HttpProxy {
     /// origin suppresses the invalidation, and an `Unresolved` verdict still invalidates.
     ///
     /// The upstream completion is already acknowledged by the time this runs, so a failure
-    /// is logged and never surfaced, and the wait is capped by the write-delay budget: no
-    /// write is failed or delayed indefinitely for a cache reason.
+    /// is logged and never surfaced, and the wait is capped by `budget`, the write's
+    /// write-delay budget: no write is failed or delayed indefinitely for a cache reason.
     async fn settle_completed_multipart_upload(
         uri: &Uri,
         host: &str,
         cache_manager: &Arc<CacheManager>,
         effect: crate::signed_request_proxy::WriteEffect,
+        budget: &crate::cache::CacheDelayBudget,
     ) {
         if effect == crate::signed_request_proxy::WriteEffect::NotApplied {
             return;
         }
         let cache_key = CacheManager::generate_cache_key(uri.path(), Some(host));
-        let budget = cache_manager.write_delay_budget();
         let origin = cache_manager
-            .origin_verdict_budgeted(&cache_key, host, &budget)
+            .origin_verdict_budgeted(&cache_key, host, budget)
             .await;
         if !origin.permits_cache() && origin != crate::origin_identity::OriginVerdict::Unresolved {
             origin.record_bypass();
@@ -21715,12 +21968,12 @@ impl HttpProxy {
             &cache_key,
             "CompleteMultipartUpload",
             effect,
-            &budget,
+            budget,
             "an unsigned CompleteMultipartUpload",
         )
         .await;
         let spelling = Self::request_spelling_write_key(&Method::POST, uri, host, &cache_key);
-        Self::settle_request_spelling(cache_manager, spelling, effect, &budget).await;
+        Self::settle_request_spelling(cache_manager, spelling, effect, budget).await;
     }
 
     /// DeleteObjects (`POST /{bucket}?delete`), signed or anonymous.
@@ -25205,9 +25458,6 @@ mod head_listing_one_read_tests {
                     .expect("default pool"),
             ))
         }
-        fn has_endpoint_overrides(&self) -> bool {
-            false
-        }
         async fn set_metrics_manager(
             &self,
             _metrics_manager: Arc<tokio::sync::RwLock<crate::metrics::MetricsManager>>,
@@ -27594,9 +27844,6 @@ mod head_listing_one_read_tests {
         ) -> Arc<tokio::sync::RwLock<crate::connection_pool::ConnectionPoolManager>> {
             NoS3.get_connection_pool()
         }
-        fn has_endpoint_overrides(&self) -> bool {
-            false
-        }
         async fn set_metrics_manager(
             &self,
             _metrics_manager: Arc<tokio::sync::RwLock<crate::metrics::MetricsManager>>,
@@ -27797,9 +28044,6 @@ mod head_listing_one_read_tests {
             &self,
         ) -> Arc<tokio::sync::RwLock<crate::connection_pool::ConnectionPoolManager>> {
             NoS3.get_connection_pool()
-        }
-        fn has_endpoint_overrides(&self) -> bool {
-            false
         }
         async fn set_metrics_manager(
             &self,

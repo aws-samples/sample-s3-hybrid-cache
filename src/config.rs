@@ -333,6 +333,26 @@ pub struct ServerConfig {
     /// Requirement: IMA 7.1-7.5, 7.8
     #[serde(default = "default_max_inflight_buffer_bytes")]
     pub max_inflight_buffer_bytes: u64,
+    /// Most connections the data-plane listeners hold open at once, counted over the HTTP
+    /// listener, the HTTPS passthrough and the TLS listener together (default 10000; 0 removes
+    /// the cap). A connection past the cap is closed at accept with no response.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+    /// Most connections open at once from one client IP address on those listeners (default
+    /// 2500; 0 removes the cap). Behind a load balancer that does not preserve client
+    /// addresses every connection carries the balancer's address, so the cap binds on the
+    /// balancer once it holds more than this many connections to one proxy.
+    #[serde(default = "default_max_connections_per_source_ip")]
+    pub max_connections_per_source_ip: usize,
+    /// How long a connection on the HTTP and TLS listeners may take to deliver a request head
+    /// in full, including the wait for the first byte of each head (default 75s; "0s" turns it
+    /// off). It also bounds the TLS listener's handshake, and closes an idle keep-alive
+    /// connection after this long.
+    #[serde(
+        deserialize_with = "duration_serde::deserialize",
+        default = "default_header_read_timeout"
+    )]
+    pub header_read_timeout: Duration,
     /// Optional TLS proxy listener configuration
     #[serde(default)]
     pub tls: Option<TlsConfig>,
@@ -359,6 +379,25 @@ fn default_max_concurrent_requests() -> usize {
     // the combined 2.5.0 feature, G3. Lands on this doc's own
     // "large deployment: 300-1000+" figure rather than an arbitrary multiplier.
     1000
+}
+
+/// 10,000 connections: ten for each of the 1,000 default request permits, so idle pooled
+/// connections never meet the cap first. Each connection holds a file descriptor, so the cap
+/// binds only where the process's open-file limit is above it.
+fn default_max_connections() -> usize {
+    10_000
+}
+
+fn default_max_connections_per_source_ip() -> usize {
+    2_500
+}
+
+/// 75 seconds. The AWS SDK for Java 2.x closes a pooled connection that has been idle for 60
+/// seconds, so a proxy close at 60 seconds would race it; at 75 the SDK retires its idle
+/// connections first. S3 itself closes a silent or idle connection after about 23 seconds, so a
+/// client that works against S3 sends its head well inside this.
+fn default_header_read_timeout() -> Duration {
+    Duration::from_secs(75)
 }
 
 fn default_request_timeout() -> Duration {
@@ -491,6 +530,9 @@ impl Default for ServerConfig {
             max_buffered_request_body_bytes: default_max_buffered_request_body_bytes(),
             write_cache_tee_channel_depth: default_write_cache_tee_channel_depth(),
             max_inflight_buffer_bytes: default_max_inflight_buffer_bytes(),
+            max_connections: default_max_connections(),
+            max_connections_per_source_ip: default_max_connections_per_source_ip(),
+            header_read_timeout: default_header_read_timeout(),
             tls: None,
         }
     }
@@ -2533,6 +2575,12 @@ pub struct ConnectionPoolConfig {
     /// Example: {"s3.us-west-2.amazonaws.com": ["10.0.1.100", "10.0.2.100"]}
     #[serde(default)]
     pub endpoint_overrides: std::collections::HashMap<String, Vec<String>>,
+    /// Offer only TLS 1.2 to hosts matched by `endpoint_overrides` (default: false).
+    /// With the default, those hosts get the same configuration as every other host, TLS 1.2
+    /// and 1.3 with the server choosing. Set it to `true` to restore the 3.0.7 behaviour if an
+    /// endpoint or network path mishandles a TLS 1.3-capable ClientHello.
+    #[serde(default)]
+    pub endpoint_overrides_tls12_only: bool,
     /// Per-destination upstream transport overrides. Empty (default) means the feature
     /// is off and every caching-egress destination gets verified TLS on port 443, exactly
     /// as a build without this feature. Each entry maps a host-matcher-and-port key
@@ -2763,6 +2811,7 @@ impl Default for ConnectionPoolConfig {
             pool_check_interval: default_pool_check_interval(),
             dns_servers: default_dns_servers(),
             endpoint_overrides: std::collections::HashMap::new(),
+            endpoint_overrides_tls12_only: false,
             upstream_overrides: std::collections::HashMap::new(),
             ip_distribution_enabled: true,
             dns_ip_strategy: default_dns_ip_strategy(),
@@ -3305,6 +3354,9 @@ impl Default for Config {
                 max_buffered_request_body_bytes: default_max_buffered_request_body_bytes(),
                 write_cache_tee_channel_depth: default_write_cache_tee_channel_depth(),
                 max_inflight_buffer_bytes: default_max_inflight_buffer_bytes(),
+                max_connections: default_max_connections(),
+                max_connections_per_source_ip: default_max_connections_per_source_ip(),
+                header_read_timeout: default_header_read_timeout(),
                 tls: None,
             },
             cache: CacheConfig {
@@ -3375,6 +3427,7 @@ impl Default for Config {
                 pool_check_interval: Duration::from_secs(10), // 10 seconds
                 dns_servers: Vec::new(),                // Default: Google DNS + Cloudflare DNS
                 endpoint_overrides: std::collections::HashMap::new(),
+                endpoint_overrides_tls12_only: false,
                 upstream_overrides: std::collections::HashMap::new(),
                 ip_distribution_enabled: true,
                 dns_ip_strategy: default_dns_ip_strategy(),
@@ -3520,6 +3573,7 @@ impl Config {
         // Health and metrics bind addresses must be IP addresses; a value that does not
         // parse is refused here rather than falling back to every interface at bind time.
         config.validate_listener_addresses()?;
+        config.validate_dns_servers()?;
         // Validate download bandwidth QoS configuration (compiles regex at startup)
         if let Err(e) = config.download_bandwidth.validate() {
             return Err(ProxyError::ConfigError(format!(
@@ -4423,6 +4477,27 @@ impl Config {
         }
     }
 
+    /// Reject a non-empty `connection_pool.dns_servers` in which no entry is an IP address.
+    ///
+    /// Every upstream resolver is built from this list, so a list with no usable entry would
+    /// leave the proxy with a resolver that has no server and fails every lookup. An empty
+    /// list means the public resolvers and is accepted; an entry that does not parse beside a
+    /// good one is skipped with a warning when the resolver is built.
+    fn validate_dns_servers(&self) -> Result<()> {
+        let servers = &self.connection_pool.dns_servers;
+        if servers.is_empty()
+            || servers
+                .iter()
+                .any(|s| s.parse::<std::net::IpAddr>().is_ok())
+        {
+            return Ok(());
+        }
+        Err(ProxyError::ConfigError(format!(
+            "connection_pool.dns_servers has no valid entry: {:?}. Each entry must be an IP \
+             address such as \"10.0.0.2\". Remove the field to use the public resolvers.",
+            servers
+        )))
+    }
     /// Validate TLS proxy listener configuration.
     /// Checks TlsConfig fields and ensures tls_proxy_port does not conflict with other ports.
     /// Requirements: 6.2, 6.3, 6.5
@@ -6168,6 +6243,7 @@ pool_check_interval: "20s"
             pool_check_interval: Duration::from_secs(5),
             dns_servers: Vec::new(),
             endpoint_overrides: std::collections::HashMap::new(),
+            endpoint_overrides_tls12_only: false,
             ip_distribution_enabled: false,
             max_idle_per_ip: 10,
             ..Default::default()
@@ -10860,6 +10936,82 @@ logging:
         );
     }
 
+    /// A config written before the listener limits existed parses with the defaults: the
+    /// connection cap, the per-source cap and the header-read timeout on.
+    #[test]
+    fn minimal_config_applies_the_listener_limit_defaults() {
+        let yaml = r#"
+cache:
+  cache_dir: "./cache"
+logging:
+  access_log_dir: "./logs/access"
+  app_log_dir: "./logs/app"
+"#;
+        let config: Config = serde_yaml_ng::from_str(yaml).expect("minimal config must parse");
+        assert_eq!(config.server.max_connections, 10_000);
+        assert_eq!(config.server.max_connections_per_source_ip, 2_500);
+        assert_eq!(config.server.header_read_timeout, Duration::from_secs(75));
+        let defaults = Config::default();
+        assert_eq!(defaults.server.max_connections, 10_000);
+        assert_eq!(defaults.server.max_connections_per_source_ip, 2_500);
+        assert_eq!(defaults.server.header_read_timeout, Duration::from_secs(75));
+        let server = ServerConfig::default();
+        assert_eq!(server.max_connections, 10_000);
+        assert_eq!(server.max_connections_per_source_ip, 2_500);
+        assert_eq!(server.header_read_timeout, Duration::from_secs(75));
+    }
+    /// An explicit `0` still means no per-source cap, and a config that sets only the other
+    /// listener limits keeps the 2500 default.
+    #[test]
+    fn per_source_cap_zero_parses_as_no_cap() {
+        let yaml = r#"
+server:
+  max_connections_per_source_ip: 0
+cache:
+  cache_dir: "./cache"
+logging:
+  access_log_dir: "./logs/access"
+  app_log_dir: "./logs/app"
+"#;
+        let config: Config = serde_yaml_ng::from_str(yaml).expect("config must parse");
+        assert_eq!(config.server.max_connections_per_source_ip, 0);
+        let limiter = crate::accept_policy::ConnectionLimiter::from_config(&config.server);
+        assert_eq!(limiter.metrics().max_connections_per_source_ip, 0);
+        let yaml = r#"
+server:
+  max_connections: 500
+cache:
+  cache_dir: "./cache"
+logging:
+  access_log_dir: "./logs/access"
+  app_log_dir: "./logs/app"
+"#;
+        let config: Config = serde_yaml_ng::from_str(yaml).expect("config must parse");
+        assert_eq!(config.server.max_connections_per_source_ip, 2_500);
+    }
+
+    /// The three listener-limit fields parse when set, and "0s" turns the timeout off.
+    #[test]
+    fn the_listener_limit_fields_parse_when_set() {
+        let yaml = r#"
+server:
+  max_connections: 500
+  max_connections_per_source_ip: 50
+  header_read_timeout: "0s"
+cache:
+  cache_dir: "./cache"
+logging:
+  access_log_dir: "./logs/access"
+  app_log_dir: "./logs/app"
+"#;
+        let config: Config = serde_yaml_ng::from_str(yaml).expect("config must parse");
+        assert_eq!(config.server.max_connections, 500);
+        assert_eq!(config.server.max_connections_per_source_ip, 50);
+        assert_eq!(config.server.header_read_timeout, Duration::ZERO);
+        let limiter = crate::accept_policy::ConnectionLimiter::from_config(&config.server);
+        assert_eq!(limiter.header_read_timeout(), None);
+    }
+
     /// THE UPGRADE-CONTRACT ASSERTION for the two removed switches (Ed 2026-10-08). A
     /// config naming `orphan_reclaim_enabled` or `eviction_worklist_enabled`, at `true` or
     /// `false`, alone or together, must load from a real file through `load_from_file`, validate,
@@ -11166,5 +11318,61 @@ mod tunnel_refused_addresses_tests {
             "tunnel_refused_addresses: [\"proxy.example\"]\n"
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod dns_servers_validation_tests {
+    use super::*;
+    fn with_servers(servers: &[&str]) -> Config {
+        let mut config = Config::default();
+        config.connection_pool.dns_servers = servers.iter().map(|s| s.to_string()).collect();
+        config
+    }
+    #[test]
+    fn a_list_with_no_parsable_entry_is_rejected() {
+        let err = with_servers(&["resolver.internal", "not-an-ip"])
+            .validate_dns_servers()
+            .expect_err("no entry parses");
+        assert!(err.to_string().contains("dns_servers"), "{err}");
+    }
+    #[test]
+    fn an_empty_list_and_a_list_with_one_good_entry_are_accepted() {
+        assert!(with_servers(&[]).validate_dns_servers().is_ok());
+        assert!(with_servers(&["10.0.0.2"]).validate_dns_servers().is_ok());
+        assert!(with_servers(&["bogus", "2001:db8::53"])
+            .validate_dns_servers()
+            .is_ok());
+    }
+    /// A config without the field still parses and keeps the public resolvers.
+    #[test]
+    fn a_config_without_dns_servers_parses_to_an_empty_list() {
+        let yaml = "cache:\n  cache_dir: \"./cache\"\nlogging:\n  access_log_dir: \"./logs/access\"\n  app_log_dir: \"./logs/app\"\n";
+        let config: Config = serde_yaml_ng::from_str(yaml).expect("minimal config parses");
+        assert!(config.connection_pool.dns_servers.is_empty());
+        assert!(config.validate_dns_servers().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod endpoint_overrides_tls12_only_tests {
+    use super::*;
+    /// A config written before the field existed parses with the field off, and a minimal
+    /// config (cache dir and log dirs only) still loads.
+    #[test]
+    fn a_config_without_the_field_keeps_tls13_on_for_overrides() {
+        let yaml = "cache:\n  cache_dir: \"./cache\"\nlogging:\n  access_log_dir: \"./logs/access\"\n  app_log_dir: \"./logs/app\"\nconnection_pool:\n  endpoint_overrides:\n    s3.us-west-2.amazonaws.com: [\"10.0.0.1\"]\n";
+        let config: Config = serde_yaml_ng::from_str(yaml).expect("config parses");
+        assert!(!config.connection_pool.endpoint_overrides_tls12_only);
+        assert!(!ConnectionPoolConfig::default().endpoint_overrides_tls12_only);
+        let minimal = "cache:\n  cache_dir: \"./cache\"\nlogging:\n  access_log_dir: \"./logs/access\"\n  app_log_dir: \"./logs/app\"\n";
+        let config: Config = serde_yaml_ng::from_str(minimal).expect("minimal config parses");
+        assert!(!config.connection_pool.endpoint_overrides_tls12_only);
+    }
+    #[test]
+    fn the_field_can_be_set() {
+        let yaml = "cache:\n  cache_dir: \"./cache\"\nlogging:\n  access_log_dir: \"./logs/access\"\n  app_log_dir: \"./logs/app\"\nconnection_pool:\n  endpoint_overrides_tls12_only: true\n";
+        let config: Config = serde_yaml_ng::from_str(yaml).expect("config parses");
+        assert!(config.connection_pool.endpoint_overrides_tls12_only);
     }
 }

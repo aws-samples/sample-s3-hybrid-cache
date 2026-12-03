@@ -20,7 +20,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::TlsConnector;
 use tracing::{debug, error, info, warn};
 
@@ -260,18 +260,6 @@ impl BufferedResponse {
         } else {
             None
         }
-    }
-
-    /// The head, the body, and the reservation, for a caller that reads the body
-    /// and then answers with [`Self::respond`].
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        hyper::http::response::Parts,
-        Bytes,
-        crate::inflight_ledger::Reservation,
-    ) {
-        (self.parts, self.body, self.reservation)
     }
 
     /// The client response. It holds the reservation until its body has been sent or
@@ -1112,10 +1100,11 @@ pub(crate) async fn forward_signed_request_streaming_verbatim_buffered(
     .await
 }
 
-/// [`forward_signed_request_with_body`], returning the buffered response for a
-/// caller that reads its body.
+/// [`forward_signed_request_with_body`] for CompleteMultipartUpload's cache handler, which
+/// parses the result: a `2xx` is passed through, its result going to the work the handler
+/// registers with [`after_result`], and every other response is buffered.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn forward_signed_request_with_body_buffered(
+pub(crate) async fn forward_completion_with_body(
     method: hyper::Method,
     uri: hyper::Uri,
     headers: hyper::HeaderMap,
@@ -1124,8 +1113,8 @@ pub(crate) async fn forward_signed_request_with_body_buffered(
     target_host: &str,
     transport: &UpstreamTransport,
     proxy_referer: Option<&str>,
-) -> Result<BufferedResponse> {
-    forward_signed_request_streaming_buffered(
+) -> Result<CompletionResponse> {
+    let head = forward_and_await_head(
         &method,
         &uri,
         &headers,
@@ -1137,7 +1126,709 @@ pub(crate) async fn forward_signed_request_with_body_buffered(
         u64::MAX,
         None,
     )
+    .await?;
+    match head.pass_through(transport.response_ledger.as_ref())? {
+        Ok(passed) => Ok(CompletionResponse::PassedThrough(passed)),
+        Err(head) => Ok(CompletionResponse::Buffered(
+            head.into_buffered(&method).await?,
+        )),
+    }
+}
+
+/// A CompleteMultipartUpload's upstream response, as [`forward_completion_with_body`]
+/// returns it.
+pub(crate) enum CompletionResponse {
+    /// A `2xx`, passed through. Its result reaches the work registered on its response with
+    /// [`after_result`].
+    PassedThrough(PassedThrough),
+    /// Every other response, buffered.
+    Buffered(BufferedResponse),
+}
+
+/// Whether the request is one of the three writes whose `200` S3 may send before the
+/// write is done, with the XML declaration and then whitespace until the result document is
+/// ready: CompleteMultipartUpload (`POST` with `uploadId` and no `partNumber`), and CopyObject
+/// and UploadPartCopy (`PUT` with `x-amz-copy-source`). Their `2xx` response is not buffered:
+/// its head and the body's XML prolog pass to the client as they arrive
+/// ([`PassThroughBody`]), so the client sees bytes while S3 works, and the result document
+/// follows once the result's cache work has run ([`ResultHold`]). Decided from the request,
+/// before any response byte is read.
+pub(crate) fn response_passes_through(
+    method: &hyper::Method,
+    uri: &hyper::Uri,
+    headers: &hyper::HeaderMap,
+) -> bool {
+    let query = uri.query().unwrap_or("");
+    match *method {
+        hyper::Method::POST => {
+            crate::signed_put_handler::query_has_param(query, "uploadId")
+                && !crate::signed_put_handler::query_has_param(query, "partNumber")
+        }
+        hyper::Method::PUT => headers.contains_key("x-amz-copy-source"),
+        _ => false,
+    }
+}
+
+/// A `2xx` response head with its body passed through. The head carries the body's
+/// [`ResultHold`] as an extension, for [`after_result`].
+pub(crate) struct PassedThrough {
+    pub(crate) parts: hyper::http::response::Parts,
+    pub(crate) body: PassThroughBody,
+}
+
+impl PassedThrough {
+    /// The client response: S3's head, then the body's XML prolog as the upstream sends it,
+    /// then the result document once the result's cache work has run ([`ResultHold`]).
+    pub(crate) fn into_response(self) -> Response<BoxBody<Bytes, hyper::Error>> {
+        Response::from_parts(self.parts, self.body.boxed())
+    }
+}
+
+/// The copy of a passed-through body that reached its end, and the in-flight ledger
+/// reservation that accounts for it until it is dropped.
+pub(crate) struct KeptBody {
+    pub(crate) body: Bytes,
+    _reservation: crate::inflight_ledger::Reservation,
+}
+
+/// Why a passed-through body left no copy to parse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoKeptBody {
+    /// Past the XML prolog the body ran over `BUFFERED_OPERATION_BOUND`; it was still
+    /// passed to the client whole.
+    OverBound,
+    /// The body did not reach its end: the upstream stalled, closed or sent a malformed
+    /// chunk, or the client went away.
+    Aborted,
+}
+
+/// How a passed-through write's response ended: the copy of its body when it reached its
+/// end, or why there is none.
+pub(crate) struct PassedResult {
+    pub(crate) kept: std::result::Result<KeptBody, NoKeptBody>,
+}
+
+impl PassedResult {
+    /// What the result says about the write, for the cache. A result document means S3
+    /// applied it. A `200` carrying an `<Error>` document is judged by its code as an S3
+    /// `5xx` to the write would be ([`s3_server_error_effect`]): `InternalError` may have
+    /// applied it, any other code did not. A body that did not reach its end (the upstream
+    /// stalled, closed or sent a malformed chunk, or the client went away) or that ran past
+    /// the parse bound leaves the outcome unknown, which is treated as applied, as for every
+    /// write whose request was sent in full and whose answer was not read.
+    pub(crate) fn effect(&self) -> WriteEffect {
+        match &self.kept {
+            Ok(kept) if kept.body.windows(7).any(|w| w == b"<Error>") => {
+                s3_server_error_effect(s3_error_code(&kept.body).as_deref(), false)
+            }
+            _ => WriteEffect::Applied,
+        }
+    }
+}
+
+/// Work to run on a passed-through write's [`PassedResult`].
+type ResultWork =
+    Box<dyn FnOnce(Arc<PassedResult>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+enum HoldState {
+    /// The body has not ended; the work registered so far.
+    Waiting(Vec<ResultWork>),
+    /// The body ended with this result.
+    Ended(Arc<PassedResult>),
+}
+
+/// The end of a passed-through body, held for the work its result requires.
+///
+/// S3 sends the `200` head of a CompleteMultipartUpload, CopyObject or UploadPartCopy before
+/// it has done the write, so an invalidation run when the head arrives can be followed by a
+/// GET that reads the replaced version from S3 and caches it. The handler registers the
+/// work that must follow S3's result ([`after_result`]), typically a second invalidation and
+/// stamp of the key. The body passes the XML prolog on as it arrives and holds back
+/// everything after it: the result document. When the body reaches its end,
+/// that work runs with the result, and the body hands the result document (and, chunked, the
+/// terminator) to hyper only once the work has finished, however the upstream split the
+/// document from its end across reads. The work draws on the write's cache-delay budget, so
+/// the result is held about as long as any write's response waits for its cache steps. A body
+/// that fails ends with its error once the work has finished, without the part of the result
+/// it held; one dropped before its end (the client went away) runs the work without waiting
+/// for it.
+#[derive(Clone)]
+pub(crate) struct ResultHold(Arc<std::sync::Mutex<HoldState>>);
+
+impl ResultHold {
+    fn new() -> Self {
+        Self(Arc::new(std::sync::Mutex::new(HoldState::Waiting(
+            Vec::new(),
+        ))))
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, HoldState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Run `work` on the result: when the body ends, or now if it already has.
+    fn register<F, Fut>(&self, work: F)
+    where
+        F: FnOnce(Arc<PassedResult>) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let work: ResultWork =
+            Box::new(move |result| -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                Box::pin(work(result))
+            });
+        let mut state = self.state();
+        match &mut *state {
+            HoldState::Waiting(works) => works.push(work),
+            HoldState::Ended(result) => {
+                let result = Arc::clone(result);
+                drop(state);
+                tokio::spawn(work(result));
+            }
+        }
+    }
+
+    /// End the body with `result`: run the registered work, one after another, on a task of
+    /// its own. Resolves once that work has finished; `None` when there is none to wait for.
+    fn end(&self, result: Arc<PassedResult>) -> Option<oneshot::Receiver<()>> {
+        let previous = std::mem::replace(&mut *self.state(), HoldState::Ended(Arc::clone(&result)));
+        let HoldState::Waiting(works) = previous else {
+            return None;
+        };
+        if works.is_empty() {
+            return None;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            warn!(
+                "Passed-through response to a signed write ended outside the runtime; the cache \
+                 work its result requires did not run"
+            );
+            return None;
+        };
+        let (done, finished) = oneshot::channel();
+        runtime.spawn(async move {
+            for work in works {
+                work(Arc::clone(&result)).await;
+            }
+            let _ = done.send(());
+        });
+        Some(finished)
+    }
+}
+
+/// Run `work` on the result of `response`'s passed-through body before the end of that body
+/// reaches the client ([`ResultHold`]). Nothing for a response that was not passed through.
+/// Work registered after the body ended runs at once.
+pub(crate) fn after_result<F, Fut>(response: &Response<BoxBody<Bytes, hyper::Error>>, work: F)
+where
+    F: FnOnce(Arc<PassedResult>) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    if let Some(hold) = response.extensions().get::<ResultHold>() {
+        hold.register(work);
+    }
+}
+
+/// The longest the end of a passed-through body waits for its [`after_result`] work. That
+/// work draws on the write's cache-delay budget and hands a stamp that does not finish within
+/// it to the background stamp retry, so it ends within about
+/// [`crate::cache::WRITE_CACHE_DELAY_BUDGET`]; this bound only keeps a client from waiting on
+/// work that never ends.
+fn result_hold_bound() -> Duration {
+    crate::cache::WRITE_CACHE_DELAY_BUDGET * 2
+}
+
+/// The copy a passed-through body keeps for the handler's parse, because a `200` can carry
+/// an `<Error>` document, and the bytes it holds back from the client until the result's
+/// work has run ([`ResultHold`]): one buffer serves both. The body's XML prolog
+/// ([`ParseCopy::prolog_len`]) is neither kept nor held: S3 sends the declaration with the
+/// head and then one LF every 15 s to hold the connection open while it works, which can run
+/// for minutes. The declaration carries no part of the result, so passing it early lets no
+/// client read the result before its work. The rest is capped at `BUFFERED_OPERATION_BOUND`,
+/// checked before the append, and each growth is reserved against the in-flight ledger
+/// unrefused, as [`ResponseBuffer`] does: the request was sent, so S3 may have executed the
+/// write. Past the cap the copy is dropped, what it held goes to the client at once, and the
+/// body streams unheld from there: such a body is not an S3 result document, and its outcome
+/// is unknown.
+struct ParseCopy {
+    bytes: Vec<u8>,
+    reservation: crate::inflight_ledger::Reservation,
+    over_bound: bool,
+    /// The body's XML declaration has passed: a later one is kept.
+    declaration_passed: bool,
+}
+
+impl ParseCopy {
+    fn new(ledger: Option<&Arc<crate::inflight_ledger::InflightLedger>>) -> Self {
+        let reservation = ledger.map_or_else(crate::inflight_ledger::Reservation::none, |ledger| {
+            ledger.reserve_unrefused()
+        });
+        Self {
+            bytes: Vec::new(),
+            reservation,
+            over_bound: false,
+            declaration_passed: false,
+        }
+    }
+    /// How many bytes at the start of `data`, read while nothing is kept, are XML prolog that
+    /// passes at once: whitespace, then the body's first XML declaration (`<?xml`, whitespace,
+    /// through `?>`) when this read holds all of it, then whitespace. A declaration split across
+    /// reads is kept from its `<`, as is a second one, and every byte after it is then held. A
+    /// `<` or a `>` before the `?>` cannot be in a declaration, so that read is kept from its
+    /// `<?xml` too: no element's byte passes early.
+    fn prolog_len(&mut self, data: &[u8]) -> usize {
+        let after_whitespace = |from: usize| {
+            from + data[from..]
+                .iter()
+                .take_while(|b| b.is_ascii_whitespace())
+                .count()
+        };
+        let start = after_whitespace(0);
+        if self.declaration_passed
+            || !data[start..].starts_with(b"<?xml")
+            || !data.get(start + 5).is_some_and(u8::is_ascii_whitespace)
+        {
+            return start;
+        }
+        let rest = &data[start + 5..];
+        match rest.iter().position(|b| matches!(b, b'<' | b'>')) {
+            Some(close) if rest[close] == b'>' && rest[..close].ends_with(b"?") => {
+                self.declaration_passed = true;
+                after_whitespace(start + 5 + close + 1)
+            }
+            _ => start,
+        }
+    }
+
+    /// Keep the bytes of `data` from the first one past the XML prolog, and leave in `data`
+    /// what goes to the client now: the prolog, or, once the copy runs
+    /// past the bound, everything held so far followed by the rest of `data`.
+    fn push(&mut self, data: &mut Vec<u8>) {
+        if self.over_bound {
+            return;
+        }
+        let first = if self.bytes.is_empty() {
+            self.prolog_len(data)
+        } else {
+            0
+        };
+        let kept = data.len() - first;
+        if kept == 0 {
+            return;
+        }
+        let bound = crate::http_proxy::BUFFERED_OPERATION_BOUND as usize;
+        if self.bytes.len() + kept > bound {
+            warn!(
+                bound_bytes = bound,
+                "Passed-through response to a signed write exceeds the buffered-response bound; \
+                 its body is passed on, but not kept for parsing or held for its result's cache \
+                 work"
+            );
+            self.over_bound = true;
+            // With bytes held, `first` is 0: they precede all of `data`.
+            let mut held = std::mem::take(&mut self.bytes);
+            if !held.is_empty() {
+                held.extend_from_slice(data);
+                *data = held;
+            }
+            self.reservation = crate::inflight_ledger::Reservation::none();
+            return;
+        }
+        self.reservation.force_grow(kept as u64);
+        self.bytes.extend_from_slice(&data[first..]);
+        data.truncate(first);
+    }
+
+    /// The copy: the body when it reached its end (`complete`) within the bound.
+    fn finish(self, complete: bool) -> std::result::Result<KeptBody, NoKeptBody> {
+        if !complete {
+            Err(NoKeptBody::Aborted)
+        } else if self.over_bound {
+            Err(NoKeptBody::OverBound)
+        } else {
+            Ok(KeptBody {
+                body: Bytes::from(self.bytes),
+                _reservation: self.reservation,
+            })
+        }
+    }
+}
+
+/// How a passed-through body is framed on the upstream connection.
+enum Framing {
+    Chunked(ChunkedDecoder),
+    Length(u64),
+    /// No chunking and no usable `Content-Length`: the body runs until the upstream closes
+    /// the connection (RFC 9112 § 6.3). `true` once it has.
+    Close(bool),
+}
+
+/// The body of a `2xx` to one of [`response_passes_through`]'s operations, read from the
+/// upstream only when hyper polls for the next frame, under the framing its head declared;
+/// a head with no chunking and no usable `Content-Length` is read until the upstream closes.
+/// The body's XML prolog, S3's declaration and keep-alive whitespace, is passed on as it
+/// arrives; the result document after it is held until the result's cache work has run
+/// ([`ResultHold`]).
+///
+/// The upstream stream is the forward's [`IdleBoundStream`], whose timer is armed only by
+/// a read that finds no byte waiting and disarmed by every read that returns one. A read
+/// happens only when hyper asks for a frame, so while the client is not reading the timer
+/// is not running and cannot expire: it measures origin silence only.
+///
+/// The status has reached the client by the time the body is read, so an upstream stall,
+/// close or malformed chunk cannot become a `504` or `502`: the body ends with an error
+/// and hyper aborts the client connection, without the chunked terminator that would
+/// mark a cut body complete.
+///
+/// The result document, every byte from the first past the XML prolog, is held
+/// back ([`ParseCopy`]) and goes to the client only with the end of the body, after the work
+/// its [`ResultHold`] runs: the held document and the terminator, or the error. So a client
+/// cannot read the result before that work, even when the upstream sends the document in an
+/// earlier read than its terminator. The prolog passes at once.
+pub(crate) struct PassThroughBody(std::sync::Mutex<PassThroughState>);
+
+struct PassThroughState {
+    upstream: Box<dyn AsyncRead + Send + Unpin>,
+    /// Upstream bytes read and not yet decoded.
+    raw: Vec<u8>,
+    framing: Framing,
+    copy: Option<ParseCopy>,
+    hold: ResultHold,
+    /// The end of the body, waiting for the hold's work.
+    release: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    /// The last body bytes, handed on once `release` resolves.
+    tail: Option<Bytes>,
+    /// The result `tail` was cut from, kept until `tail` is handed on so that the held bytes
+    /// stay accounted on the in-flight ledger.
+    tail_result: Option<Arc<PassedResult>>,
+    ended: bool,
+    abort: Option<Pin<Box<dyn Future<Output = Option<hyper::Error>> + Send>>>,
+}
+
+impl PassThroughBody {
+    fn new(
+        upstream: Box<dyn AsyncRead + Send + Unpin>,
+        raw: Vec<u8>,
+        framing: Framing,
+        copy: ParseCopy,
+        hold: ResultHold,
+    ) -> Self {
+        Self(std::sync::Mutex::new(PassThroughState {
+            upstream,
+            raw,
+            framing,
+            copy: Some(copy),
+            hold,
+            release: None,
+            tail: None,
+            tail_result: None,
+            ended: false,
+            abort: None,
+        }))
+    }
+}
+
+impl Body for PassThroughBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<hyper::body::Frame<Bytes>, hyper::Error>>> {
+        self.get_mut()
+            .0
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .poll_frame(cx)
+    }
+}
+
+impl PassThroughState {
+    fn poll_frame(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<hyper::body::Frame<Bytes>, hyper::Error>>> {
+        if let Some(release) = self.release.as_mut() {
+            std::task::ready!(release.as_mut().poll(cx));
+            self.release = None;
+        }
+        if let Some(tail) = self.tail.take() {
+            self.tail_result = None;
+            return Poll::Ready(Some(Ok(hyper::body::Frame::data(tail))));
+        }
+        if let Some(abort) = self.abort.as_mut() {
+            let error = std::task::ready!(abort.as_mut().poll(cx));
+            self.abort = None;
+            return Poll::Ready(error.map(Err));
+        }
+        if self.ended {
+            return Poll::Ready(None);
+        }
+        loop {
+            let mut out = Vec::new();
+            let done = match self.decode(&mut out) {
+                Ok(done) => done,
+                Err(reason) => return self.fail(cx, &reason),
+            };
+            // Leaves in `out` only what passes now; the copy holds the rest.
+            if let Some(copy) = self.copy.as_mut() {
+                copy.push(&mut out);
+            }
+            if done {
+                // The result goes to the hold's work before the held document and the last
+                // bytes go to hyper, which may drop the body without polling it again once a
+                // declared length is met. Prolog bytes read with the end pass first.
+                self.ended = true;
+                let held = self.end_with(true);
+                if held.is_some() {
+                    self.tail = held;
+                } else if !out.is_empty() {
+                    self.tail = Some(Bytes::from(std::mem::take(&mut out)));
+                }
+                if !out.is_empty() {
+                    return Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from(out)))));
+                }
+                return self.poll_frame(cx);
+            }
+            if !out.is_empty() {
+                return Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from(out)))));
+            }
+            let mut scratch = [0u8; 8192];
+            let mut buf = ReadBuf::new(&mut scratch);
+            match Pin::new(&mut self.upstream).poll_read(cx, &mut buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    let e =
+                        upstream_io_error(e, "upstream response body", "Failed to read response");
+                    return self.fail(cx, &e.to_string());
+                }
+                Poll::Ready(Ok(())) if buf.filled().is_empty() => {
+                    if let Framing::Close(closed) = &mut self.framing {
+                        *closed = true;
+                        continue;
+                    }
+                    return self.fail(cx, "the upstream closed before the end of the body");
+                }
+                Poll::Ready(Ok(())) => self.raw.extend_from_slice(buf.filled()),
+            }
+        }
+    }
+
+    /// Move the body bytes in `raw` to `out`; `true` once the body's end has been read.
+    fn decode(&mut self, out: &mut Vec<u8>) -> std::result::Result<bool, String> {
+        match &mut self.framing {
+            Framing::Chunked(decoder) => {
+                decoder
+                    .decode(&mut self.raw, out)
+                    .map_err(|e| e.to_string())?;
+                Ok(decoder.is_done())
+            }
+            Framing::Length(remaining) => {
+                let take = self
+                    .raw
+                    .len()
+                    .min(usize::try_from(*remaining).unwrap_or(usize::MAX));
+                out.extend_from_slice(&self.raw[..take]);
+                self.raw.drain(..take);
+                *remaining -= take as u64;
+                Ok(*remaining == 0)
+            }
+            Framing::Close(closed) => {
+                out.append(&mut self.raw);
+                Ok(*closed)
+            }
+        }
+    }
+
+    fn fail(
+        &mut self,
+        cx: &mut Context<'_>,
+        reason: &str,
+    ) -> Poll<Option<std::result::Result<hyper::body::Frame<Bytes>, hyper::Error>>> {
+        warn!(
+            "Passed-through response to a signed write aborted after its head was sent to the \
+             client: {}",
+            reason
+        );
+        self.ended = true;
+        self.end_with(false);
+        self.abort = Some(Box::pin(body_abort_error()));
+        self.poll_frame(cx)
+    }
+
+    /// End the hold with the copy, `complete` when the body reached its end, and set the end
+    /// of the body to wait for its work, if any. Returns the result document the copy held back
+    /// from the client, to hand on once that work has finished: none for a body that did not
+    /// reach its end, whose held bytes are dropped, or whose copy ran past the bound and so
+    /// held nothing.
+    fn end_with(&mut self, complete: bool) -> Option<Bytes> {
+        let kept = self
+            .copy
+            .take()
+            .map_or(Err(NoKeptBody::Aborted), |copy| copy.finish(complete));
+        let held = kept
+            .as_ref()
+            .ok()
+            .map(|kept| kept.body.clone())
+            .filter(|body| !body.is_empty());
+        let result = Arc::new(PassedResult { kept });
+        if held.is_some() {
+            self.tail_result = Some(Arc::clone(&result));
+        }
+        if let Some(finished) = self.hold.end(result) {
+            self.release = Some(Box::pin(async move {
+                if tokio::time::timeout(result_hold_bound(), finished)
+                    .await
+                    .is_err()
+                {
+                    warn!(
+                        "The cache work a passed-through write's result requires did not \
+                         finish within {:?}; the result and the end of the response go to the \
+                         client without it",
+                        result_hold_bound()
+                    );
+                }
+            }));
+        }
+        held
+    }
+}
+
+impl Drop for PassThroughState {
+    /// A body dropped before its end: the client went away, and S3 may still apply the write.
+    /// The hold's work runs on the unknown outcome; nothing is left to wait for it.
+    fn drop(&mut self) {
+        if !self.ended {
+            self.ended = true;
+            self.end_with(false);
+        }
+    }
+}
+
+/// A `hyper::Error` to end a passed-through body with, so that hyper aborts the client
+/// connection. hyper has no public constructor for one; this takes the parse error of a
+/// client connection that reads a malformed response from an in-memory pipe. `None` only
+/// if that connection does not fail, which hyper's response parser rules out.
+async fn body_abort_error() -> Option<hyper::Error> {
+    let (ours, mut theirs) = tokio::io::duplex(1024);
+    let (mut sender, conn) = match hyper::client::conn::http1::handshake::<
+        _,
+        http_body_util::Empty<Bytes>,
+    >(hyper_util::rt::TokioIo::new(ours))
     .await
+    {
+        Ok(pair) => pair,
+        Err(e) => return Some(e),
+    };
+    let reply = async move {
+        let _ = theirs.write_all(b"\0\r\n\r\n").await;
+        theirs
+    };
+    let request = Request::new(http_body_util::Empty::<Bytes>::new());
+    let (sent, conn, _theirs) = tokio::join!(sender.send_request(request), conn, reply);
+    sent.err().or(conn.err())
+}
+
+/// The longest chunk-size or trailer line a passed-through chunked body may carry.
+const CHUNK_LINE_BOUND: usize = 16 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkState {
+    Size,
+    Data(u64),
+    DataEnd,
+    Trailer,
+    Done,
+}
+
+/// A chunked body decoder fed bytes as they arrive, under the rules
+/// [`decode_chunked_body_bounded`] applies to a whole body: a hex size line, the data and
+/// its CRLF, and a zero-size chunk to end. Trailer lines after it are read and dropped.
+/// Chunk data is passed on as it arrives, so no chunk is held whole.
+struct ChunkedDecoder {
+    state: ChunkState,
+}
+
+impl ChunkedDecoder {
+    fn new() -> Self {
+        Self {
+            state: ChunkState::Size,
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.state == ChunkState::Done
+    }
+
+    /// Decode what `raw` holds, appending chunk data to `out` and removing the bytes
+    /// consumed. An incomplete line stays in `raw` for the next call.
+    fn decode(
+        &mut self,
+        raw: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> std::result::Result<(), ChunkedDecodeError> {
+        let mut pos = 0;
+        loop {
+            match self.state {
+                ChunkState::Done => break,
+                ChunkState::Size | ChunkState::Trailer => {
+                    let Some(end) = find_crlf(&raw[pos..]) else {
+                        if raw.len() - pos > CHUNK_LINE_BOUND {
+                            return Err(ChunkedDecodeError::MalformedChunkSize(
+                                "line too long".to_string(),
+                            ));
+                        }
+                        break;
+                    };
+                    let line = &raw[pos..pos + end];
+                    let empty = line.is_empty();
+                    let size = String::from_utf8_lossy(line).trim().to_string();
+                    pos += end + 2;
+                    if self.state == ChunkState::Trailer {
+                        if empty {
+                            self.state = ChunkState::Done;
+                        }
+                        continue;
+                    }
+                    let n = u64::from_str_radix(&size, 16)
+                        .map_err(|_| ChunkedDecodeError::MalformedChunkSize(size.clone()))?;
+                    self.state = if n == 0 {
+                        ChunkState::Trailer
+                    } else {
+                        ChunkState::Data(n)
+                    };
+                }
+                ChunkState::Data(n) => {
+                    let available = raw.len() - pos;
+                    if available == 0 {
+                        break;
+                    }
+                    let take = available.min(usize::try_from(n).unwrap_or(usize::MAX));
+                    out.extend_from_slice(&raw[pos..pos + take]);
+                    pos += take;
+                    self.state = if take as u64 == n {
+                        ChunkState::DataEnd
+                    } else {
+                        ChunkState::Data(n - take as u64)
+                    };
+                }
+                ChunkState::DataEnd => {
+                    if raw.len() - pos < 2 {
+                        break;
+                    }
+                    if &raw[pos..pos + 2] != b"\r\n" {
+                        return Err(ChunkedDecodeError::TruncatedBeforeTerminator);
+                    }
+                    pos += 2;
+                    self.state = ChunkState::Size;
+                }
+            }
+        }
+        raw.drain(..pos);
+        Ok(())
+    }
 }
 
 /// Forward a signed request with a pre-buffered body
@@ -1291,8 +1982,12 @@ fn header_block_advertises_chunked_transfer_encoding(header_block: &[u8]) -> boo
 ///   budget (Req 2.2, 2.3, 7.1, 7.3). The background cache task that *consumes*
 ///   this channel (incremental decode + `WriteCacheRangeSink`) is wired in a
 ///   later task; this function only owns the send side.
+///
+/// It returns once the final response head has arrived, with the connection and every
+/// byte read so far ([`UpstreamHead`]), for the caller to buffer the rest or pass it
+/// through.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn forward_signed_request_streaming_buffered<B>(
+async fn forward_and_await_head<B>(
     method: &hyper::Method,
     uri: &hyper::Uri,
     headers: &hyper::HeaderMap,
@@ -1303,7 +1998,7 @@ pub(crate) async fn forward_signed_request_streaming_buffered<B>(
     proxy_referer: Option<&str>,
     cap: u64,
     tee: Option<mpsc::Sender<Bytes>>,
-) -> Result<BufferedResponse>
+) -> Result<UpstreamHead>
 where
     B: Body<Data = Bytes> + Unpin,
     B::Error: std::fmt::Display,
@@ -1458,27 +2153,176 @@ where
         tee,
     )
     .await?;
-    let received: Result<BufferedResponse> = async {
-        let mut response = ResponseBuffer::new(
-            crate::http_proxy::BUFFERED_OPERATION_BOUND as usize,
-            transport.response_ledger.as_ref(),
-        );
-        let start = await_final_head(&mut stream, &sent, &mut response).await?;
-        read_response_rest(&mut stream, start, &mut response).await?;
-        let ResponseBuffer {
-            bytes, reservation, ..
-        } = response;
-        debug!("Received raw HTTP response: {} bytes", bytes.len());
+    let mut response = ResponseBuffer::new(
+        crate::http_proxy::BUFFERED_OPERATION_BOUND as usize,
+        transport.response_ledger.as_ref(),
+    );
+    let start = await_final_head(&mut stream, &sent, &mut response)
+        .await
+        .map_err(after_send)?;
+    Ok(UpstreamHead {
+        stream,
+        response,
+        start,
+        path_and_query: path_and_query.to_string(),
+    })
+}
 
-        let (parts, body) = parse_http_response(bytes, method, path_and_query)?;
-        Ok(BufferedResponse {
-            parts,
-            body,
-            reservation,
-        })
+/// [`forward_and_await_head`], with the response read to its end under the completeness
+/// rules of [`has_complete_response_from_pos`] and buffered.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn forward_signed_request_streaming_buffered<B>(
+    method: &hyper::Method,
+    uri: &hyper::Uri,
+    headers: &hyper::HeaderMap,
+    version: hyper::Version,
+    body: B,
+    target_host: &str,
+    transport: &UpstreamTransport,
+    proxy_referer: Option<&str>,
+    cap: u64,
+    tee: Option<mpsc::Sender<Bytes>>,
+) -> Result<BufferedResponse>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    forward_and_await_head(
+        method,
+        uri,
+        headers,
+        version,
+        body,
+        target_host,
+        transport,
+        proxy_referer,
+        cap,
+        tee,
+    )
+    .await?
+    .into_buffered(method)
+    .await
+}
+
+/// A signed write's upstream connection once its final response head has arrived, or
+/// the upstream closed first (`start` is `None`), with every byte read so far.
+struct UpstreamHead {
+    stream: IdleBoundStream<UpstreamStream>,
+    response: ResponseBuffer,
+    start: Option<usize>,
+    path_and_query: String,
+}
+
+impl UpstreamHead {
+    /// Read the rest of the response and buffer it.
+    async fn into_buffered(self, method: &hyper::Method) -> Result<BufferedResponse> {
+        let UpstreamHead {
+            mut stream,
+            mut response,
+            start,
+            path_and_query,
+            ..
+        } = self;
+        let received: Result<BufferedResponse> = async move {
+            read_response_rest(&mut stream, start, &mut response, method).await?;
+            let ResponseBuffer {
+                bytes, reservation, ..
+            } = response;
+            debug!("Received raw HTTP response: {} bytes", bytes.len());
+
+            let (parts, body) = parse_http_response(bytes, method, &path_and_query)?;
+            Ok(BufferedResponse {
+                parts,
+                body,
+                reservation,
+            })
+        }
+        .await;
+        received.map_err(after_send)
     }
-    .await;
-    received.map_err(after_send)
+
+    /// The response with its body passed through when the final head is a `2xx`, keeping a
+    /// copy of the body accounted on `ledger` for the [`ResultHold`] the head carries. Any
+    /// other head, or none, is handed back to be buffered.
+    fn pass_through(
+        self,
+        ledger: Option<&Arc<crate::inflight_ledger::InflightLedger>>,
+    ) -> Result<std::result::Result<PassedThrough, UpstreamHead>> {
+        let Some(start) = self.start else {
+            return Ok(Err(self));
+        };
+        let Some(header_end) = find_header_end_from_pos(&self.response.bytes, start) else {
+            return Ok(Err(self));
+        };
+        let (mut parts, framing) =
+            parse_response_head(&self.response.bytes[start..header_end]).map_err(after_send)?;
+        if !parts.status.is_success() {
+            return Ok(Err(self));
+        }
+        let UpstreamHead {
+            stream,
+            response,
+            path_and_query,
+            ..
+        } = self;
+        let leftover = response.bytes[header_end + 4..].to_vec();
+        drop(response);
+        // The client gets one `Content-Length` naming the body it is sent, or none, and hyper
+        // frames the body itself: a forwarded unparsable or conflicting value would make hyper
+        // refuse the head. A body with no valid length is read until the upstream closes,
+        // although RFC 9112 § 6.3 item 5 has a proxy answer `502` to an invalid one: the write
+        // may already be applied, and this connection carries only this request, so reading to
+        // its close cannot misframe another response.
+        //
+        // `Transfer-Encoding: identity` names no coding. Forwarded, hyper would send it to the
+        // client as `identity, chunked`, which a client that only recognises the exact value
+        // `chunked` reads as an unframed body.
+        let identity_only = parts
+            .headers
+            .get_all(hyper::header::TRANSFER_ENCODING)
+            .iter()
+            .all(|v| {
+                v.to_str().is_ok_and(|v| {
+                    v.split(',')
+                        .all(|coding| coding.trim().eq_ignore_ascii_case("identity"))
+                })
+            });
+        if identity_only {
+            parts.headers.remove(hyper::header::TRANSFER_ENCODING);
+        }
+        let framing = match (framing, declared_length(&parts.headers)) {
+            (BodyFraming::Chunked, _) => {
+                parts.headers.remove(hyper::header::CONTENT_LENGTH);
+                Framing::Chunked(ChunkedDecoder::new())
+            }
+            (_, Ok(Some(n))) => {
+                parts
+                    .headers
+                    .insert(hyper::header::CONTENT_LENGTH, n.into());
+                Framing::Length(n)
+            }
+            (_, Ok(None)) if parts.status == StatusCode::NO_CONTENT => Framing::Length(0),
+            _ => {
+                parts.headers.remove(hyper::header::CONTENT_LENGTH);
+                Framing::Close(false)
+            }
+        };
+        debug!(
+            "Signed {} response: status={}, body passed through, its result document held for \
+             the result's cache work",
+            path_and_query, parts.status
+        );
+        let hold = ResultHold::new();
+        parts.extensions.insert(hold.clone());
+        let body = PassThroughBody::new(
+            Box::new(stream),
+            leftover,
+            framing,
+            ParseCopy::new(ledger),
+            hold,
+        );
+        Ok(Ok(PassedThrough { parts, body }))
+    }
 }
 
 /// Connect to the upstream for one signed-write attempt.
@@ -1799,34 +2643,50 @@ async fn await_final_head<S: AsyncRead + Unpin>(
     }
 }
 
-/// Read the rest of the final response under the completeness rules of
-/// [`has_complete_response_from_pos`], leaving the final response alone in
-/// `response`. When the upstream closes first, `response` keeps everything it sent.
+/// Read the rest of the final response to `method` under the completeness rules of
+/// [`has_complete_response_from_pos`], leaving the final response alone in `response`, with
+/// any 1xx heads before it dropped. A body with no usable framing ends at the close, and a
+/// chunked body that ends without its zero-size chunk is refused when it is decoded. A close
+/// before the final head is complete, or before a body framed by `Content-Length` has all its
+/// bytes, is an error: the response was cut short.
 async fn read_response_rest<S: AsyncRead + Unpin>(
     stream: &mut S,
     start: Option<usize>,
     response: &mut ResponseBuffer,
+    method: &hyper::Method,
 ) -> Result<()> {
     let Some(start) = start else {
-        return Ok(());
+        // Any 1xx heads the upstream sent before closing are not the answer. This is the
+        // error `parse_http_response` gives a close with no complete head.
+        return Err(ProxyError::HttpError(
+            "Invalid HTTP response: no header end found".to_string(),
+        ));
     };
     let mut scratch = vec![0u8; 8192];
-    loop {
-        if has_complete_response_from_pos(&response.bytes, start) {
-            response.bytes.drain(..start);
-            return Ok(());
-        }
+    while !has_complete_response_from_pos(&response.bytes, start, method) {
         if response
             .read_from(stream, &mut scratch, "upstream response body")
             .await?
             == 0
         {
-            return Ok(());
+            if let Some((declared, received)) =
+                short_of_content_length(&response.bytes, start, method)
+            {
+                return Err(ProxyError::HttpError(format!(
+                    "Invalid HTTP response: upstream closed after {received} of {declared} body bytes"
+                )));
+            }
+            break;
         }
     }
+    response.bytes.drain(..start);
+    Ok(())
 }
 
-/// [`forward_signed_request_streaming_buffered`], answered as a client response.
+/// [`forward_signed_request_streaming_buffered`], answered as a client response. A `2xx`
+/// to CompleteMultipartUpload, CopyObject or UploadPartCopy ([`response_passes_through`])
+/// is passed through, its XML prolog as it arrives and its result document once the
+/// result's cache work has run ([`ResultHold`]); every other response is buffered.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward_signed_request_streaming<B>(
     method: &hyper::Method,
@@ -1844,7 +2704,8 @@ where
     B: Body<Data = Bytes> + Unpin,
     B::Error: std::fmt::Display,
 {
-    forward_signed_request_streaming_buffered(
+    let passes_through = response_passes_through(method, uri, headers);
+    let head = forward_and_await_head(
         method,
         uri,
         headers,
@@ -1856,8 +2717,18 @@ where
         cap,
         tee,
     )
-    .await
-    .map(BufferedResponse::into_response)
+    .await?;
+    let head = if passes_through {
+        match head.pass_through(transport.response_ledger.as_ref())? {
+            Ok(passed) => return Ok(passed.into_response()),
+            Err(head) => head,
+        }
+    } else {
+        head
+    };
+    head.into_buffered(method)
+        .await
+        .map(BufferedResponse::into_response)
 }
 
 /// Compute the allocation capacity for a body the buffered path must retain.
@@ -2019,9 +2890,13 @@ async fn establish_tls(
             ProxyError::TlsError(format!("TLS handshake failed to {}: {}", hostname, e))
         })?;
 
+    debug!(
+        "TLS connection established to {} {}",
+        hostname,
+        crate::https_connector::negotiated_tls(&tls_stream)
+    );
     Ok(tls_stream)
 }
-
 /// Establish TLS connection with retry logic
 ///
 /// Attempts to establish a TLS connection with exponential backoff retry.
@@ -2181,8 +3056,12 @@ fn final_head_start(bytes: &[u8]) -> Result<Option<usize>> {
     Ok(None)
 }
 
-/// Check if we have a complete HTTP response starting from a specific position
-fn has_complete_response_from_pos(bytes: &[u8], start_pos: usize) -> bool {
+/// Whether `bytes` from `start_pos` hold a complete response to `method`. A response with no
+/// usable `Content-Length` and no chunked coding ends when the origin closes the connection
+/// (RFC 9112 § 6.3 item 8), so it is complete at its head only when it cannot carry a body:
+/// a response to HEAD, or a `1xx`, `204` or `304` (item 1). The caller reads on until the
+/// close.
+fn has_complete_response_from_pos(bytes: &[u8], start_pos: usize, method: &hyper::Method) -> bool {
     // Find the end of headers (double CRLF)
     let header_end = match find_header_end_from_pos(bytes, start_pos) {
         Some(pos) => pos,
@@ -2195,7 +3074,8 @@ fn has_complete_response_from_pos(bytes: &[u8], start_pos: usize) -> bool {
 
     // Check for Content-Length
     for line in header_str.lines() {
-        if line.to_lowercase().starts_with("content-length:") {
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("content-length:") {
             if let Some(length_str) = line.split(':').nth(1) {
                 if let Ok(content_length) = length_str.trim().parse::<usize>() {
                     let body_start = header_end + 4; // Skip \r\n\r\n
@@ -2205,8 +3085,8 @@ fn has_complete_response_from_pos(bytes: &[u8], start_pos: usize) -> bool {
             }
         }
 
-        // Check for chunked encoding
-        if line.to_lowercase().starts_with("transfer-encoding:") && line.contains("chunked") {
+        // Check for chunked encoding. Transfer-coding names are case-insensitive (RFC 9112 § 7).
+        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
             // Check for end of chunked encoding (0\r\n\r\n)
             let remaining_bytes = &bytes[start_pos..];
             return remaining_bytes.ends_with(b"0\r\n\r\n")
@@ -2214,9 +3094,52 @@ fn has_complete_response_from_pos(bytes: &[u8], start_pos: usize) -> bool {
         }
     }
 
-    // If no Content-Length or Transfer-Encoding, assume complete after headers
-    // (This handles 204 No Content, 304 Not Modified, etc.)
-    true
+    // No usable framing: the body runs to the close, unless the response has none.
+    *method == hyper::Method::HEAD
+        || header_str
+            .lines()
+            .next()
+            .and_then(|status_line| parse_status_code(status_line).ok())
+            .is_none_or(|status| {
+                status.is_informational()
+                    || status == StatusCode::NO_CONTENT
+                    || status == StatusCode::NOT_MODIFIED
+            })
+}
+
+/// The `Content-Length` and the body bytes held, when the response from `start_pos` frames
+/// its body by `Content-Length` as [`has_complete_response_from_pos`] reads it and holds fewer
+/// bytes than that. A chunked body, a body with no usable length, and a response that cannot
+/// carry a body are never short.
+fn short_of_content_length(
+    bytes: &[u8],
+    start_pos: usize,
+    method: &hyper::Method,
+) -> Option<(usize, usize)> {
+    let header_end = find_header_end_from_pos(bytes, start_pos)?;
+    let header_str = String::from_utf8_lossy(&bytes[start_pos..header_end]);
+    let mut lines = header_str.lines();
+    let status = parse_status_code(lines.next()?).ok()?;
+    if *method == hyper::Method::HEAD
+        || status.is_informational()
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED
+    {
+        return None;
+    }
+    for line in lines {
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("content-length:") {
+            if let Some(Ok(declared)) = line.split(':').nth(1).map(|v| v.trim().parse::<usize>()) {
+                let received = bytes.len().saturating_sub(header_end + 4);
+                return (received < declared).then_some((declared, received));
+            }
+        }
+        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+            return None;
+        }
+    }
+    None
 }
 
 /// Find the end of HTTP headers (position of \r\n\r\n)
@@ -2227,6 +3150,82 @@ fn find_header_end(bytes: &[u8]) -> Option<usize> {
 /// Find the end of HTTP headers starting from a specific position
 fn find_header_end_from_pos(bytes: &[u8], start_pos: usize) -> Option<usize> {
     (start_pos..bytes.len().saturating_sub(3)).find(|&i| &bytes[i..i + 4] == b"\r\n\r\n")
+}
+
+/// How a response body is framed, as its head declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyFraming {
+    Chunked,
+    Length(usize),
+    Unframed,
+}
+
+/// The body length `headers` declare (RFC 9112 § 6.3): `Ok(None)` with no `Content-Length`,
+/// `Ok(Some(n))` when every `Content-Length` value, comma-separated lists included, is the
+/// same decimal `n`, and `Err(())` when a value is not a decimal number or two disagree.
+fn declared_length(headers: &hyper::HeaderMap) -> std::result::Result<Option<u64>, ()> {
+    let mut length = None;
+    for value in headers.get_all(hyper::header::CONTENT_LENGTH) {
+        for part in value.to_str().map_err(|_| ())?.split(',') {
+            let part = part.trim();
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(());
+            }
+            let n: u64 = part.parse().map_err(|_| ())?;
+            if length.is_some_and(|known| known != n) {
+                return Err(());
+            }
+            length = Some(n);
+        }
+    }
+    Ok(length)
+}
+
+/// The status and headers of a response head (`head` stops before its blank line), and
+/// how its body is framed. `Transfer-Encoding: chunked` is left out of the headers, since
+/// the proxy decodes the body and hyper frames it again for the client.
+fn parse_response_head(head: &[u8]) -> Result<(hyper::http::response::Parts, BodyFraming)> {
+    let header_str = String::from_utf8_lossy(head);
+    let mut lines = header_str.lines();
+
+    // Parse status line: HTTP/1.1 200 OK
+    let status_line = lines.next().ok_or_else(|| {
+        ProxyError::HttpError("Invalid HTTP response: no status line".to_string())
+    })?;
+    let status_code = parse_status_code(status_line)?;
+
+    let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
+    let mut response_builder = Response::builder().status(status_code);
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim();
+            let value = value.trim();
+            let lower = name.to_lowercase();
+            if lower == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+                continue;
+            }
+            if lower == "content-length" {
+                content_length = value.parse().ok();
+            }
+            response_builder = response_builder.header(name, value);
+        }
+    }
+
+    let (parts, ()) = response_builder
+        .body(())
+        .map_err(|e| {
+            error!("Failed to build HTTP response: {}", e);
+            ProxyError::HttpError(format!("Failed to build response: {}", e))
+        })?
+        .into_parts();
+    let framing = match (is_chunked, content_length) {
+        (true, _) => BodyFraming::Chunked,
+        (false, Some(length)) => BodyFraming::Length(length),
+        (false, None) => BodyFraming::Unframed,
+    };
+    Ok((parts, framing))
 }
 
 /// Parse raw HTTP response bytes into a Hyper Response
@@ -2241,37 +3240,11 @@ fn parse_http_response(
     let header_end = find_header_end(&bytes).ok_or_else(|| {
         ProxyError::HttpError("Invalid HTTP response: no header end found".to_string())
     })?;
-
-    let header_section = &bytes[..header_end];
     let body_start = header_end + 4; // Skip \r\n\r\n
 
-    // Parse status line and headers first to check for chunked encoding
-    let header_str = String::from_utf8_lossy(header_section);
-    let mut lines = header_str.lines();
-
-    // Parse status line: HTTP/1.1 200 OK
-    let status_line = lines.next().ok_or_else(|| {
-        ProxyError::HttpError("Invalid HTTP response: no status line".to_string())
-    })?;
-
-    let status_code = parse_status_code(status_line)?;
-
-    // Check for chunked encoding
-    let mut is_chunked = false;
-    let mut content_length: Option<usize> = None;
-
-    for line in lines.clone() {
-        if let Some((name, value)) = line.split_once(':') {
-            let name = name.trim().to_lowercase();
-            let value = value.trim();
-
-            if name == "transfer-encoding" && value.contains("chunked") {
-                is_chunked = true;
-            } else if name == "content-length" {
-                content_length = value.parse().ok();
-            }
-        }
-    }
+    let (mut parts, framing) = parse_response_head(&bytes[..header_end])?;
+    let status_code = parts.status;
+    let is_chunked = framing == BodyFraming::Chunked;
 
     // Extract and decode body based on encoding
     let body_bytes = if body_start < bytes.len() {
@@ -2280,7 +3253,7 @@ fn parse_http_response(
         if is_chunked {
             debug!("Decoding chunked response body");
             decode_chunked_body(&raw_body)?
-        } else if let Some(length) = content_length {
+        } else if let BodyFraming::Length(length) = framing {
             // Content-Length specified
             let actual_length = std::cmp::min(length, raw_body.len());
             raw_body.slice(..actual_length)
@@ -2300,30 +3273,11 @@ fn parse_http_response(
         Bytes::new()
     };
 
-    // Build response
-    let mut response_builder = Response::builder().status(status_code);
-
-    // Parse and add headers (reset iterator)
-    let mut lines = header_str.lines();
-    lines.next(); // Skip status line
-
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            let name = name.trim();
-            let value = value.trim();
-
-            // Skip Transfer-Encoding header since we've decoded the body
-            if name.to_lowercase() == "transfer-encoding" && value.contains("chunked") {
-                continue;
-            }
-
-            response_builder = response_builder.header(name, value);
-        }
-    }
-
     // Add Content-Length header for decoded body
     if is_chunked {
-        response_builder = response_builder.header("content-length", body_bytes.len().to_string());
+        parts
+            .headers
+            .append(hyper::header::CONTENT_LENGTH, body_bytes.len().into());
     }
 
     // Debug log for raw signed request response - detailed logging is in operation handlers
@@ -2353,14 +3307,6 @@ fn parse_http_response(
             );
         }
     }
-
-    let (parts, ()) = response_builder
-        .body(())
-        .map_err(|e| {
-            error!("Failed to build HTTP response: {}", e);
-            ProxyError::HttpError(format!("Failed to build response: {}", e))
-        })?
-        .into_parts();
 
     debug!(
         "Successfully built HTTP response with status: {}",
@@ -5789,5 +6735,1160 @@ mod write_effect_tests {
         let response = from_s3(500, INTERNAL);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body.as_ref(), INTERNAL.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod pass_through_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn the_three_operations_pass_through_and_no_other_write_does() {
+        let copy = {
+            let mut h = hyper::HeaderMap::new();
+            h.insert("x-amz-copy-source", "/b/src".parse().unwrap());
+            h
+        };
+        let none = hyper::HeaderMap::new();
+        let cases = [
+            ("POST", "/b/k?uploadId=u", &none, true),
+            ("PUT", "/b/k", &copy, true),
+            ("PUT", "/b/k?partNumber=2&uploadId=u", &copy, true),
+            ("POST", "/b/k?uploads", &none, false),
+            ("POST", "/b?delete", &none, false),
+            ("POST", "/b/k?partNumber=2&uploadId=u", &none, false),
+            ("PUT", "/b/k", &none, false),
+            ("PUT", "/b/k?partNumber=2&uploadId=u", &none, false),
+            ("DELETE", "/b/k?uploadId=u", &none, false),
+        ];
+        for (method, uri, headers, expected) in cases {
+            let method: hyper::Method = method.parse().unwrap();
+            let uri: hyper::Uri = uri.parse().unwrap();
+            assert_eq!(
+                response_passes_through(&method, &uri, headers),
+                expected,
+                "{method} {uri} (copy source: {})",
+                headers.contains_key("x-amz-copy-source")
+            );
+        }
+    }
+
+    /// Fed one byte at a time, the decoder passes chunk data on as it arrives and finds
+    /// the end only after the zero-size chunk and the blank line that closes the trailers.
+    #[test]
+    fn the_chunked_decoder_passes_data_on_as_it_arrives() {
+        let wire = b"1\r\n \r\n1\r\n\n\r\nb\r\n<Result/>ok\r\n0\r\nx-trailer: t\r\n\r\n";
+        let mut decoder = ChunkedDecoder::new();
+        let mut raw = Vec::new();
+        let mut out = Vec::new();
+        let mut seen_before_end = 0;
+        for (i, byte) in wire.iter().enumerate() {
+            raw.push(*byte);
+            decoder.decode(&mut raw, &mut out).unwrap();
+            if i + 1 < wire.len() {
+                assert!(!decoder.is_done(), "done before the last byte, at {i}");
+                seen_before_end = out.len();
+            }
+        }
+        assert!(decoder.is_done());
+        assert_eq!(out, b" \n<Result/>ok");
+        assert_eq!(
+            seen_before_end,
+            out.len(),
+            "every data byte was passed on before the end"
+        );
+        assert!(raw.is_empty());
+    }
+
+    #[test]
+    fn the_chunked_decoder_refuses_what_the_whole_body_decoder_refuses() {
+        for wire in [&b"zz\r\nab\r\n"[..], b"2\r\nabXY", b"5;ext=1\r\nhello\r\n"] {
+            let mut decoder = ChunkedDecoder::new();
+            let mut raw = wire.to_vec();
+            let mut out = Vec::new();
+            assert!(
+                decoder.decode(&mut raw, &mut out).is_err(),
+                "{:?} must be refused",
+                String::from_utf8_lossy(wire)
+            );
+            assert!(
+                decode_chunked_body(wire).is_err(),
+                "the whole-body decoder agrees"
+            );
+        }
+        let mut decoder = ChunkedDecoder::new();
+        let mut raw = vec![b'1'; CHUNK_LINE_BOUND + 1];
+        assert!(
+            decoder.decode(&mut raw, &mut Vec::new()).is_err(),
+            "an endless size line"
+        );
+    }
+
+    /// O5: the copy skips leading whitespace, which passes to the client at once, keeps and
+    /// holds back the rest, and accounts it on the ledger until the kept body is dropped.
+    #[test]
+    fn the_parse_copy_skips_leading_whitespace_and_is_accounted() {
+        let ledger = Arc::new(crate::inflight_ledger::InflightLedger::new(1024 * 1024));
+        let mut copy = ParseCopy::new(Some(&ledger));
+        let mut passed = Vec::new();
+        for read in [&b" \n \r\n"[..], b"   ", b"  <Result>a b</Result>", b"\n"] {
+            let mut data = read.to_vec();
+            copy.push(&mut data);
+            passed.extend_from_slice(&data);
+        }
+        assert_eq!(
+            passed, b" \n \r\n     ",
+            "only the leading whitespace passes before the end"
+        );
+        assert_eq!(ledger.reserved_bytes(), 21);
+        let kept = copy.finish(true).expect("a kept body");
+        assert_eq!(kept.body.as_ref(), b"<Result>a b</Result>\n");
+        assert_eq!(ledger.reserved_bytes(), 21);
+        drop(kept);
+        assert_eq!(ledger.reserved_bytes(), 0);
+    }
+
+    /// S3's order for a slow copy: the XML declaration arrives with the head, then one LF every
+    /// 15 s, then `\n` and the result. The declaration and every LF pass at once; the copy keeps
+    /// and holds back the result from its first byte, and accounts only that.
+    #[test]
+    fn the_parse_copy_passes_the_xml_declaration_and_its_keep_alive_whitespace() {
+        let ledger = Arc::new(crate::inflight_ledger::InflightLedger::new(1024 * 1024));
+        let mut copy = ParseCopy::new(Some(&ledger));
+        let declaration = &b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"[..];
+        let result = &b"<CopyObjectResult><ETag>\"e\"</ETag></CopyObjectResult>"[..];
+        let last = [&b"\n"[..], result].concat();
+        let mut passed = Vec::new();
+        for read in [declaration, b"\n", b"\n", &last[..]] {
+            let mut data = read.to_vec();
+            copy.push(&mut data);
+            passed.extend_from_slice(&data);
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&passed),
+            String::from_utf8_lossy(&[declaration, b"\n\n\n"].concat()),
+            "the declaration and the four LFs pass before the end"
+        );
+        assert_eq!(ledger.reserved_bytes(), result.len() as u64);
+        let kept = copy.finish(true).expect("a kept body");
+        assert_eq!(
+            String::from_utf8_lossy(&kept.body),
+            String::from_utf8_lossy(result)
+        );
+    }
+
+    /// A declaration that one read does not hold whole is kept from its `<` and held with the
+    /// result, and so is a second declaration: only the first, whole in its read, passes.
+    #[test]
+    fn the_parse_copy_holds_a_split_or_second_declaration() {
+        for (reads, passes, kept) in [
+            (
+                &[&b"\n<?xm"[..], b"l version=\"1.0\"?>\n", b"\n", b"<R/>"][..],
+                &b"\n"[..],
+                &b"<?xml version=\"1.0\"?>\n\n<R/>"[..],
+            ),
+            (
+                &[
+                    &b"<?xml version=\"1.0\"?>"[..],
+                    b"\n<?xml version=\"1.0\"?><R/>",
+                ][..],
+                &b"<?xml version=\"1.0\"?>\n"[..],
+                &b"<?xml version=\"1.0\"?><R/>"[..],
+            ),
+        ] {
+            let mut copy = ParseCopy::new(None);
+            let mut passed = Vec::new();
+            for read in reads {
+                let mut data = read.to_vec();
+                copy.push(&mut data);
+                passed.extend_from_slice(&data);
+            }
+            assert_eq!(
+                String::from_utf8_lossy(&passed),
+                String::from_utf8_lossy(passes),
+                "{reads:?}: what passes before the end"
+            );
+            let body = copy.finish(true).expect("a kept body").body;
+            assert_eq!(
+                String::from_utf8_lossy(&body),
+                String::from_utf8_lossy(kept),
+                "{reads:?}: what is kept"
+            );
+        }
+    }
+
+    /// A `<?xml` whose first `?>` comes after a `<` or a `>` is not a declaration: no byte of it
+    /// passes, and the copy keeps it whole, `<Error>` included.
+    #[test]
+    fn the_parse_copy_holds_a_malformed_declaration() {
+        for read in [
+            &b"<?xml x<Error><Code>InternalError</Code><Message>a?></Message></Error>"[..],
+            b"\n<?xml version=\"1.0\"><Error><Message>a?></Message></Error>",
+        ] {
+            let mut copy = ParseCopy::new(None);
+            let mut data = read.to_vec();
+            copy.push(&mut data);
+            let start = read.iter().take_while(|b| b.is_ascii_whitespace()).count();
+            assert_eq!(
+                String::from_utf8_lossy(&data),
+                String::from_utf8_lossy(&read[..start]),
+                "{read:?}: only the leading whitespace passes before the end"
+            );
+            let body = copy.finish(true).expect("a kept body").body;
+            assert_eq!(
+                String::from_utf8_lossy(&body),
+                String::from_utf8_lossy(&read[start..]),
+                "{read:?}: what is kept"
+            );
+        }
+    }
+    /// O5: past the bound the copy is dropped and its reservation released; a body that did
+    /// not reach its end, or whose copy was dropped, leaves none.
+    #[test]
+    fn the_parse_copy_over_the_bound_or_cut_short_is_not_kept() {
+        let ledger = Arc::new(crate::inflight_ledger::InflightLedger::new(
+            64 * 1024 * 1024,
+        ));
+        let bound = crate::http_proxy::BUFFERED_OPERATION_BOUND as usize;
+        let mut copy = ParseCopy::new(Some(&ledger));
+        let mut data = vec![b'x'; bound];
+        copy.push(&mut data);
+        assert!(data.is_empty(), "precondition: everything held");
+        assert_eq!(
+            ledger.reserved_bytes(),
+            bound as u64,
+            "precondition: at the bound"
+        );
+        let mut data = b"y".to_vec();
+        copy.push(&mut data);
+        assert_eq!(
+            data.len(),
+            bound + 1,
+            "past the bound, the held bytes pass on with the read that crossed it"
+        );
+        assert_eq!(data.last(), Some(&b'y'));
+        assert_eq!(ledger.reserved_bytes(), 0);
+        let mut data = b"z".to_vec();
+        copy.push(&mut data);
+        assert_eq!(data, b"z", "and every later read passes at once");
+        assert_eq!(copy.finish(true).err(), Some(NoKeptBody::OverBound));
+
+        let mut copy = ParseCopy::new(Some(&ledger));
+        copy.push(&mut b"<Result>".to_vec());
+        assert_eq!(copy.finish(false).err(), Some(NoKeptBody::Aborted));
+        drop(ParseCopy::new(Some(&ledger)));
+        assert_eq!(ledger.reserved_bytes(), 0);
+    }
+
+    /// A result document is applied; a `200` carrying an `<Error>` is judged by its code as an
+    /// S3 `5xx` is; a body cut short or over the parse bound is an unknown outcome (O8).
+    #[test]
+    fn a_passed_result_is_judged_by_its_document() {
+        let kept = |body: &'static [u8]| PassedResult {
+            kept: Ok(KeptBody {
+                body: Bytes::from_static(body),
+                _reservation: crate::inflight_ledger::Reservation::none(),
+            }),
+        };
+        assert_eq!(
+            kept(b"<CopyObjectResult><ETag>e</ETag></CopyObjectResult>").effect(),
+            WriteEffect::Applied
+        );
+        assert_eq!(
+            kept(b"<Error><Code>InternalError</Code></Error>").effect(),
+            WriteEffect::MayHaveApplied
+        );
+        assert_eq!(
+            kept(b"<Error><Code>SlowDown</Code></Error>").effect(),
+            WriteEffect::NotApplied
+        );
+        for why in [NoKeptBody::Aborted, NoKeptBody::OverBound] {
+            assert_eq!(
+                PassedResult { kept: Err(why) }.effect(),
+                WriteEffect::Applied,
+                "{why:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_body_abort_error_is_produced() {
+        let error = tokio::time::timeout(Duration::from_secs(5), body_abort_error())
+            .await
+            .expect("the abort error is produced promptly");
+        assert!(error.is_some());
+    }
+
+    /// A passed-through body over `upstream`, and the result its hold's work receives.
+    fn body_reporting_its_result(
+        upstream: tokio::io::DuplexStream,
+        raw: &[u8],
+        framing: Framing,
+    ) -> (PassThroughBody, oneshot::Receiver<Arc<PassedResult>>) {
+        let hold = ResultHold::new();
+        let (tx, rx) = oneshot::channel();
+        hold.register(move |result| async move {
+            let _ = tx.send(result);
+        });
+        let body = PassThroughBody::new(
+            Box::new(upstream),
+            raw.to_vec(),
+            framing,
+            ParseCopy::new(None),
+            hold,
+        );
+        (body, rx)
+    }
+
+    /// A chunked body over an in-memory upstream: each chunk is a frame as soon as it
+    /// arrives, the result goes to the hold at the end, and a cut body ends with an error.
+    #[tokio::test]
+    async fn a_passed_through_body_streams_and_aborts() {
+        let (upstream, mut origin) = tokio::io::duplex(1024);
+        let (mut body, rx) =
+            body_reporting_its_result(upstream, b"1\r\n", Framing::Chunked(ChunkedDecoder::new()));
+        origin.write_all(b" \r\n").await.unwrap();
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(
+            first.as_ref(),
+            b" ",
+            "the whitespace is a frame before anything follows"
+        );
+        origin
+            .write_all(b"8\r\n<Result>\r\n0\r\n\r\n")
+            .await
+            .unwrap();
+        let second = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(second.as_ref(), b"<Result>");
+        assert!(body.frame().await.is_none());
+        let result = rx.await.expect("the result");
+        assert_eq!(
+            result.kept.as_ref().expect("the copy").body.as_ref(),
+            b"<Result>"
+        );
+
+        let (upstream, mut origin) = tokio::io::duplex(1024);
+        let (mut body, rx) =
+            body_reporting_its_result(upstream, b"", Framing::Chunked(ChunkedDecoder::new()));
+        origin.write_all(b"1\r\n \r\n").await.unwrap();
+        assert!(body.frame().await.unwrap().is_ok());
+        drop(origin);
+        assert!(
+            body.frame().await.unwrap().is_err(),
+            "a body cut short ends with an error"
+        );
+        assert!(body.frame().await.is_none());
+        let result = rx.await.expect("the result");
+        assert_eq!(result.kept.as_ref().err(), Some(&NoKeptBody::Aborted));
+    }
+
+    /// A declared length: the result goes to the hold with the last bytes, since hyper may
+    /// drop the body without asking for more once the length is met. The leading whitespace
+    /// passes at once; the document from its first byte goes on with the end.
+    #[tokio::test]
+    async fn a_passed_through_body_of_declared_length_ends_its_hold_with_its_last_bytes() {
+        let (upstream, mut origin) = tokio::io::duplex(1024);
+        let (mut body, rx) = body_reporting_its_result(upstream, b"  <R>", Framing::Length(9));
+        assert_eq!(
+            body.frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap()
+                .as_ref(),
+            b"  "
+        );
+        origin.write_all(b"</R>").await.unwrap();
+        assert_eq!(
+            body.frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap()
+                .as_ref(),
+            b"<R></R>"
+        );
+        drop(body);
+        let result = rx.await.expect("the result");
+        assert_eq!(
+            result.kept.as_ref().expect("the copy").body.as_ref(),
+            b"<R></R>"
+        );
+    }
+
+    /// What a body's reader saw, frame by frame.
+    #[derive(Debug, PartialEq)]
+    enum Seen {
+        Data(Vec<u8>),
+        Error,
+        End,
+    }
+
+    /// Consequence (c): the result document and the end of the body wait for the hold's work.
+    /// The leading whitespace passes at once. Under a declared length the document is held
+    /// with the last bytes; chunked, the document is held with the terminator even when it
+    /// arrives in an earlier read (`middle`, sent alone before the end); a cut body ends with
+    /// its error and none of the document it held.
+    #[tokio::test]
+    async fn the_end_of_a_passed_through_body_waits_for_its_result_work() {
+        let cases = [
+            (
+                "declared length",
+                Framing::Length(9),
+                &b" "[..],
+                &b"<Res"[..],
+                &b"ult>"[..],
+                vec![Seen::Data(b"<Result>".to_vec()), Seen::End],
+            ),
+            (
+                "chunked, the result with its terminator",
+                Framing::Chunked(ChunkedDecoder::new()),
+                &b"1\r\n \r\n"[..],
+                &b""[..],
+                &b"8\r\n<Result>\r\n0\r\n\r\n"[..],
+                vec![Seen::Data(b"<Result>".to_vec()), Seen::End],
+            ),
+            (
+                "chunked, the result before its terminator",
+                Framing::Chunked(ChunkedDecoder::new()),
+                &b"1\r\n \r\n"[..],
+                &b"8\r\n<Result>\r\n"[..],
+                &b"0\r\n\r\n"[..],
+                vec![Seen::Data(b"<Result>".to_vec()), Seen::End],
+            ),
+            (
+                "cut short after the result",
+                Framing::Chunked(ChunkedDecoder::new()),
+                &b"1\r\n \r\n"[..],
+                &b"8\r\n<Result>\r\n"[..],
+                &b""[..],
+                vec![Seen::Error, Seen::End],
+            ),
+        ];
+        for (label, framing, first, middle, rest, held) in cases {
+            let (upstream, mut origin) = tokio::io::duplex(1024);
+            let hold = ResultHold::new();
+            let (started_tx, started_rx) = oneshot::channel();
+            let (finish_tx, finish_rx) = oneshot::channel::<()>();
+            hold.register(move |result| async move {
+                let _ = started_tx.send(result.effect());
+                let _ = finish_rx.await;
+            });
+            let mut body = PassThroughBody::new(
+                Box::new(upstream),
+                Vec::new(),
+                framing,
+                ParseCopy::new(None),
+                hold,
+            );
+            let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+            let reader = tokio::spawn(async move {
+                loop {
+                    let seen = match body.frame().await {
+                        None => Seen::End,
+                        Some(Err(_)) => Seen::Error,
+                        Some(Ok(frame)) => Seen::Data(frame.into_data().unwrap().to_vec()),
+                    };
+                    let end = seen == Seen::End;
+                    let _ = seen_tx.send(seen);
+                    if end {
+                        return;
+                    }
+                }
+            });
+            origin.write_all(first).await.unwrap();
+            assert!(
+                matches!(seen_rx.recv().await, Some(Seen::Data(_))),
+                "{label}: the leading whitespace passes at once"
+            );
+            if !middle.is_empty() {
+                origin.write_all(middle).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert!(
+                    seen_rx.try_recv().is_err(),
+                    "{label}: the result does not reach the reader before the end of the body"
+                );
+            }
+            if rest.is_empty() {
+                drop(origin);
+            } else {
+                origin.write_all(rest).await.unwrap();
+            }
+            let effect = tokio::time::timeout(Duration::from_secs(5), started_rx)
+                .await
+                .expect("the work starts")
+                .expect("the work starts");
+            assert_eq!(effect, WriteEffect::Applied, "{label}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                seen_rx.try_recv().is_err(),
+                "{label}: nothing more reaches the reader while the work runs"
+            );
+            finish_tx.send(()).unwrap();
+            for expected in held {
+                let seen = tokio::time::timeout(Duration::from_secs(5), seen_rx.recv())
+                    .await
+                    .expect("the end follows the work")
+                    .expect("the end follows the work");
+                assert_eq!(seen, expected, "{label}");
+            }
+            reader.await.unwrap();
+        }
+    }
+
+    /// A log capture for the hold's backstop WARN.
+    #[derive(Clone)]
+    struct LogSink(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
+        type Writer = LogSink;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+    /// Work that outlasts [`result_hold_bound`] does not hold the result longer: after the
+    /// bound, the result document and the end go to the client without it, with a WARN. This
+    /// is the one way the result reaches the client before its re-stamp.
+    // The default current-thread runtime: the body's release is polled on the test thread,
+    // where the log capture is installed.
+    #[tokio::test]
+    async fn a_result_whose_work_outlasts_the_bound_is_released_with_a_warning() {
+        let sink = LogSink(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let _log = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(sink.clone())
+                .with_max_level(tracing::Level::WARN)
+                .without_time()
+                .with_ansi(false)
+                .finish(),
+        );
+        let (upstream, mut origin) = tokio::io::duplex(1024);
+        let hold = ResultHold::new();
+        let (started_tx, mut started_rx) = oneshot::channel();
+        hold.register(move |_result| async move {
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        let mut body = PassThroughBody::new(
+            Box::new(upstream),
+            Vec::new(),
+            Framing::Chunked(ChunkedDecoder::new()),
+            ParseCopy::new(None),
+            hold,
+        );
+        origin.write_all(b"1\r\n \r\n").await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), body.frame())
+            .await
+            .expect("the leading whitespace passes at once")
+            .expect("a frame")
+            .expect("data")
+            .into_data()
+            .unwrap();
+        assert_eq!(first.as_ref(), b" ");
+        let sent = Instant::now();
+        origin
+            .write_all(b"8\r\n<Result>\r\n0\r\n\r\n")
+            .await
+            .unwrap();
+        let held = tokio::time::timeout(result_hold_bound() * 3, body.frame())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the backstop must release the held result within {:?} of the end, \
+                     not wait for work that never finishes",
+                    result_hold_bound() * 3
+                )
+            })
+            .expect("a frame")
+            .expect("data")
+            .into_data()
+            .unwrap();
+        let waited = sent.elapsed();
+        assert_eq!(
+            held.as_ref(),
+            b"<Result>",
+            "the result document after the bound"
+        );
+        assert!(
+            waited >= result_hold_bound(),
+            "the result is held for the whole bound ({:?}), released after {waited:?}",
+            result_hold_bound()
+        );
+        assert!(
+            started_rx.try_recv().is_ok(),
+            "precondition: the result's work started, and has not finished"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), body.frame())
+                .await
+                .expect("the end follows the result")
+                .is_none(),
+            "the body ends after the result"
+        );
+        let logged = String::from_utf8_lossy(
+            &sink
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .into_owned();
+        assert!(
+            logged.contains("WARN") && logged.contains("go to the client without it"),
+            "the release past the bound is logged as a WARN: {logged:?}"
+        );
+    }
+    /// A body dropped before its end (the client went away) runs its hold's work on the
+    /// unknown outcome, and work registered after that runs at once.
+    #[tokio::test]
+    async fn a_passed_through_body_dropped_before_its_end_runs_its_result_work() {
+        let (upstream, _origin) = tokio::io::duplex(1024);
+        let hold = ResultHold::new();
+        let (tx, rx) = oneshot::channel();
+        hold.register(move |result| async move {
+            let _ = tx.send(result);
+        });
+        let body = PassThroughBody::new(
+            Box::new(upstream),
+            Vec::new(),
+            Framing::Chunked(ChunkedDecoder::new()),
+            ParseCopy::new(None),
+            hold.clone(),
+        );
+        drop(body);
+        let result = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("the work runs")
+            .expect("the work runs");
+        assert_eq!(result.kept.as_ref().err(), Some(&NoKeptBody::Aborted));
+        assert_eq!(result.effect(), WriteEffect::Applied);
+        let (late_tx, late_rx) = oneshot::channel();
+        hold.register(move |result| async move {
+            let _ = late_tx.send(result.effect());
+        });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), late_rx)
+                .await
+                .expect("late work runs at once")
+                .expect("late work runs at once"),
+            WriteEffect::Applied
+        );
+    }
+    /// Every framing a `2xx` head can declare, read through [`UpstreamHead::pass_through`]
+    /// from a loopback origin that sends the head, pauses, sends the body and closes: the body
+    /// handed on is exactly the body the origin sent, the head handed on declares no length
+    /// other than that body's, and the result's effect is judged from the whole body.
+    #[tokio::test]
+    async fn a_passed_through_body_is_the_whole_origin_body_under_every_framing() {
+        let error = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message></Error>";
+        let result = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CopyObjectResult><ETag>&quot;2222222222222222bbbbbbbbbbbbbbbb&quot;</ETag></CopyObjectResult>";
+        let mut cases: Vec<(String, String, String, String, WriteEffect)> = Vec::new();
+        for (document, effect) in [
+            (error, WriteEffect::NotApplied),
+            (result, WriteEffect::Applied),
+        ] {
+            let body = format!("  {document}");
+            let n = body.len();
+            let doc = if effect == WriteEffect::Applied {
+                "result"
+            } else {
+                "error"
+            };
+            for (framing, head, wire) in [
+                (
+                    "chunked",
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_string(),
+                    format!("{n:x}\r\n{body}\r\n0\r\n\r\n"),
+                ),
+                (
+                    "length",
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\n"),
+                    body.clone(),
+                ),
+                (
+                    "length list",
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {n}, {n}\r\n\r\n"),
+                    body.clone(),
+                ),
+                (
+                    "close, HTTP/1.1",
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string(),
+                    body.clone(),
+                ),
+                (
+                    "close, HTTP/1.0",
+                    "HTTP/1.0 200 OK\r\n\r\n".to_string(),
+                    body.clone(),
+                ),
+                (
+                    "unparsable length",
+                    "HTTP/1.1 200 OK\r\nContent-Length: many\r\n\r\n".to_string(),
+                    body.clone(),
+                ),
+                (
+                    "conflicting lengths",
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nContent-Length: 1\r\n\r\n"),
+                    body.clone(),
+                ),
+                (
+                    "identity coding, close",
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\nConnection: close\r\n\r\n"
+                        .to_string(),
+                    body.clone(),
+                ),
+                (
+                    "identity coding, length",
+                    format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\nContent-Length: {n}\r\n\r\n"
+                    ),
+                    body.clone(),
+                ),
+            ] {
+                cases.push((
+                    format!("{framing}, {doc}"),
+                    head,
+                    wire,
+                    body.clone(),
+                    effect,
+                ));
+            }
+        }
+        cases.push((
+            "204, no length".to_string(),
+            "HTTP/1.1 204 No Content\r\n\r\n".to_string(),
+            String::new(),
+            String::new(),
+            WriteEffect::Applied,
+        ));
+        let mut wrong = Vec::new();
+        for (label, head, wire, expected, effect) in &cases {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (head, wire) = (head.clone(), wire.clone());
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.flush().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = stream.write_all(wire.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+            let mut stream = IdleBoundStream::new(
+                UpstreamStream::Plain(TcpStream::connect(addr).await.unwrap()),
+                Duration::from_secs(5),
+            );
+            let mut response = ResponseBuffer::new(1 << 20, None);
+            let sent = RequestSent {
+                at: Instant::now(),
+                body_bytes: 0,
+            };
+            let start = await_final_head(&mut stream, &sent, &mut response)
+                .await
+                .unwrap();
+            let upstream = UpstreamHead {
+                stream,
+                response,
+                start,
+                path_and_query: "/b/k".to_string(),
+            };
+            let Ok(Ok(passed)) = upstream.pass_through(None) else {
+                wrong.push(format!("{label}: the 2xx head was not passed through"));
+                continue;
+            };
+            let lengths: Vec<String> = passed
+                .parts
+                .headers
+                .get_all(hyper::header::CONTENT_LENGTH)
+                .iter()
+                .map(|v| v.to_str().unwrap_or("?").to_string())
+                .collect();
+            // hyper chunk-frames a body of unknown length itself, adding `chunked` to any
+            // coding the head still names, so the head must name none.
+            let codings: Vec<String> = passed
+                .parts
+                .headers
+                .get_all(hyper::header::TRANSFER_ENCODING)
+                .iter()
+                .map(|v| v.to_str().unwrap_or("?").to_string())
+                .collect();
+            let hold = passed
+                .parts
+                .extensions
+                .get::<ResultHold>()
+                .expect("the head carries its hold")
+                .clone();
+            let (tx, rx) = oneshot::channel();
+            hold.register(move |result| async move {
+                let _ = tx.send(result.effect());
+            });
+            let mut body = passed.into_response().into_body();
+            let mut got = Vec::new();
+            let mut failed = None;
+            loop {
+                match tokio::time::timeout(Duration::from_secs(10), body.frame()).await {
+                    Err(_) => {
+                        failed = Some("no frame within 10 s".to_string());
+                        break;
+                    }
+                    Ok(None) => break,
+                    Ok(Some(Err(e))) => {
+                        failed = Some(format!("body error: {e}"));
+                        break;
+                    }
+                    Ok(Some(Ok(frame))) => {
+                        if let Ok(data) = frame.into_data() {
+                            got.extend_from_slice(&data);
+                        }
+                    }
+                }
+            }
+            drop(body);
+            let settled = tokio::time::timeout(Duration::from_secs(10), rx)
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+            let declared_ok = lengths.iter().all(|v| *v == expected.len().to_string());
+            if failed.is_some()
+                || got != expected.as_bytes()
+                || settled != Some(*effect)
+                || !declared_ok
+                || !codings.is_empty()
+            {
+                wrong.push(format!(
+                    "{label}: {} of {} body bytes {:?}, error {:?}, Content-Length {:?}, Transfer-Encoding {:?}, effect {:?} (want {:?})",
+                    got.len(),
+                    expected.len(),
+                    String::from_utf8_lossy(&got),
+                    failed,
+                    lengths,
+                    codings,
+                    settled,
+                    effect
+                ));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of {} framings were not passed through whole:\n{}",
+            wrong.len(),
+            cases.len(),
+            wrong.join("\n")
+        );
+    }
+    /// The interim response S3 sends to a request carrying `Expect: 100-continue`.
+    const CONTINUE: &str = "HTTP/1.1 100 Continue\r\n\r\n";
+    /// A loopback origin that sends `head`, pauses, sends `wire` and then closes, or, when
+    /// `keep_open`, holds the connection open for 30 s after `wire`.
+    async fn origin_sending(head: String, wire: String, keep_open: bool) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.flush().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = stream.write_all(wire.as_bytes()).await;
+            let _ = stream.flush().await;
+            if keep_open {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            let _ = stream.shutdown().await;
+        });
+        addr
+    }
+    /// `method`'s response from the origin at `addr`, read through
+    /// [`UpstreamHead::into_buffered`] as the buffered write path reads it.
+    async fn buffered_from(
+        addr: std::net::SocketAddr,
+        method: &hyper::Method,
+    ) -> Result<BufferedResponse> {
+        let mut stream = IdleBoundStream::new(
+            UpstreamStream::Plain(TcpStream::connect(addr).await.unwrap()),
+            Duration::from_secs(5),
+        );
+        let mut response = ResponseBuffer::new(1 << 20, None);
+        let sent = RequestSent {
+            at: Instant::now(),
+            body_bytes: 0,
+        };
+        let start = await_final_head(&mut stream, &sent, &mut response)
+            .await
+            .unwrap();
+        UpstreamHead {
+            stream,
+            response,
+            start,
+            path_and_query: "/b/k".to_string(),
+        }
+        .into_buffered(method)
+        .await
+    }
+    /// The buffered write path reads a response with no `Content-Length` and no chunked coding
+    /// to the close (RFC 9112 § 6.3 item 8), and matches the chunked coding whatever its case
+    /// (§ 7), so an S3 error whose body arrives after its head is judged from its body: an
+    /// `InternalError` is [`WriteEffect::MayHaveApplied`], not an empty `NotApplied`. Each
+    /// framing is read the same way after a `100 Continue`.
+    #[tokio::test]
+    async fn a_buffered_write_response_is_read_whole_under_every_framing() {
+        let internal = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InternalError</Code><Message>We encountered an internal error. Please try again.</Message></Error>";
+        let slow = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message></Error>";
+        let mut wrong = Vec::new();
+        let mut cases = 0;
+        for (document, effect) in [
+            (internal, WriteEffect::MayHaveApplied),
+            (slow, WriteEffect::NotApplied),
+        ] {
+            let n = document.len();
+            for (framing, head, wire) in [
+                (
+                    "close, HTTP/1.1",
+                    "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n".to_string(),
+                    document.to_string(),
+                ),
+                (
+                    "close, HTTP/1.0",
+                    "HTTP/1.0 500 Internal Server Error\r\n\r\n".to_string(),
+                    document.to_string(),
+                ),
+                (
+                    "unparsable length, close",
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: many\r\n\r\n"
+                        .to_string(),
+                    document.to_string(),
+                ),
+                (
+                    "Chunked, capitalised",
+                    "HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: Chunked\r\n\r\n"
+                        .to_string(),
+                    format!("{n:x}\r\n{document}\r\n0\r\n\r\n"),
+                ),
+                (
+                    "length",
+                    format!("HTTP/1.1 500 Internal Server Error\r\nContent-Length: {n}\r\n\r\n"),
+                    document.to_string(),
+                ),
+            ] {
+                for prelude in ["", CONTINUE] {
+                    cases += 1;
+                    let addr =
+                        origin_sending(format!("{prelude}{head}"), wire.clone(), false).await;
+                    let label = if prelude.is_empty() {
+                        format!("{framing}, {effect:?}")
+                    } else {
+                        format!("{framing} after 100 Continue, {effect:?}")
+                    };
+                    let buffered = match tokio::time::timeout(
+                        Duration::from_secs(10),
+                        buffered_from(addr, &hyper::Method::PUT),
+                    )
+                    .await
+                    {
+                        Ok(Ok(buffered)) => buffered,
+                        other => {
+                            wrong.push(format!(
+                                "{label}: no response ({:?})",
+                                other.map(|r| r.err())
+                            ));
+                            continue;
+                        }
+                    };
+                    let response = buffered.into_response();
+                    let got_effect = write_effect(&response, false);
+                    let body = response.into_body().collect().await.unwrap().to_bytes();
+                    if body.as_ref() != document.as_bytes() || got_effect != effect {
+                        wrong.push(format!(
+                            "{label}: body {:?} ({} of {n} bytes), effect {got_effect:?}",
+                            String::from_utf8_lossy(&body),
+                            body.len()
+                        ));
+                    }
+                }
+            }
+        }
+        // A response that cannot carry a body is complete at its head, even on a connection
+        // the origin keeps open.
+        for (label, method, head) in [
+            ("204", hyper::Method::PUT, "HTTP/1.1 204 No Content\r\n\r\n"),
+            (
+                "304",
+                hyper::Method::PUT,
+                "HTTP/1.1 304 Not Modified\r\n\r\n",
+            ),
+            ("HEAD", hyper::Method::HEAD, "HTTP/1.1 200 OK\r\n\r\n"),
+        ] {
+            cases += 1;
+            let addr = origin_sending(head.to_string(), String::new(), true).await;
+            match tokio::time::timeout(Duration::from_secs(3), buffered_from(addr, &method)).await {
+                Ok(Ok(buffered)) if buffered.body.is_empty() => {}
+                Ok(Ok(buffered)) => {
+                    wrong.push(format!("{label}: body {:?}", buffered.body));
+                }
+                Ok(Err(e)) => wrong.push(format!("{label}: {e}")),
+                Err(_) => wrong.push(format!("{label}: waited past 3 s for a bodiless response")),
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of {cases} buffered responses were not read whole:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    /// How the buffered write path reads a write's response: as a status and the effect it has
+    /// on the cache, or as an error that leaves the write's outcome unknown.
+    #[derive(Debug, PartialEq)]
+    enum Read {
+        Response(StatusCode, WriteEffect),
+        OutcomeUnknown,
+    }
+
+    /// How the buffered write path reads a PUT answered with `head`, a pause, then `wire` and a
+    /// close.
+    async fn read_as(head: &str, wire: &str) -> std::result::Result<Read, String> {
+        let addr = origin_sending(head.to_string(), wire.to_string(), false).await;
+        match tokio::time::timeout(
+            Duration::from_secs(10),
+            buffered_from(addr, &hyper::Method::PUT),
+        )
+        .await
+        {
+            Err(_) => Err("no response within 10 s".to_string()),
+            Ok(Ok(buffered)) => {
+                let status = buffered.parts.status;
+                let response = buffered.into_response();
+                Ok(Read::Response(status, write_effect(&response, false)))
+            }
+            Ok(Err(e)) if write_outcome_unknown(&e) => Ok(Read::OutcomeUnknown),
+            Ok(Err(e)) => Err(format!("an error not marked outcome-unknown: {e}")),
+        }
+    }
+
+    /// The cases of `cases` that `read_as` does not read as their expected [`Read`].
+    async fn misread(cases: Vec<(String, &str, &str, Read)>) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for (label, head, wire, want) in cases {
+            match read_as(head, wire).await {
+                Ok(got) if got == want => {}
+                got => wrong.push(format!("{label}: read {got:?}, want {want:?}")),
+            }
+        }
+        wrong
+    }
+
+    /// A `100 Continue` before a write's final response is never the response. An unframed
+    /// final response read to the close is judged as it would be without it, and a close
+    /// before the final head is complete leaves the outcome unknown, as the same close does
+    /// with no `100 Continue`.
+    #[tokio::test]
+    async fn a_100_continue_before_the_final_response_is_never_the_response() {
+        let cases = vec![
+            (
+                "unframed 200 read to the close".to_string(),
+                CONTINUE,
+                "HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n",
+                Read::Response(StatusCode::OK, WriteEffect::Applied),
+            ),
+            (
+                "close before a final head".to_string(),
+                CONTINUE,
+                "",
+                Read::OutcomeUnknown,
+            ),
+            (
+                "close mid final head".to_string(),
+                CONTINUE,
+                "HTTP/1.1 200 OK\r\nETag: \"v2\"\r\n",
+                Read::OutcomeUnknown,
+            ),
+        ];
+        let n = cases.len();
+        let wrong = misread(cases).await;
+        assert!(
+            wrong.is_empty(),
+            "{} of {n} responses after a 100 Continue were misread:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    /// With no `100 Continue`, a close before any response head keeps the error it has always
+    /// had, word for word.
+    #[tokio::test]
+    async fn a_close_before_any_response_head_keeps_its_error() {
+        let addr = origin_sending(String::new(), String::new(), false).await;
+        let read = tokio::time::timeout(
+            Duration::from_secs(10),
+            buffered_from(addr, &hyper::Method::PUT),
+        )
+        .await
+        .expect("no answer within 10 s");
+        match read {
+            Err(ProxyError::HttpError(message)) => assert_eq!(
+                message,
+                "request sent, outcome unknown: Invalid HTTP response: no header end found"
+            ),
+            Err(e) => panic!("a close before any head gave {e:?}"),
+            Ok(buffered) => panic!(
+                "a close before any head was read as a {} response",
+                buffered.parts.status
+            ),
+        }
+    }
+
+    /// A write's response that the origin closes before its body is complete was cut short, so
+    /// the write's outcome is unknown, with or without a `100 Continue` first: a body shorter
+    /// than its `Content-Length`, or a chunked body with no zero-size chunk.
+    #[tokio::test]
+    async fn a_write_response_closed_before_its_body_ends_leaves_the_outcome_unknown() {
+        let mut cases = Vec::new();
+        for prelude in ["", CONTINUE] {
+            let after = if prelude.is_empty() {
+                ""
+            } else {
+                " after 100 Continue"
+            };
+            for (framing, head, wire) in [
+                (
+                    "Content-Length 10, 3 bytes",
+                    "HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nContent-Length: 10\r\n\r\n",
+                    "abc",
+                ),
+                (
+                    "chunked, no zero-size chunk",
+                    "HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    "3\r\nabc\r\n",
+                ),
+            ] {
+                cases.push((format!("{framing}{after}"), prelude, head, wire));
+            }
+        }
+        let n = cases.len();
+        let mut wrong = Vec::new();
+        for (label, prelude, head, wire) in cases {
+            match read_as(&format!("{prelude}{head}"), wire).await {
+                Ok(Read::OutcomeUnknown) => {}
+                got => wrong.push(format!("{label}: read {got:?}, want OutcomeUnknown")),
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of {n} responses cut short by a close were not outcome-unknown:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
     }
 }

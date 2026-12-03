@@ -287,7 +287,18 @@ aws s3 cp s3://your-bucket/key ./local \
 
 On EC2, add `export NO_PROXY=169.254.169.254` to keep IMDS off the proxy path.
 
-**Why `HTTP_PROXY`, not `HTTPS_PROXY`?** When `HTTPS_PROXY` is set, the SDK sends a `CONNECT` request asking the proxy to establish a TCP tunnel to S3. The traffic inside the tunnel is end-to-end encrypted between the client and S3: the proxy cannot decrypt, inspect, or cache it. The TLS proxy listener handles `CONNECT` as a passthrough tunnel (same as port 443), so the request succeeds but bypasses the cache entirely. Use `HTTP_PROXY` instead. The `HTTP_PROXY` variable controls where the SDK sends HTTP requests, regardless of whether the proxy URL uses `http://` or `https://`. With `HTTP_PROXY=https://proxy:3129`, the client opens a TLS connection to the proxy, then sends plaintext HTTP inside that tunnel. The proxy decrypts the TLS layer and sees the HTTP request for caching.
+Botocore clients need a urllib3 that can open a TLS connection to a proxy. System boto3 1.42.97 with urllib3 1.25.10 (the Amazon Linux 2023 `python3-urllib3` package) failed every request with `ConnectionClosedError`. urllib3 sent a cleartext request to the TLS proxy listener. urllib3 1.26.5, 1.26.20, 2.0.7, 2.6.3 (bundled in AWS CLI 2.33.4) and 2.8.0 (boto3 1.44.1) worked.
+
+**Why `HTTP_PROXY`, not `HTTPS_PROXY`?** When `HTTPS_PROXY` is set, the SDK sends a `CONNECT` request asking the proxy to establish a TCP tunnel to S3. The traffic inside the tunnel is end-to-end encrypted between the client and S3: the proxy cannot decrypt, inspect, or cache it. The TLS proxy listener handles `CONNECT` as a passthrough tunnel (same as port 443), so the request succeeds but bypasses the cache entirely. Use `HTTP_PROXY` instead. For an `http://` endpoint, the `HTTP_PROXY` variable controls where the SDK sends requests, regardless of whether the proxy URL uses `http://` or `https://`. curl reads only the lowercase `http_proxy`. The AWS SDK for Java 1.x, which [reached end of support](https://aws.amazon.com/blogs/developer/announcing-end-of-support-for-aws-sdk-for-java-v1-x-on-december-31-2025/) on 2025-12-31, reads only `HTTPS_PROXY` and connects to S3 directly when only `HTTP_PROXY` is set, so set `HTTPS_PROXY` to the same value for it. With an `http://` endpoint its requests still reach the cache. With `HTTP_PROXY=https://proxy:3129`, the client opens a TLS connection to the proxy, then sends plaintext HTTP inside that tunnel. The proxy decrypts the TLS layer and sees the HTTP request for caching.
+
+**Some clients need code instead of the environment variables.**
+
+- The AWS SDK for JavaScript v3 ignores `HTTP_PROXY` by default. Pass Node's own agent: `new NodeHttpHandler({ httpAgent: new http.Agent({ keepAlive: true, proxyEnv: process.env }), httpsAgent: new https.Agent({ keepAlive: true, proxyEnv: process.env }) })`.
+- The AWS SDK for C++ `S3Client` and pyarrow ignore the environment. Set `proxyScheme`, `proxyHost` and `proxyPort` (or `allowSystemProxy = true`) in the C++ client configuration, and pass `proxy_options` to `pyarrow.fs.S3FileSystem` together with `endpoint_override` and `scheme="http"`.
+- The AWS SDK for Java 2.x Apache and CRT HTTP clients, and the Java 1.x SDK, reach the TLS proxy listener through code: `ProxyConfiguration` with an `https` endpoint (or scheme), or `ClientConfiguration.setProxyProtocol(Protocol.HTTPS)`. From the environment the Java 2.x Apache client sends cleartext to port 3129.
+- The Java 2.x `UrlConnectionHttpClient` reaches only the forward proxy (port 3128).
+- The Java 2.x Netty client (the default for `S3AsyncClient`) and the `hpagent` proxy agent for JavaScript always open a `CONNECT` tunnel, and the proxy refuses a tunnel to port 80, so they cannot use the cache. Use `S3AsyncClient.crtBuilder()` or Node's agent instead.
+- boto3 with the `crt` transfer client tunnels through `CONNECT`, so it bypasses the cache on port 3129 and fails on port 3128. Use the classic transfer client.
 
 ##### TLS proxy listener configuration
 
@@ -344,16 +355,17 @@ Without a matching SAN, clients that verify the proxy certificate reject it with
 
 ##### Configuring clients to trust the certificate
 
-The certificate belongs to the proxy, on the `HTTP_PROXY` hop, not to S3. Only the AWS CRT transfer client verifies the proxy's certificate; botocore-based clients (`aws s3api`, `aws s3` with the classic transfer client, boto3) encrypt the hop without verifying it:
+The certificate belongs to the proxy, on the `HTTP_PROXY` hop, not to S3. Every SDK and data library measured, except the botocore-based ones, verifies the proxy's certificate. Botocore-based clients (`aws s3api`, `aws s3` with the classic transfer client, boto3) encrypt the hop without verifying it. So does the HeadObject request that `aws s3` sends through botocore before a CRT download:
 
 | Client | Verifies the proxy certificate? | What makes it trust the certificate |
 |---|---|---|
-| AWS CLI `aws s3` commands with the AWS CRT transfer client | Yes. A certificate without a SAN matching the proxy name fails with `AWS_IO_TLS_ERROR_NEGOTIATION_FAILURE`, and `--no-verify-ssl` does not change that | The system trust store |
+| AWS CLI `aws s3` commands with the AWS CRT transfer client | Yes, for its transfers. A certificate without a SAN matching the proxy name fails with `AWS_IO_TLS_ERROR_NEGOTIATION_FAILURE`, and `--no-verify-ssl` does not change that. The HeadObject request sent before a download goes through botocore and is not verified | The system trust store |
+| The AWS SDKs for Java 1.x and 2.x, Go, JavaScript, .NET, C++ and Rust, pyarrow, s3fs, polars and curl | Yes | The system trust store. JavaScript needs `NODE_OPTIONS=--use-system-ca` or `NODE_EXTRA_CA_CERTS`, and s3fs needs `AWS_CA_BUNDLE` naming a bundle that holds the certificate |
 | botocore-based clients: `aws s3api`, `aws s3` with the classic transfer client, boto3 | **No.** The connection to the proxy is encrypted but not authenticated, and urllib3 logs `InsecureRequestWarning: Unverified HTTPS request` for it | Nothing. No setting turns verification on for an `http://` endpoint |
 
 botocore sets `CERT_NONE` on any connection whose target URL is `http://` and does not exempt the TLS session to an `https://` proxy, which in forwarding mode uses that same connection. `AWS_CA_BUNDLE`, `--no-verify-ssl` and `verify=` only matter for an `https://` endpoint URL. In botocore, the `proxies_config` `proxy_ca_bundle` setting applies only to a `CONNECT` tunnel, which an `http://` endpoint never opens. The AWS CLI does not read it from `~/.aws/config`. So for botocore-based clients, TLS on this hop protects against passive observation only, not against an active attacker who can impersonate the proxy.
 
-The AWS CLI chooses its transfer client through `preferred_transfer_client` in the `s3` section of `~/.aws/config`; set it to `crt` for `aws s3` commands to verify the proxy. For clients that verify, install the certificate explicitly:
+The AWS CLI chooses its transfer client through `preferred_transfer_client` in the `s3` section of `~/.aws/config`; set it to `crt` for `aws s3` transfers to verify the proxy. For clients that verify, install the certificate explicitly:
 
 ```bash
 # Amazon Linux, RHEL, Fedora
@@ -386,13 +398,13 @@ export HTTP_PROXY=https://s3-proxy.internal.example.com:3129
 export NO_PROXY=169.254.169.254  # On EC2, keep IMDS off the proxy path
 ```
 
-Give the record a short TTL, around 10 seconds, rather than zero. Zero stops resolvers caching the record, and caching is what produces the even distribution described below. Do not expect a low TTL to make failover quick, though: detecting the failure usually takes longer than clearing the address from caches, and a client holding an open connection does not re-resolve at all. On AWS both terms are quantified; see [DNS: Route 53 private hosted zones](AWS_DEPLOYMENT.md#dns-route-53-private-hosted-zones).
+Give the record a short TTL, around 10 seconds, rather than zero. Zero stops resolvers caching the record, and caching is what produces the distribution described below. Do not expect a low TTL to make withdrawing a failed proxy quick: detecting the failure takes longer than clearing the address from caches. With the default application status check settings and a 10-second TTL on AWS, withdrawing a stopped proxy took 2 min 53 s, and the resolver and the TTL accounted for under 20 s of that. Clients do not wait for the withdrawal when a proxy refuses connections, as the second of the two properties below describes. On AWS the detection and TTL terms are quantified; see [DNS: Route 53 private hosted zones](AWS_DEPLOYMENT.md#dns-route-53-private-hosted-zones).
 
 This uses DNS for a different purpose than [Option C](#option-c-dns-zone-for-s3-hostnames-secure-network-segments) does. Option C overrides S3's own hostnames, which means one zone per S3 hostname the fleet serves, apex `A` records repeated in each zone, and a wildcard `CNAME` so virtual-hosted bucket names resolve too. Here the client already knows to send everything to the proxy, so S3's hostnames stay untouched and one record set is the whole configuration. It also keeps the S3 hostname free, which avoids the collision with an interface endpoint's private DNS described under [S3 PrivateLink](#s3-privatelink-interface-vpc-endpoints).
 
 One shared name also keeps the certificate simple: it needs a single `DNS:` SAN for the proxy name rather than an `IP:` SAN per proxy, so every proxy can present the same certificate. On a secure network segment where cleartext is acceptable, the same name works without TLS, for example `HTTP_PROXY=http://s3-proxy.internal.example.com:3128` with the proxies in `proxy_only` mode.
 
-**Distribution depends on the resolver, so check yours.** A client that uses only the first address still spreads across the fleet when the resolver in front of it rotates the cached addresses. Many recursive resolvers do this; some return a fixed order, and the difference decides whether you get load balancing or only failover. Query the same name repeatedly and watch the TTL:
+**Distribution depends on the resolver and on the client's host, so check both.** Many recursive resolvers rotate the cached addresses; some return a fixed order, and the difference decides whether you get load balancing or only failover. A Linux client that sorts addresses with glibc (the AWS CLI, boto3, curl and the Java, JavaScript, .NET, C++ and Rust SDKs, among others) also applies RFC 6724 rule 9, which puts the address with the longest matching prefix first for destinations inside the client's own subnet. A client in the same subnet as the proxies therefore sees a fixed order whatever the resolver does, so one or two proxies of three carry its requests. The AWS SDK for Go and polars sort their own way and spread across the fleet. Query the same name repeatedly and watch the TTL to check the resolver:
 
 ```bash
 for i in $(seq 1 6); do
@@ -403,14 +415,52 @@ done
 
 A descending TTL proves the answer came from cache rather than a re-fetch, so any change of order across those responses is the resolver rotating its cached copy. Watch the TTL rather than just the order: a DNS provider that randomizes its authoritative answers makes the first query look balanced whether the resolver rotates or not. A fixed order alongside a descending TTL means no rotation, so every client behind that resolver reaches the same proxy until the record expires: failover, but no balancing.
 
-Where a resolver does rotate, clients starting at the same moment spread across the fleet, because each lookup advances a shared position. On AWS this holds under a concurrent start; see [DNS: Route 53 private hosted zones](AWS_DEPLOYMENT.md#dns-route-53-private-hosted-zones), which also covers the resolver query quota a simultaneous start must fit inside.
+Then check what the client's own resolver library returns, from a client host in the same subnet as the proxies:
 
-Two properties this does not have:
+```bash
+for i in $(seq 1 12); do
+  getent ahostsv4 s3-proxy.internal.example.com | awk 'NR==1{print $1}'; sleep 1
+done | sort | uniq -c  # First address per lookup
+```
 
-- **Balance is per lookup, not per request.** A client that resolves once at startup and holds its connections open stays on one proxy for as long as those connections live. The distribution is across client processes, not requests, so a few long-lived heavy clients can sit unevenly however well the resolver rotates.
-- **No client-side retry against a second address.** The AWS CRT spreads requests across every address it resolves and retries another on a connection failure. It does that for the S3 endpoint, not for the proxy address, which the HTTP client treats as one destination. Withdrawing a failed proxy is therefore DNS's job, and requests fail until the record is withdrawn and the client's cached answer expires. Check whether your DNS service can withdraw a record on a failed health check; on AWS, see [DNS: Route 53 private hosted zones](AWS_DEPLOYMENT.md#dns-route-53-private-hosted-zones).
+One address on every line means this client reaches one proxy, whatever the resolver does.
 
-Where either of those matters more than the cost of the extra tier, a Layer 4 load balancer ([Option B](#option-b-layer-4-load-balancer)) health-checks the proxies itself and distributes per connection.
+Where the resolver rotates and the client keeps its order, clients starting at the same moment spread across the fleet, because each lookup advances a shared position. On AWS this holds under a concurrent start; see [DNS: Route 53 private hosted zones](AWS_DEPLOYMENT.md#dns-route-53-private-hosted-zones), which also covers the resolver query quota a simultaneous start must fit inside.
+
+Two properties shape how a fleet behaves:
+
+**Balance is per lookup for most clients, and per connection for the AWS CRT.** A client that holds its connection open stays on one proxy until the connection closes: one boto3 process sent 300 requests over one connection to one proxy. The AWS CRT caches every address it resolves for the name and rotates over them. One 4 GiB `aws s3 cp` with the CRT spread its 512 download parts 168, 180 and 164 over three proxies. A few long-lived heavy clients can therefore sit unevenly however well the resolver rotates.
+
+**Clients skip a refusing proxy at connect time, before DNS withdraws it.** When a proxy refuses connections, botocore clients, curl and the Java 1.x, Java 2.x Apache, Go, JavaScript, .NET, C++ and Rust SDKs try the next address from the same lookup inside one connect. The Java 2.x `UrlConnectionHttpClient` tries only the first address and fails every request whose first address refuses, so use the Apache client. The AWS CRT marks the address bad and retries the request on another address it has cached, about 0.26 s later. With one of three proxies refusing, 60 of 60 single-request processes succeeded with unchanged latency, across `aws s3api`, classic and CRT `aws s3`, boto3 1.44.1 and curl 8.11.1. Over a full withdrawal and return of one proxy, 1,631 of 1,631 curl requests succeeded; that run used curl only and a proxy that refused connections.
+
+Four cases cost more than that:
+- **A hung proxy.** With incoming connection attempts to one proxy dropped, most requests still succeeded. A connection that tried the hung proxy first waited for its client's connect timeout: about 61 s for botocore clients, about 130 s for curl and .NET, 10 s for Go and the Java 1.x SDK, 3 s for the CRT clients, 2 s for the Java 2.x Apache client, 1 s for C++ on libcurl and under 1 s for JavaScript. The Rust SDK, the Java 2.x `AwsCrtHttpClient` and the `UrlConnectionHttpClient` try no second address inside one connect, so they fail when their next lookup puts the hung proxy first again, which a client in the proxies' subnet sees on every lookup. A proxy that accepts connections and never answers was not measured.
+- **A restart with requests in flight.** A restart cuts a body already streaming through it. A single-stream read fails with an error that the application can see and no retry: `IncompleteRead` in boto3, `unexpected EOF` in Go, `ECONNRESET` in JavaScript, `UnexpectedEof` in Rust, and `curl` exit code 18 (http) or 56 (https). The Java 2.x `UrlConnectionHttpClient` is the exception: it returns the truncated body as a successful read, so use the Apache client. Transfer managers retry the failed parts (the AWS CLI, boto3 `download_file`, the CRT clients, the Java 2.x `S3TransferManager` and the Go `manager`), and the C++ `S3Client` retries the whole `GetObject`. The .NET `TransferUtility` retries its single GET once, and the Java 1.x `TransferManager` fails.
+- **A pooled connection.** After a graceful restart closes idle connections, every SDK and data library reconnects on its next request without an error. A crashed or partitioned proxy was not measured, so do not assume a pooled connection recovers as smoothly.
+- **Load on the survivors.** A failed proxy's share moves to the next proxy in the client's sorted order, so one survivor can carry all of it. With one of three proxies out, one survivor served 63 of 96 logged requests, about two thirds. An even split would give one half. See [Instance sizing](AWS_DEPLOYMENT.md#instance-sizing).
+
+Per client, with the proxy name set in the environment:
+
+| Client | Reads the proxy from the environment | Next address on a hung proxy | Restart mid-body |
+|---|---|---|---|
+| AWS CLI, boto3 (urllib3 1.26 and later) | Yes | After 60 s | Error; transfer managers retry |
+| boto3 with `crt` transfers | Tunnels, so no cache | After 3 s | Not applicable |
+| Java 2.x Apache (default) | Yes (port 3128) | After 2 s | Error |
+| Java 2.x `UrlConnectionHttpClient` | Port 3128 only | Never | Truncated body returned as success |
+| Java 2.x `AwsCrtHttpClient` | Yes (port 3128) | Retries the same address | Error |
+| Java 2.x Netty | Cannot use the cache | Not applicable | Not applicable |
+| Java 2.x CRT async, `S3TransferManager` | Yes | After 3 s | Parts retried |
+| Java 1.x | `HTTPS_PROXY` only | After 10 s | Error; `TransferManager` fails |
+| Go v2 | Yes | After 10 s | Error; `manager` retries |
+| JavaScript v3 | Node `http.Agent` with `proxyEnv` | After 0.25 s | Error |
+| .NET | Yes | After about 130 s | Error; `TransferUtility` retries once |
+| C++ `S3Client` | Code or `allowSystemProxy` | After 1 s | The SDK retries the GET |
+| C++ `S3CrtClient` | Yes | After about 1 to 2 s | Parts retried |
+| Rust | Yes | Never inside one connect | Error |
+
+Check whether your DNS service can withdraw a record on a failed health check; on AWS, see [DNS: Route 53 private hosted zones](AWS_DEPLOYMENT.md#dns-route-53-private-hosted-zones).
+
+Where hung-proxy connect timeouts or per-lookup balance matter more than the cost of the extra tier, a Layer 4 load balancer ([Option B](#option-b-layer-4-load-balancer)) health-checks the proxies itself and distributes per connection.
 
 #### Option B: Layer 4 load balancer
 
@@ -441,7 +491,7 @@ aws s3 cp s3://your-bucket/key ./local \
   --region us-east-1
 ```
 
-The request's `Host` stays the S3 hostname (e.g., `s3.us-east-1.amazonaws.com`), which SigV4 signs and the proxy forwards to; the load balancer hostname only determines where the TCP connection goes. Do not pass the load balancer hostname as `--endpoint-url`: the SDK would sign it as the `Host`, and the proxy takes the upstream from that header. Clients must trust the LB's certificate through the system trust store, since `AWS_CA_BUNDLE` does not apply to the `HTTP_PROXY` hop (see [Configuring clients to trust the certificate](#configuring-clients-to-trust-the-certificate)). A certificate from a public CA or an internal CA the hosts already trust needs no client change.
+The request's `Host` stays the S3 hostname (e.g., `s3.us-east-1.amazonaws.com`), which SigV4 signs and the proxy forwards to; the load balancer hostname only determines where the TCP connection goes. Do not pass the load balancer hostname as `--endpoint-url`: the SDK would sign it as the `Host`, and the proxy takes the upstream from that header. Clients trust the LB's certificate through the system trust store. For the `HTTP_PROXY` hop, s3fs also reads `AWS_CA_BUNDLE` and botocore-based clients ignore it (see [Configuring clients to trust the certificate](#configuring-clients-to-trust-the-certificate)). A certificate from a public CA or an internal CA the hosts already trust needs no client change.
 
 This pattern is the simplest: one certificate managed on the load balancer, no cert distribution to instances, no TLS config in the proxy.
 
@@ -530,7 +580,7 @@ aws s3 cp s3://your-bucket/key ./local \
   --region us-east-1
 ```
 
-Because the LB does not validate the proxy's certificate, this pattern protects against **passive** observation of the internal segment, not against an active attacker who can impersonate a proxy on it. Pattern 2 (TCP passthrough) is stronger on that point only for clients that verify the proxy's certificate themselves, such as the AWS CRT transfer client. Clients built on botocore do not verify it, so for them Pattern 2 also protects against passive observation only (see [Configuring clients to trust the certificate](#configuring-clients-to-trust-the-certificate)).
+Because the LB does not validate the proxy's certificate, this pattern protects against **passive** observation of the internal segment, not against an active attacker who can impersonate a proxy on it. Pattern 2 (TCP passthrough) is stronger on that point only for clients that verify the proxy's certificate themselves, such as the AWS SDKs for Java, Go, JavaScript, .NET, C++ and Rust and the AWS CRT transfer client. Clients built on botocore do not verify it, and neither does the HeadObject request `aws s3` sends before a CRT download, so for them Pattern 2 also protects against passive observation only (see [Configuring clients to trust the certificate](#configuring-clients-to-trust-the-certificate)).
 
 ##### Which pattern to choose
 
@@ -541,11 +591,11 @@ Because the LB does not validate the proxy's certificate, this pattern protects 
 | Certificate rotation | Update once at the LB | Update on every proxy (automate it) | Update once at the LB; the proxies' certificate can be long-lived |
 | Client trust config | Trusts the LB cert (usually already in place) | Proxy cert in the client's system trust store | Trusts the LB cert (usually already in place) |
 | Proxy config | No TLS needed | `tls.enabled: true` + cert/key paths | `tls.enabled: true` + cert/key paths |
-| Proxy certificate verified? | n/a | By the AWS CRT transfer client, not by botocore-based clients (`aws s3api`, classic `aws s3`, boto3) | No, the LB accepts any certificate |
+| Proxy certificate verified? | n/a | By every SDK and data library measured except botocore-based clients (`aws s3api`, classic `aws s3`, boto3) and the HeadObject request `aws s3` sends before a CRT download | No, the LB accepts any certificate |
 | Where TLS runs | At the LB | On each proxy | At the LB and on each proxy |
 | Best for | Only where the LB→proxy segment is secure and cleartext on it is acceptable | End-to-end encryption; no certificate on the LB | Most deployments |
 
-**Recommendation**: use Pattern 3 unless you have a reason not to. It encrypts the internal hop at roughly Pattern 1's operational cost. Use Pattern 2 when your clients use the AWS CRT transfer client and must verify the proxy's certificate themselves, or when you cannot attach a certificate to the load balancer. Use Pattern 1 only where the segment between the load balancer and the proxies is secure and cleartext on it is acceptable; see [What a cleartext hop exposes](ARCHITECTURE.md#what-a-cleartext-hop-exposes).
+**Recommendation**: use Pattern 3 unless you have a reason not to. It encrypts the internal hop at roughly Pattern 1's operational cost. Use Pattern 2 when your clients are not botocore-based and must verify the proxy's certificate themselves (the HeadObject request `aws s3` sends before a CRT download goes through botocore and does not verify it), or when you cannot attach a certificate to the load balancer. Use Pattern 1 only where the segment between the load balancer and the proxies is secure and cleartext on it is acceptable; see [What a cleartext hop exposes](ARCHITECTURE.md#what-a-cleartext-hop-exposes).
 
 ##### Layer 4 or Layer 7?
 
@@ -752,13 +802,13 @@ Three of the options spread a fleet's traffic: Option A pointed at a [proxy name
 |---|---|---|---|
 | Client → proxy hop | Encrypted and cached, through the TLS proxy listener (port 3129) | Encrypted and cached (Pattern 2 or 3) | Cleartext on port 80, so only on a secure network segment; HTTPS on port 443 passes through uncached |
 | Infrastructure | One record set for a name you own | A load balancer, managed or self-hosted | A private DNS zone per S3 hostname, with address records |
-| Distribution | The resolver rotating its cached record set | Per connection, by the load balancer | The client spreading requests over every resolved address |
-| Failover | The record withdrawn from DNS | The load balancer removing unhealthy targets | The client retrying another address from the DNS answer |
+| Distribution | Per lookup for most clients, by the resolver rotating its cached record set when the client keeps its order; per connection for the AWS CRT | Per connection, by the load balancer | The client spreading requests over every resolved address |
+| Failover | Most clients skip a refusing proxy at connect time, and the CRT clients retry another address; the record is withdrawn from DNS after health checking | The load balancer removing unhealthy targets | The client retrying another address from the DNS answer |
 | Health checking | Whatever the DNS service offers | Server-side: the load balancer probes the proxies | Client-side: connection attempts |
 | Client requirement | Any client that reads `HTTP_PROXY` | Any client that reads `HTTP_PROXY` | The AWS CRT transfer client, for automatic failover |
 | Single endpoint | Yes, one name | Yes, the load balancer's name or address | No, clients resolve several addresses |
 
-Use Option A with a proxy name when clients can set `HTTP_PROXY`: it encrypts the client hop and keeps caching without a load balancer. It also needs one record set rather than a zone per S3 hostname. Use Option B when you need per-connection balance, or failover that does not wait on a DNS TTL. Use Option C where the network segment between clients and proxies is secure and cleartext on it is acceptable, and clients should need no proxy setting; automatic failover then needs the AWS CRT transfer client.
+Use Option A with a proxy name when clients can set `HTTP_PROXY`: it encrypts the client hop and keeps caching without a load balancer. It also needs one record set rather than a zone per S3 hostname. Use Option B when you need per-connection balance, or failover that does not depend on client connect timeouts or a DNS TTL. Use Option C where the network segment between clients and proxies is secure and cleartext on it is acceptable, and clients should need no proxy setting; automatic failover then needs the AWS CRT transfer client.
 
 #### S3 PrivateLink (interface VPC endpoints)
 
@@ -794,7 +844,7 @@ connection_pool:
 
 Keys starting with `*.` are suffix patterns: they match any hostname ending with that suffix. Exact-match keys (without `*.`) are also supported and take precedence. See [Configuration Guide - endpoint_overrides](CONFIGURATION.md#s3-privatelink-interface-vpc-endpoints) for the full syntax and precedence rules.
 
-Outbound TLS to a hostname matched by `endpoint_overrides` is pinned to version 1.2 for VPC interface endpoint compatibility; other hosts negotiate TLS 1.2 or 1.3.
+Outbound TLS to a hostname matched by `endpoint_overrides` offers TLS 1.2 and 1.3 like every other host. `connection_pool.endpoint_overrides_tls12_only: true` limits those hosts to TLS 1.2.
 
 **Verifying resolution (`dns_servers` route)**: from the proxy host, confirm the inbound endpoint returns private IPs for S3 endpoints:
 
@@ -812,7 +862,7 @@ Note that the endpoint-specific DNS names (`*.vpce-0abc123def456.s3.us-west-2.vp
 ss -tn state established '( dport = :443 )'
 ```
 
-**HTTPS passthrough**: `endpoint_overrides` apply to the HTTPS passthrough handler (port 443) as well as the HTTP caching path, so the overrides route covers both. `dns_servers` does not: the passthrough handler uses its own resolver fixed to Google/Cloudflare DNS. On the `dns_servers` route, either ensure the proxies can reach the PrivateLink ENIs by network routing, or use HTTP endpoints for all cached traffic.
+**HTTPS passthrough**: `endpoint_overrides` apply to the HTTPS passthrough handler (port 443) as well as the HTTP caching path, so the overrides route covers both. `dns_servers` covers it too: the passthrough handler resolves through the same servers. On the `dns_servers` route, an S3 name that resolves to private PrivateLink addresses is refused by the tunnel unless those addresses are listed in `endpoint_overrides`.
 
 #### Access point and MRAP endpoint requirements
 
@@ -838,12 +888,7 @@ aws s3 cp s3://arn:aws:s3:eu-west-1:123456789012:accesspoint/my-ap/bigfiles/5GB 
 
 The ARN in the S3 URI provides the SDK with all information needed to build the correct Host header and SigV4 signature. The `--endpoint-url` only controls where the HTTP connection goes (i.e., the proxy).
 
-**MRAP requests** follow the same pattern but use the global endpoint:
-
-```bash
-aws s3 cp s3://arn:aws:s3::123456789012:accesspoint/mfzwi23gnjvgw/bigfiles/5GB ~/tmp/ \
-  --endpoint-url http://accesspoint.s3-global.amazonaws.com
-```
+**MRAP requests** use the global endpoint `accesspoint.s3-global.amazonaws.com` and the MRAP alias. The AWS CLI sends an MRAP ARN request to the MRAP's own HTTPS endpoint, not to `--endpoint-url`, so that form bypasses the proxy (see the table below).
 
 The AWS CLI automatically uses SigV4A (`AWS4-ECDSA-P256-SHA256`) for MRAP requests. The proxy recognizes SigV4A signatures and handles them identically to classic SigV4: signed headers are preserved, range signatures are detected, and referer injection respects the `SignedHeaders` list.
 
@@ -862,7 +907,7 @@ The AWS CLI resolves the alias to a virtual-hosted Host header (`my-ap-abcdef123
 
 **Why not `--endpoint-url http://s3-accesspoint.{region}.amazonaws.com`?**
 
-The base domain `s3-accesspoint.{region}.amazonaws.com` does not resolve to S3 IPs via public DNS; it only exists as a base for virtual-hosted subdomains. The proxy uses external DNS (Google/Cloudflare) to resolve upstream endpoints, so it cannot connect to this hostname. Use the regular S3 endpoint instead.
+The base domain `s3-accesspoint.{region}.amazonaws.com` does not resolve to S3 IPs via public DNS; it only exists as a base for virtual-hosted subdomains. The proxy resolves upstream endpoints through public DNS by default, so it cannot connect to this hostname. Use the regular S3 endpoint instead.
 
 **ARN-based access point requests** work with the AP-specific endpoint because the CLI constructs the full virtual-hosted hostname from the ARN:
 
@@ -875,15 +920,7 @@ aws s3 cp s3://arn:aws:s3:eu-west-1:123456789012:accesspoint/my-ap/data/file.txt
 
 #### MRAP alias usage
 
-Multi-Region Access Point aliases work similarly. Use the MRAP-specific endpoint with the full alias:
-
-```bash
-# MRAP alias via MRAP endpoint
-aws s3 cp s3://mfzwi23gnjvgw.mrap/data/file.txt ~/tmp/ \
-  --endpoint-url http://accesspoint.s3-global.amazonaws.com
-```
-
-The CLI resolves the alias to `mfzwi23gnjvgw.accesspoint.s3-global.amazonaws.com`, which the Route 53 wildcard routes to the proxy.
+A Multi-Region Access Point alias reaches the proxy as a virtual-hosted request to `<alias>.accesspoint.s3-global.amazonaws.com`, which the Route 53 wildcard routes to the proxy. A request signed with SigV4A in that form was measured through the proxy. The `aws s3 cp s3://<alias>.mrap/...` command with `--endpoint-url http://accesspoint.s3-global.amazonaws.com` was not measured as cached: the equivalent path-style `s3api` request reached the proxy and received a 502 in three attempts.
 
 #### Access point endpoint summary
 
@@ -893,8 +930,8 @@ The CLI resolves the alias to `mfzwi23gnjvgw.accesspoint.s3-global.amazonaws.com
 | AP ARN | `http://s3.{region}.amazonaws.com` | Yes | CLI builds Host from ARN. Either endpoint works for ARN-based requests. |
 | AP ARN | `http://s3-accesspoint.{region}.amazonaws.com` | Yes | CLI builds Host from ARN. |
 | AP alias | `http://s3-accesspoint.{region}.amazonaws.com` | No | Bare `s3-accesspoint` domain doesn't resolve via public DNS; proxy can't connect upstream. |
-| MRAP alias | `http://accesspoint.s3-global.amazonaws.com` | Yes | CLI builds correct Host from alias. |
-| MRAP ARN | `http://accesspoint.s3-global.amazonaws.com` | Yes | CLI builds correct Host from ARN. |
+| MRAP alias | `http://accesspoint.s3-global.amazonaws.com` | Not measured with the CLI | A virtual-hosted request signed with SigV4A was served. The CLI's path-style alias form received a 502. |
+| MRAP ARN | `http://accesspoint.s3-global.amazonaws.com` | No | The AWS CLI sends an MRAP ARN request to the MRAP's own HTTPS endpoint, not to `--endpoint-url`. Use the alias. |
 | Any AP/MRAP | *(none, default HTTPS)* | No | HTTPS uses HTTPS passthrough, bypassing the cache. |
 
 All addressing styles (path-style, `s3.{region}.amazonaws.com/{bucket}/{key}`, regional virtual-hosted (`{bucket}.s3.{region}.amazonaws.com/{key}`), accelerate (`{bucket}.s3-accelerate.amazonaws.com/{key}`), and legacy global, `{bucket}.s3.amazonaws.com/{key}`) share cache entries for the same bucket and key. Accessing the same object through any combination of these styles hits the same cache slot.
@@ -1174,7 +1211,7 @@ aws s3 cp s3://bucket/key ./local \
   --region us-east-1
 ```
 
-The proxy's certificate must be in the client host's system trust store. `AWS_CA_BUNDLE` does not apply to the `HTTP_PROXY` hop; see [Configuring clients to trust the certificate](#configuring-clients-to-trust-the-certificate).
+The proxy's certificate must be in the client host's system trust store. For the `HTTP_PROXY` hop, s3fs also reads `AWS_CA_BUNDLE` and botocore-based clients ignore it; see [Configuring clients to trust the certificate](#configuring-clients-to-trust-the-certificate).
 
 **On EC2, add `export NO_PROXY=169.254.169.254`** so IMDS credential retrieval bypasses the proxy (otherwise instance-profile credentials fail to load). Add other IPs or hostnames to `NO_PROXY` as needed.
 

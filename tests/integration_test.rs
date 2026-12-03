@@ -36,6 +36,7 @@ fn test_basic_module_instantiation() {
         s3_proxy::connection_pool::EndpointOverrides::from_config(&std::collections::HashMap::new()),
         Arc::new(DestinationPolicy::new(443, None, HashSet::new())),
         s3_proxy::config::ConnectionPoolConfig::default().dns_ip_strategy,
+        &[],
         Arc::new(s3_proxy::destination_policy::OwnAddresses::new(&[])),
     );
 
@@ -72,6 +73,7 @@ fn test_tcp_proxy_creation() {
         s3_proxy::connection_pool::EndpointOverrides::from_config(&std::collections::HashMap::new()),
         Arc::new(DestinationPolicy::new(443, None, HashSet::new())),
         s3_proxy::config::ConnectionPoolConfig::default().dns_ip_strategy,
+        &[],
         Arc::new(s3_proxy::destination_policy::OwnAddresses::new(&[])),
     );
 
@@ -81,6 +83,7 @@ fn test_tcp_proxy_creation() {
         s3_proxy::connection_pool::EndpointOverrides::from_config(&std::collections::HashMap::new()),
         Arc::new(DestinationPolicy::new(443, None, HashSet::new())),
         s3_proxy::config::ConnectionPoolConfig::default().dns_ip_strategy,
+        &[],
         Arc::new(s3_proxy::destination_policy::OwnAddresses::new(&[])),
     );
 

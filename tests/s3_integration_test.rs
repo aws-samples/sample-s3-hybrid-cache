@@ -153,6 +153,7 @@ async fn test_tcp_passthrough_mode() {
         s3_proxy::connection_pool::EndpointOverrides::from_config(&std::collections::HashMap::new()),
         Arc::new(DestinationPolicy::new(443, None, HashSet::new())),
         s3_proxy::config::ConnectionPoolConfig::default().dns_ip_strategy,
+        &[],
         Arc::new(s3_proxy::destination_policy::OwnAddresses::new(&[])),
     );
 
@@ -282,6 +283,7 @@ async fn test_end_to_end_proxy_setup() {
         s3_proxy::connection_pool::EndpointOverrides::from_config(&std::collections::HashMap::new()),
         Arc::new(DestinationPolicy::new(443, None, HashSet::new())),
         s3_proxy::config::ConnectionPoolConfig::default().dns_ip_strategy,
+        &[],
         Arc::new(s3_proxy::destination_policy::OwnAddresses::new(&[])),
     );
 

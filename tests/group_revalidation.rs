@@ -40,10 +40,14 @@ mod fill_capture_before_send_test;
 mod head_expiration_property_test;
 #[path = "head_ttl_zero_pin_test.rs"]
 mod head_ttl_zero_pin_test;
+#[path = "healing_refetch_referer_test.rs"]
+mod healing_refetch_referer_test;
 #[path = "object_ttl_refresh_property_test.rs"]
 mod object_ttl_refresh_property_test;
 #[path = "overwrite_client_range_forward_test.rs"]
 mod overwrite_client_range_forward_test;
+#[path = "part_revalidation_referer_mark_test.rs"]
+mod part_revalidation_referer_mark_test;
 #[path = "range_spec_ttl_test.rs"]
 mod range_spec_ttl_test;
 #[path = "recovery_refetch_version_pin_test.rs"]
@@ -56,6 +60,12 @@ mod revalidated_hit_read_lock_test;
 mod revalidation_304_reanchor_test;
 #[path = "revalidation_etag_authority_test.rs"]
 mod revalidation_etag_authority_test;
+#[path = "revalidation_outcome_counters_test.rs"]
+mod revalidation_outcome_counters_test;
+#[path = "revalidation_referer_mark_test.rs"]
+mod revalidation_referer_mark_test;
+#[path = "revalidation_referer_test.rs"]
+mod revalidation_referer_test;
 #[path = "uncacheable_miss_marker_test.rs"]
 mod uncacheable_miss_marker_test;
 #[path = "validator_less_revalidation_test.rs"]

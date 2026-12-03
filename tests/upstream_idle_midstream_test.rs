@@ -103,10 +103,6 @@ impl S3ClientApi for CompleteResponseClient {
         Arc::new(UpstreamOverrides::from_config(&HashMap::new()))
     }
 
-    fn has_endpoint_overrides(&self) -> bool {
-        false
-    }
-
     async fn set_metrics_manager(
         &self,
         _metrics_manager: Arc<tokio::sync::RwLock<s3_proxy::metrics::MetricsManager>>,

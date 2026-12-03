@@ -692,6 +692,10 @@ pub(crate) struct TailSelectionOutcome {
     /// the target (`CacheManager::tail_exhaustion_shortfall`); the futility rule's only
     /// evidence. `None` in every other case.
     pub exhausted_shortfall: Option<u64>,
+    /// Bytes of the candidates the verification reached and found inside the 60 s admission
+    /// window (`NowHot`), each extent counted once. The pass result names them as
+    /// `protected_by_admission_window_bytes`.
+    pub admission_window_bytes: u64,
     /// Tail-delta records the read dropped past `tail_delta_max_entries` per file
     /// (`TailDeltaRead::dropped`).
     pub delta_records_dropped: usize,
@@ -1299,6 +1303,9 @@ struct EvictionDemand {
     serving_recorded_at: u64,
     /// Read-tier passes spawned with the figure at or under the trigger, on demand alone.
     demand_passes: u64,
+    /// Read-tier passes spawned by a consolidation cycle that did not take the consolidation
+    /// lock (`JournalConsolidator::maybe_evict_on_own_demand`), idle or not.
+    lock_not_taken_passes: u64,
     /// Size refusals larger than `cap`, which record no demand.
     over_cap_refusals: u64,
     /// Demand passes that skipped under the eviction lock because a pass had already run for
@@ -1685,6 +1692,18 @@ pub(crate) fn eviction_demand_backoff_skips(cache_dir: &Path) -> u64 {
 /// since start.
 pub(crate) fn eviction_demand_dedup_skips(cache_dir: &Path) -> u64 {
     with_eviction_demand(cache_dir, |demand| demand.dedup_skips).unwrap_or(0)
+}
+/// A read-tier pass was spawned by a consolidation cycle that did not take the consolidation
+/// lock.
+pub(crate) fn note_lock_not_taken_pass(cache_dir: &Path) {
+    with_eviction_demand(cache_dir, |demand| {
+        demand.lock_not_taken_passes = demand.lock_not_taken_passes.saturating_add(1);
+    });
+}
+/// Read-tier passes `cache_dir`'s process spawned from a consolidation cycle that did not take
+/// the consolidation lock, since start.
+pub(crate) fn eviction_lock_not_taken_passes(cache_dir: &Path) -> u64 {
+    with_eviction_demand(cache_dir, |demand| demand.lock_not_taken_passes).unwrap_or(0)
 }
 /// `(passes spawned on demand alone, refusals above the cap)` for `cache_dir`, since start.
 pub(crate) fn eviction_demand_counters(cache_dir: &Path) -> (u64, u64) {
@@ -2793,6 +2812,16 @@ fn canonical_s3_request_path(raw: &str, encode_slash: bool) -> String {
     }
 }
 
+/// The leading cache-key segment a `Host` names, if it names one: an access point or
+/// Multi-Region Access Point prefix, else a virtual-hosted bucket. `None` means the request is
+/// path-style and its first path segment is the bucket. The cache key and the access log both
+/// derive the bucket from this, so the logged bucket and the cache key's leading segment cannot
+/// disagree.
+pub fn host_cache_namespace(host: &str) -> Option<String> {
+    extract_access_point_prefix(host)
+        .or_else(|| extract_virtual_hosted_bucket(host).map(str::to_string))
+}
+
 /// Extract an access point prefix from the Host header for cache key namespacing.
 ///
 /// Returns `Some("{name}-{account_id}")` for regional AP hosts matching
@@ -3534,6 +3563,8 @@ pub(crate) struct WorklistAuthored {
     pub markers_unreadable: u64,
     /// `SelectedWork::exhausted_shortfall` of the selection behind this list.
     pub exhausted_shortfall: Option<u64>,
+    /// `SelectedWork::admission_window_bytes` of the selection behind this list.
+    pub admission_window_bytes: u64,
 }
 
 /// Test seams inside the author. Empty outside tests.
@@ -3978,6 +4009,8 @@ struct SelectedWork {
     /// `None` in every other case. The futility rule reads `None` as no evidence
     /// (`EvictionDemand`).
     exhausted_shortfall: Option<u64>,
+    /// `TailSelectionOutcome::admission_window_bytes` of the selection.
+    admission_window_bytes: u64,
 }
 
 /// What [`CacheManager::account_evicted`] counted, for the pass's summary line and result document.
@@ -3994,6 +4027,7 @@ impl SelectedWork {
         Self {
             leaf_groups: Vec::new(),
             exhausted_shortfall,
+            admission_window_bytes: 0,
         }
     }
 }
@@ -9970,21 +10004,12 @@ impl CacheManager {
     /// namespace instead ([`extract_access_point_prefix`]).
     pub fn generate_cache_key(path: &str, host: Option<&str>) -> String {
         let normalized_path = crate::disk_cache::normalize_cache_key(path);
-        if let Some(h) = host {
-            if let Some(prefix) = extract_access_point_prefix(h) {
-                return format!(
-                    "{}/{}",
-                    prefix,
-                    canonical_s3_request_path(&normalized_path, false)
-                );
-            }
-            if let Some(bucket) = extract_virtual_hosted_bucket(h) {
-                return format!(
-                    "{}/{}",
-                    bucket,
-                    canonical_s3_request_path(&normalized_path, false)
-                );
-            }
+        if let Some(namespace) = host.and_then(host_cache_namespace) {
+            return format!(
+                "{}/{}",
+                namespace,
+                canonical_s3_request_path(&normalized_path, false)
+            );
         }
         // Path-style: S3 takes the bucket from the path's first literal segment.
         match normalized_path.split_once('/') {
@@ -10003,13 +10028,8 @@ impl CacheManager {
     /// it when it differs from [`Self::generate_cache_key`].
     pub(crate) fn generate_request_spelling_cache_key(path: &str, host: Option<&str>) -> String {
         let normalized_path = crate::disk_cache::normalize_cache_key(path);
-        if let Some(h) = host {
-            if let Some(prefix) = extract_access_point_prefix(h) {
-                return format!("{}/{}", prefix, normalized_path);
-            }
-            if let Some(bucket) = extract_virtual_hosted_bucket(h) {
-                return format!("{}/{}", bucket, normalized_path);
-            }
+        if let Some(namespace) = host.and_then(host_cache_namespace) {
+            return format!("{}/{}", namespace, normalized_path);
         }
         normalized_path
     }
@@ -14842,7 +14862,8 @@ impl CacheManager {
                             .await
                             .bytes,
                             Some(started.elapsed()),
-                        );
+                        )
+                        .with_admission_window_bytes(a.admission_window_bytes);
                         info!(
                             "[EVICTION_WORKLIST] authored generation {:?}: {} chunk(s), {} \
                                  item(s); {}",
@@ -15142,7 +15163,7 @@ impl CacheManager {
         let SelectedWork {
             leaf_groups,
             exhausted_shortfall,
-            ..
+            admission_window_bytes,
         } = self
             .select_pass_work(bytes_to_free, &ExclusionSet::new())
             .await?;
@@ -15417,7 +15438,8 @@ impl CacheManager {
             .await
             .bytes,
             Some(pass_active),
-        );
+        )
+        .with_admission_window_bytes(admission_window_bytes);
         if pass_result.shortfall_bytes > 0 {
             warn!(
                 "[DISK_CACHE_EVICTION] Pass did not reach its target: {}",
@@ -15596,7 +15618,10 @@ impl CacheManager {
 
         if grouped_candidates.is_empty() {
             debug!("No candidates grouped for eviction");
-            return Ok(SelectedWork::empty(exhausted_shortfall));
+            return Ok(SelectedWork {
+                admission_window_bytes: selection.admission_window_bytes,
+                ..SelectedWork::empty(exhausted_shortfall)
+            });
         }
 
         debug!(
@@ -15638,6 +15663,7 @@ impl CacheManager {
         Ok(SelectedWork {
             leaf_groups,
             exhausted_shortfall,
+            admission_window_bytes: selection.admission_window_bytes,
         })
     }
 
@@ -15791,6 +15817,7 @@ impl CacheManager {
             .select_pass_work(shortfall, &ExclusionSet::new())
             .await?;
         out.exhausted_shortfall = work.exhausted_shortfall;
+        out.admission_window_bytes = work.admission_window_bytes;
         let mut by_shard: std::collections::BTreeMap<crate::staged_fold::Shard, Vec<wl::WorkItem>> =
             std::collections::BTreeMap::new();
         for (_, plans) in work.leaf_groups {
@@ -17671,6 +17698,7 @@ impl CacheManager {
             lazy_rebuild_metas_parsed: 0,
             index_incomplete: false,
             exhausted_shortfall: None,
+            admission_window_bytes: 0,
             delta_records_dropped: 0,
             delta_dropped_bytes: 0,
         };
@@ -17829,6 +17857,9 @@ impl CacheManager {
                     verdict_counts[verdict.metric_index()] += 1;
                     TAIL_VERDICT_TOTALS[verdict.metric_index()]
                         .fetch_add(1, AtomicOrdering::Relaxed);
+                    if matches!(verdict, TailCandidateVerdict::NowHot) {
+                        outcome.admission_window_bytes += hint.size;
+                    }
                     Self::note_proved_gone(verdict, hint, &mut proved_gone);
                 }
                 if let Some(candidate) = verified {
@@ -21334,6 +21365,18 @@ impl CacheManager {
             }
         };
 
+        // A pre-3.0.7 trailer document (`is_append_md5_entry`) is left as it is: the rewrite
+        // below strips response-scoped headers, the fingerprint among them, which would turn
+        // its N+16-byte length and trailer bytes into a clean entry. An older proxy on the
+        // volume can publish one after this request's append-md5 probe; with the fingerprint
+        // kept, the serve paths refuse it and the next GET's probe invalidates it.
+        if Self::is_append_md5_entry(&metadata.object_metadata) {
+            debug!(
+                "Part layout not recorded (the document is an append-md5 trailer entry): key={}",
+                cache_key
+            );
+            return Ok(());
+        }
         // Another version's part boundaries and part count do not describe this document.
         let part_etag = headers.get("etag").map(String::as_str).unwrap_or("");
         if !crate::revalidation::etags_equal_ignoring_quotes(
@@ -55297,6 +55340,56 @@ mod one_whole_cache_admission_tests {
         );
     }
 
+    /// The same fixture as the test above: the pass evicts the cold range and skips the recent
+    /// one as inside its 60 s admission window. Its result names the recent range's bytes as
+    /// `protected_by_admission_window_bytes`, so `shortfall == in_progress + protected +
+    /// unexplained` holds with the protected bytes out of the residual.
+    ///
+    /// Red side (lever: `with_admission_window_bytes` a no-op): the protected component was 0
+    /// and the residual held the recent range's bytes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pass_names_the_bytes_its_admission_window_protected() {
+        const RECENT: u64 = 300_000;
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = temp.path().to_path_buf();
+        let manager = manager_at(&dir, MAX, DEMAND_TOTAL, DEMAND_P, false, 95).await;
+        manager.set_cache_manager_in_consolidator().await;
+        let consolidator = manager.get_journal_consolidator().await.unwrap();
+        store_evictable_range(&manager, "test-bucket/window-evictable", EVICTABLE);
+        store_range_accessed(
+            &manager,
+            "test-bucket/window-recent",
+            RECENT,
+            Duration::ZERO,
+        );
+        assert!(
+            read_fill_refusal(&dir, REFUSED).is_some(),
+            "PRECONDITION: the fill is refused"
+        );
+        let fired = cycle_and_wait(&consolidator).await;
+        let r = crate::eviction_result::EvictionPassResult::load(&dir)
+            .unwrap_or_else(|| panic!("PRECONDITION: the pass published a result (fired {fired})"));
+        let in_progress = r
+            .unevictable_in_progress_bytes
+            .expect("PRECONDITION: the in-progress component is readable");
+        assert!(
+            r.bytes_freed > 0 && r.shortfall_bytes >= in_progress + RECENT,
+            "PRECONDITION: the pass freed the cold range and fell short by at least the recent \
+             one: {}",
+            r.summary()
+        );
+        let unexplained = r.shortfall_bytes - in_progress - RECENT;
+        assert_eq!(
+            (
+                r.protected_by_admission_window_bytes,
+                r.unexplained_shortfall_bytes
+            ),
+            (Some(RECENT), Some(unexplained)),
+            "THE ADMISSION WINDOW'S BYTES WERE NOT NAMED IN THE PASS RESULT: {}",
+            r.summary()
+        );
+    }
+
     /// A result document as 3.0.5 writes it, the pass result alone, from a peer whose pass left
     /// no room for the object. It says nothing about exhaustion, so it is not evidence of
     /// futility and this proxy's demand pass runs.
@@ -57473,6 +57566,79 @@ mod part_layout_version_tests {
                 p.headers.get("x-amz-mp-parts-count").cloned(),
             )
         })
+    }
+    /// A proxy before 3.0.7 on the same volume publishes an `x-amz-te: append-md5` document
+    /// after a part GET's append-md5 probe ran: the object plus S3's 16-byte MD5 stored as
+    /// object bytes, `content_length` N+16, and the trailer fingerprint. That GET's part store
+    /// then runs over it with the same ETag.
+    ///
+    /// # RED SIDE
+    ///
+    /// `populate_metadata_on_first_part` read the document with no append-md5 judgement and
+    /// stripped its response-scoped headers, the fingerprint among them, so the document
+    /// became a clean entry of N+16 bytes covering `0..N+15`, and a whole-object GET served
+    /// the object followed by the trailer.
+    #[tokio::test]
+    async fn a_part_store_over_a_trailer_document_keeps_its_fingerprint() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let manager = setup(temp.path()).await;
+        let key = "layout-bucket/part-layout-trailer.bin";
+        let object = incompressible_body(73);
+        let mut stored = object.clone();
+        stored.extend_from_slice(&[0xa5; 16]);
+        let len = stored.len() as u64;
+        seed_full_object(&manager, key, &stored, object_metadata(len, "\"v1\"")).await;
+        let path = manager.get_new_metadata_file_path(key);
+        let mut planted = read_meta(&manager, key);
+        planted.object_metadata.response_headers.insert(
+            crate::append_md5::TRANSFER_ENCODING_HEADER.to_string(),
+            "append-md5".to_string(),
+        );
+        std::fs::write(&path, serde_json::to_vec(&planted).unwrap()).unwrap();
+        let seeded = read_meta(&manager, key);
+        assert!(
+            CacheManager::is_append_md5_entry(&seeded.object_metadata)
+                && seeded.object_metadata.content_length == len
+                && seeded
+                    .ranges
+                    .iter()
+                    .any(|r| r.start == 0 && r.end == len - 1),
+            "PRECONDITION: the planted document must be a trailer entry of {len} bytes \
+             covering 0..{}: headers={:?}, content_length={}, ranges={:?}",
+            len - 1,
+            seeded.object_metadata.response_headers,
+            seeded.object_metadata.content_length,
+            seeded
+                .ranges
+                .iter()
+                .map(|r| (r.start, r.end))
+                .collect::<Vec<_>>()
+        );
+        manager
+            .store_part_as_range_witnessed(
+                key,
+                1,
+                &format!("bytes 0-{}/{}", PART_LEN - 1, BODY_LEN),
+                &part_headers("\"v1\""),
+                &object[..PART_LEN as usize],
+                manager.capture_fill_witness(key).await,
+            )
+            .await
+            .expect("the part store returns Ok whether or not it caches");
+        let after = read_meta(&manager, key);
+        assert!(
+            CacheManager::is_append_md5_entry(&after.object_metadata),
+            "THE PART STORE STRIPPED THE TRAILER FINGERPRINT: the document now reads as a clean \
+             entry of {} bytes covering {:?}, so a whole-object GET serves the object plus its \
+             16-byte MD5 (headers={:?})",
+            after.object_metadata.content_length,
+            after
+                .ranges
+                .iter()
+                .map(|r| (r.start, r.end))
+                .collect::<Vec<_>>(),
+            after.object_metadata.response_headers
+        );
     }
     /// The document is `"v1"`, cached whole; S3 now holds a multipart `"v2"`,
     /// and a `?partNumber=2` miss stores `"v2"`'s part 2.

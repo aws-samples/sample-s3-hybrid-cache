@@ -3,6 +3,68 @@ use std::fs;
 use std::path::Path;
 use tracing::{error, info, warn};
 
+/// A write-probe file name no other call in any process can pick.
+///
+/// A fixed name made two proxies validating one shared cache directory at once fail with
+/// `os error 17`, and a regular file left by a killed process failed every later start. The
+/// pid and an OS-seeded hash keep it unique across containers (each container's proxy can be
+/// pid 1).
+pub(crate) fn unique_probe_name() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    // `RandomState` is seeded from the operating system, so the hash differs per process;
+    // the counter separates calls inside one process.
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(CALLS.fetch_add(1, Ordering::Relaxed));
+    format!(
+        "{}{}.{:016x}",
+        PROBE_PREFIX,
+        std::process::id(),
+        hasher.finish()
+    )
+}
+
+/// The prefix every write-probe name starts with ([`unique_probe_name`]).
+pub(crate) const PROBE_PREFIX: &str = ".permission_test.";
+/// How old a write probe must be before a start removes it as left by a killed process. A
+/// probe lives for one write and one unlink, so an hour-old one is no live validation's.
+const STALE_PROBE_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+/// Remove the write probes in `dir` older than an hour, which a process killed between its
+/// probe's write and unlink left behind. Only regular files whose names start with
+/// [`PROBE_PREFIX`]; anything unreadable is left alone. Returns how many were removed.
+pub(crate) fn remove_stale_probes(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(PROBE_PREFIX)
+        {
+            continue;
+        }
+        let stale = entry.metadata().ok().is_some_and(|m| {
+            m.is_file()
+                && m.modified()
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age >= STALE_PROBE_AGE)
+        });
+        if stale && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        info!(
+            "Removed {} write probe(s) older than an hour from {:?}",
+            removed, dir
+        );
+    }
+    removed
+}
 /// Validates directory permissions on startup
 pub struct PermissionValidator;
 
@@ -114,24 +176,15 @@ impl PermissionValidator {
         // attacker who controls a symlink from redirecting our write outside the
         // intended directory). Uses create_new semantics so pre-existing files
         // (including symlinks) cause a failure rather than being followed.
-        let test_file = path.join(".permission_test");
-
-        // Pre-check: if the path already exists as a symlink, remove it before
-        // probing. A symlink here is unexpected (we control the name) and would
-        // cause create_new to fail — but we want the write probe to succeed on
-        // healthy directories, so we clean up defensively.
-        if let Ok(meta) = fs::symlink_metadata(&test_file) {
-            if meta.file_type().is_symlink() {
-                warn!(
-                    "Symlink detected at permission test path {:?} — removing (defense-in-depth)",
-                    test_file
-                );
-                let _ = fs::remove_file(&test_file);
-            }
-        }
+        //
+        // The probe name is unique per call (see `unique_probe_name`), so two proxies
+        // validating one shared directory at once cannot collide, and a file a killed
+        // process left behind under another name never fails a later start.
+        remove_stale_probes(path);
+        let test_file = path.join(unique_probe_name());
 
         // Use create_new (O_CREAT|O_EXCL) which refuses to follow symlinks
-        // and fails if the file already exists — no TOCTOU window.
+        // and fails if the file already exists, so there is no TOCTOU window.
         let probe_result = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -303,6 +356,36 @@ mod tests {
 
     use tempfile::TempDir;
 
+    fn age_file(path: &std::path::Path, by: std::time::Duration) {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - by)
+            .unwrap();
+    }
+    /// A start removes the write probes a killed process left in a directory it validates once
+    /// they are an hour old, and leaves a younger probe (another proxy's, mid-validation) and
+    /// every other file alone.
+    ///
+    /// Red side: nothing removed the probes, so every killed start added one for good.
+    #[test]
+    fn validation_removes_probes_older_than_an_hour() {
+        let temp_dir = TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let old = dir.join(".permission_test.41.00000000000000aa");
+        let young = dir.join(".permission_test.42.00000000000000bb");
+        let other = dir.join("access.log");
+        for path in [&old, &young, &other] {
+            std::fs::write(path, b"test").unwrap();
+        }
+        age_file(&old, std::time::Duration::from_secs(2 * 3600));
+        age_file(&other, std::time::Duration::from_secs(2 * 3600));
+        age_file(&young, std::time::Duration::from_secs(60));
+        assert!(PermissionValidator::validate_directory(dir, "Test", false).is_ok());
+        assert_eq!(
+            (old.exists(), young.exists(), other.exists()),
+            (false, true, true),
+            "(two-hour-old probe, one-minute-old probe, other file) present after validation"
+        );
+    }
     #[test]
     fn test_validate_existing_directory() {
         let temp_dir = TempDir::new().unwrap();
@@ -442,10 +525,9 @@ mod tests {
         quickcheck(property as fn(bool) -> TestResult);
     }
 
-    /// Symlink planted at the permission-test path must not be followed.
-    /// The write probe uses create_new semantics, so a pre-existing symlink is
-    /// detected and removed rather than written through. The sentinel target file
-    /// must remain untouched.
+    /// Symlink planted at the old fixed permission-test path must not be followed.
+    /// The probe name is unique per call and opened with create_new, so a planted
+    /// symlink is never written through. The sentinel target file must remain untouched.
     #[cfg(unix)]
     #[test]
     fn test_symlink_not_followed_in_write_probe() {
@@ -471,6 +553,61 @@ mod tests {
         assert_eq!(
             content, "original content",
             "Sentinel file must not be modified through symlink"
+        );
+    }
+
+    /// A regular file left at the old fixed probe name by a killed process must not fail
+    /// later starts.
+    #[test]
+    fn test_leftover_probe_file_does_not_fail_validation() {
+        let temp_dir = TempDir::new().unwrap();
+        let dir_path = temp_dir.path();
+        fs::write(
+            dir_path.join(".permission_test"),
+            b"left by a killed process",
+        )
+        .unwrap();
+        let result = PermissionValidator::validate_directory(dir_path, "Test", false);
+        assert!(
+            result.is_ok(),
+            "leftover probe file failed validation: {result:?}"
+        );
+    }
+
+    /// Two proxies validating one shared directory at once must both succeed (the fixed
+    /// probe name made one of them fail with `os error 17`).
+    #[test]
+    fn test_concurrent_validation_of_one_directory_all_succeed() {
+        let temp_dir = TempDir::new().unwrap();
+        let dir_path = temp_dir.path().to_path_buf();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let dir = dir_path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    (0..200)
+                        .map(|_| {
+                            PermissionValidator::validate_directory(&dir, "Test", false)
+                                .map_err(|e| e.to_string())
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for handle in handles {
+            for result in handle.join().unwrap() {
+                assert!(result.is_ok(), "concurrent validation failed: {result:?}");
+            }
+        }
+        let leftovers: Vec<_> = fs::read_dir(&dir_path)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "probe files left behind: {leftovers:?}"
         );
     }
 }

@@ -491,7 +491,9 @@ async fn async_main() -> Result<()> {
             let http_proxy = HttpProxy::new(http_addr, config_arc.clone())?;
 
             let https_addr = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], config.server.https_port));
-            let https_proxy = HttpsProxy::new(https_addr, config_arc.clone());
+            // One connection cap over the HTTP listener, this passthrough and the TLS listener.
+            let https_proxy = HttpsProxy::new(https_addr, config_arc.clone())
+                .with_connection_limiter(http_proxy.get_connection_limiter());
 
             (http_proxy, Some(https_proxy))
         }
@@ -605,6 +607,10 @@ async fn async_main() -> Result<()> {
         http_proxy.get_active_connections(),
         config.server.max_concurrent_requests,
     );
+    metrics_manager
+        .write()
+        .await
+        .set_connection_limiter(http_proxy.get_connection_limiter());
 
     // Wire the request-concurrency semaphore into metrics for permit observability
     // (permits_held, permits_available). Requirement: TCA 5.1, 5.2
@@ -1003,6 +1009,8 @@ async fn async_main() -> Result<()> {
                 http_proxy.get_proxy_referer(),
             ) {
                 Ok(tls_listener) => {
+                    let tls_listener =
+                        tls_listener.with_connection_limiter(http_proxy.get_connection_limiter());
                     info!("TLS proxy port: {}", tls_config.tls_proxy_port);
                     let tls_shutdown = ShutdownSignal::new(shutdown_coordinator.subscribe());
                     let mut tls_ready = http_proxy.ready_receiver();

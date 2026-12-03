@@ -6806,3 +6806,109 @@ mod marker_reap_tests {
         );
     }
 }
+
+/// The repair document under the corruption sweeps in
+/// `crate::cache_types::json_document_corruption`.
+///
+/// The predicate is [`RepairShardCheckpoint::load_path`], which [`read_repair_checkpoints`] calls
+/// for every document: a document it refuses is counted unreadable and makes the rotation
+/// unknown, and one it accepts decides where a sweep resumes and whether the shard counts as
+/// swept. `schema` is guarded: a document whose schema number changed must be refused, never read
+/// under the current layout.
+#[cfg(test)]
+mod repair_document_corruption {
+    use super::*;
+    use crate::cache_types::json_document_corruption::*;
+    use quickcheck::{QuickCheck, TestResult};
+
+    /// Write `bytes` as a repair document and read it back through `load_path`.
+    fn reader(dir: &Path) -> impl Fn(&[u8]) -> Option<serde_json::Value> + '_ {
+        move |bytes: &[u8]| {
+            let path = dir.join("ab.json");
+            std::fs::write(&path, bytes).expect("write the document");
+            match RepairShardCheckpoint::load_path(&path) {
+                Ok(Some(c)) => Some(serde_json::to_value(c).expect("serialize")),
+                Ok(None) | Err(_) => None,
+            }
+        }
+    }
+
+    /// A mid-sweep document with a field from a future writer carried in `other`, written the
+    /// way `install` writes it.
+    fn document() -> Vec<u8> {
+        let mut other = serde_json::Map::new();
+        other.insert("future_field".to_string(), serde_json::json!(42));
+        let checkpoint = RepairShardCheckpoint {
+            schema: REPAIR_SCHEMA,
+            bucket: "bucket-name".to_string(),
+            l1: "ab".to_string(),
+            swept_at: 1_790_000_000_123_456_789,
+            swept_by: "proxy-a:4242".to_string(),
+            resume_l2: Some("c3f".to_string()),
+            ranges_reappended: 17,
+            metas_examined: 12_345,
+            dirs_read: 4_096,
+            other,
+        };
+        serde_json::to_string_pretty(&checkpoint)
+            .expect("serialize")
+            .into_bytes()
+    }
+
+    #[test]
+    fn every_truncation_of_a_repair_document_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_every_truncation_refused(&document(), reader(dir.path()));
+    }
+
+    #[test]
+    fn every_single_bit_flip_of_a_repair_document_is_refused_or_confined() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tally = assert_every_bit_flip_confined(&document(), reader(dir.path()), &["schema"]);
+        eprintln!("bit-flip tally: {tally:?}");
+        assert_eq!(
+            tally.flips,
+            tally.refused + tally.value_changed + tally.key_absent
+        );
+    }
+
+    /// The fields a repair document cannot be read without.
+    const REQUIRED: &[&str] = &[
+        "/bucket",
+        "/l1",
+        "/metas_examined",
+        "/ranges_reappended",
+        "/schema",
+        "/swept_at",
+        "/swept_by",
+    ];
+
+    #[test]
+    fn a_repair_document_missing_a_required_field_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            required_key_paths(&document(), reader(dir.path())),
+            REQUIRED
+        );
+    }
+
+    #[test]
+    fn arbitrary_bytes_and_edited_repair_documents_never_panic_the_reader() {
+        fn arbitrary(bytes: Vec<u8>) -> TestResult {
+            let dir = tempfile::tempdir().expect("tempdir");
+            read_without_panicking(&bytes, &reader(dir.path()));
+            TestResult::passed()
+        }
+        fn edits(edits: Vec<(u16, u8, u8)>) -> TestResult {
+            let dir = tempfile::tempdir().expect("tempdir");
+            read_without_panicking(&edited(&document(), &edits), &reader(dir.path()));
+            TestResult::passed()
+        }
+        QuickCheck::new()
+            .tests(1000)
+            .quickcheck(arbitrary as fn(Vec<u8>) -> TestResult);
+        QuickCheck::new()
+            .tests(1000)
+            .quickcheck(edits as fn(Vec<(u16, u8, u8)>) -> TestResult);
+    }
+}

@@ -32,6 +32,8 @@ mod fetch_time_freshness_test;
 mod forward_request_pinned_test;
 #[path = "http_proxy_handlers_test.rs"]
 mod http_proxy_handlers_test;
+#[path = "informational_response_get_test.rs"]
+mod informational_response_get_test;
 #[path = "integration_test.rs"]
 mod integration_test;
 #[path = "lz4_roundtrip_preservation_test.rs"]

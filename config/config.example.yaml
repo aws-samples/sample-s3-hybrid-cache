@@ -40,7 +40,8 @@ server:
   max_concurrent_requests: 1000
   request_timeout: "30s"
   # Adds a Referer header naming the proxy, "Hybrid Cache for Amazon S3/<version>
-  # (<hostname>)", which S3 server access logs record (default: true).
+  # (<hostname>)", which S3 server access logs record (default: true). A revalidation
+  # the proxy sends ends in " revalidation".
   add_referer_header: true
   # Frames queued between a streamed PUT or UploadPart body and the write cache
   # (default: 5). The body goes to S3 as it arrives, and each frame is also queued for
@@ -63,6 +64,20 @@ server:
   # c6in.large with the default 512 MiB RAM cache that is 536870912 (512 MiB).
   # A value above 0 and below 1 MiB fails validation at startup.
   # max_inflight_buffer_bytes: 0
+
+  # Connection limits on the HTTP listener, the HTTPS passthrough and the TLS proxy
+  # listener. A connection past a cap is closed without a response.
+  # See docs/CONFIGURATION.md, "Connection limits".
+  # Connections held open across the three listeners (default: 10000; 0 = no cap).
+  # max_connections: 10000
+  # Connections from one client address (default: 2500; 0 = no cap). Set it to 0 where
+  # many clients share one address, as behind a load balancer that does not preserve
+  # client addresses and holds more than 2500 connections to one proxy.
+  # max_connections_per_source_ip: 2500
+  # Time a connection has to send a complete request head, and on the TLS proxy
+  # listener to finish its handshake (default: "75s"; "0s" = no timeout). An idle
+  # keep-alive connection closes after this long; S3 closes its own after about 23 s.
+  # header_read_timeout: "75s"
 
   # TLS proxy listener (port 3129), the recommended way for clients to reach the proxy.
   # It terminates TLS with the proxy's own certificate and sends the decrypted requests
@@ -468,9 +483,9 @@ connection_pool:
   pool_check_interval: "10s"  # Default: 10s
   # DNS servers for upstream requests through the connection pool (default: empty, which
   # means the Google and Cloudflare public resolvers). The proxy never reads /etc/hosts
-  # for these lookups. The HTTPS passthrough on port 443, CONNECT tunnels through the
-  # TLS proxy listener, and destination-policy lookups on the HTTP forwarding path always
-  # use the public resolvers. For S3 PrivateLink, list the IPs of a Route 53 Resolver
+  # for these lookups. Every upstream lookup uses these servers: the connection pool, the
+  # HTTPS passthrough on port 443, CONNECT tunnels and destination-policy lookups. A list
+  # in which no entry is an IP address is refused at startup. For S3 PrivateLink, list the IPs of a Route 53 Resolver
   # inbound endpoint.
   # dns_servers: ["10.0.1.50", "10.0.2.50"]
   #
@@ -480,8 +495,9 @@ connection_pool:
   # and the proxy spreads requests across them. A key starting with "*." matches any
   # hostname ending in that suffix. An exact match wins over a suffix match, and among
   # suffix matches the longest suffix wins. Outbound TLS to a hostname that matches an
-  # override is limited to TLS 1.2, for VPC interface endpoints; other hosts negotiate
-  # TLS 1.2 or 1.3.
+  # override offers TLS 1.2 and 1.3, like every other host; set
+  # endpoint_overrides_tls12_only: true below to offer those hosts TLS 1.2 only.
+  # endpoint_overrides_tls12_only: false  # Default: false
   #
   # endpoint_overrides:
   #   # Exact match: one hostname
@@ -727,10 +743,12 @@ dashboard:
 #   # For repeated S3 commands against buckets in us-east-1:
 #   export AWS_ENDPOINT_URL_S3=http://s3.us-east-1.amazonaws.com
 #
-# Only the AWS CRT transfer client verifies the proxy's certificate, and it needs the
-# certificate in the client host's system trust store; AWS_CA_BUNDLE does not apply to
-# the HTTP_PROXY hop. Botocore-based clients (aws s3api, aws s3 with the classic
-# transfer client, boto3) encrypt the hop without verifying it. See
+# Every SDK and data library measured, except the botocore-based ones, verifies the
+# proxy's certificate, and needs it in the client host's system trust store. For the
+# HTTP_PROXY hop, s3fs also reads AWS_CA_BUNDLE. Botocore-based clients (aws s3api,
+# aws s3 with the classic transfer client, boto3) ignore AWS_CA_BUNDLE there and
+# encrypt the hop without verifying it, as does the HeadObject
+# request aws s3 sends before a CRT download. See
 # docs/GETTING_STARTED.md, "Configuring clients to trust the certificate".
 #
 # On the proxy's own host, the cleartext forward proxy on port 3128 needs no

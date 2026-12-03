@@ -10,11 +10,11 @@ see different memory use, connection counts, network exposure, or on-disk layout
 binary swap. The tables below list the releases that do one of those things, so you can
 read only the ones between your current version and your target.
 
-For 3.0.0 to 3.0.7, each release's section below, from [Upgrading to 3.0.7](#upgrading-to-307) to [Upgrading to 3.0.0](#upgrading-to-300), and the guides it links carry the detail, and
+For 3.0.0 to 3.0.8, each release's section below, from [Upgrading to 3.0.8](#upgrading-to-308) to [Upgrading to 3.0.0](#upgrading-to-300), and the guides it links carry the detail, and
 the [changelog](../CHANGELOG.md) summarizes each release. For every release up to 2.8.4,
 the detail is in the [pre-3.0.0 changelog](../changelog-pre-v3.md).
 
-3.0.0 upgrades in place from any 2.8 release, and 3.0.1 to 3.0.7 from 3.0.0 or any 2.8 release; a fleet on an older release first upgrades to a 2.8 release. Where objects are overwritten in place, read [During a rolling upgrade](#during-a-rolling-upgrade), [Upgrading a fleet to 3.0.1](#upgrading-a-fleet-to-301) and [During a rolling upgrade to 3.0.7](#during-a-rolling-upgrade-to-307) before upgrading a fleet one proxy at a time.
+3.0.0 upgrades in place from any 2.8 release, and 3.0.1 to 3.0.8 from 3.0.0 or any 2.8 release; a fleet on an older release first upgrades to a 2.8 release. Where objects are overwritten in place, read [During a rolling upgrade](#during-a-rolling-upgrade), [Upgrading a fleet to 3.0.1](#upgrading-a-fleet-to-301) and [During a rolling upgrade to 3.0.7](#during-a-rolling-upgrade-to-307) before upgrading a fleet one proxy at a time.
 After 3.0.0, restart a fleet one proxy at a time. Clients that fail over, such as CRT-based ones, retry on another proxy while one restarts, and the cache volume survives restarts.
 Releases from before 1.0.0 are not covered. Upgrading from a pre-1.0.0 build is not a
 supported path; start from a fresh cache directory and a config derived from the
@@ -27,6 +27,7 @@ cannot be read.
 
 | Version | Action |
 |---|---|
+| 3.0.8 | Deployments that set `connection_pool.dns_servers`, and those whose clients hold more than 10,000 connections to one proxy or more than 2,500 from one address, have a step to take; see [Upgrading to 3.0.8](#upgrading-to-308). |
 | 3.0.7 | Deployments with AWS SDK for Java 2.x clients, and fleets where objects are overwritten in place, have a step to take; see [Upgrading to 3.0.7](#upgrading-to-307). |
 | 3.0.5 | Deployments whose DNS64 resolver uses the local-use NAT64 range `64:ff9b:1::/48`, clients that reach a proxy's own addresses through the HTTPS passthrough or `CONNECT`, and fleets that set `connection_pool.ip_failure_threshold` against the old count have a step to take; see [Upgrading to 3.0.5](#upgrading-to-305). |
 | 3.0.2 | Operators with an allowlist and S3 on private addresses, S3 Select clients, or alarms on removed `/metrics` fields, and code built on the `s3_proxy` library, have a step to take; see [Upgrading to 3.0.2](#upgrading-to-302). |
@@ -89,6 +90,41 @@ corrupted.
 Releases not listed above require no action and change no defaults: internal fixes,
 performance work, additive opt-in features that stay disabled until configured, and
 dependency bumps.
+
+## Upgrading to 3.0.8
+
+3.0.8 upgrades in place from 3.0.7. When upgrading from 3.0.6 or earlier, take those releases' steps as well. It lets large multipart uploads and copies finish when S3 takes longer than the client's read timeout. It limits the connections one client can hold open, and sends every upstream DNS lookup to `connection_pool.dns_servers` when it is set.
+
+### Before upgrading to 3.0.8
+
+- If you set `connection_pool.dns_servers`, check that at least one entry is an IP address, such as `10.0.0.2`. 3.0.8 refuses to start with a list that has none; remove the field to use the public resolvers ([DNS server configuration](CONFIGURATION.md#dns-server-configuration)).
+- If `dns_servers` points at Route 53 Resolver inbound endpoints that resolve S3's names to an interface endpoint's private addresses, list those addresses in `connection_pool.endpoint_overrides`. The HTTPS passthrough (port 443) and `CONNECT` tunnels now resolve through `dns_servers` too, and refuse private addresses that `endpoint_overrides` does not list ([`dns_servers` with Route 53 Resolver](CONFIGURATION.md#dns_servers-with-route-53-resolver)).
+- If clients that share one source address hold more than 2,500 connections to one proxy, set `server.max_connections_per_source_ip` to `0`, or raise it. Clients share one address behind a central HAProxy router, behind a Network Load Balancer with IP targets on TCP or TLS listeners, behind PrivateLink, and where IPv6 clients reach IPv4 targets ([Connection limits](CONFIGURATION.md#connection-limits)).
+- If one proxy holds more than 10,000 client connections at once, raise `server.max_connections`. In a systemd unit of your own, keep `LimitNOFILE` above it, as the [shipped systemd unit](../config/s3-proxy.service) does with `LimitNOFILE=65535`.
+
+### What you will see after upgrading to 3.0.8
+
+- A proxy holds at most `server.max_connections` (`10000`) client connections across the HTTP listener, the HTTPS passthrough and the TLS proxy listener, and `server.max_connections_per_source_ip` (`2500`) from one address. It closes a connection past either cap without a response and counts it in [`connection_limits`](METRICS_REFERENCE.md#connection_limits).
+- A connection on the HTTP listener or the TLS proxy listener that sends no complete request head within `server.header_read_timeout` (`75s`) is closed, including an idle keep-alive connection. Client connection pools open a new connection when one closes ([Connection limits](CONFIGURATION.md#connection-limits)).
+- Hosts matched by `endpoint_overrides` negotiate TLS 1.3 where the endpoint supports it, as S3 interface endpoints do, and Multi-Region Access Points negotiate TLS 1.2. Set `connection_pool.endpoint_overrides_tls12_only: true` to offer these hosts TLS 1.2 only ([`endpoint_overrides`](CONFIGURATION.md#endpoint_overrides)).
+- Requests for a bucket whose name starts with `_` or `.` are forwarded to the origin uncached. Amazon S3 does not allow such names, so this affects only other S3-compatible origins.
+- A slow CompleteMultipartUpload, CopyObject or UploadPartCopy reaches the client as S3 sends it. If the origin stops sending after its `200`, the client sees the connection close instead of a `504` ([Error handling](ERROR_HANDLING.md)).
+- Revalidations the proxy sends carry a `Referer` that ends in ` revalidation`. Match the proxy's `Referer` by its prefix, `Hybrid Cache for Amazon S3/`, in S3 server access log queries ([Querying S3 server access logs](CONFIGURATION.md#querying-s3-server-access-logs)).
+- `cache.eviction_last_result.unexplained_shortfall_bytes` leaves out the bytes held by ranges cached less than 60 seconds before a pass, which `protected_by_admission_window_bytes` reports, so it reads lower after a pass over newly cached data. Rebaseline any alert on it.
+- The access log names a virtual-hosted request's bucket from the `Host`, as the cache key does, so queries that group on the `bucket` field see the real bucket ([Access log format](ACCESS_LOG_FORMAT.md)).
+
+### During a rolling upgrade to 3.0.8
+
+3.0.7 and 3.0.8 proxies can share a cache volume, so a fleet can be upgraded one proxy at a time.
+
+- A 3.0.7 proxy ignores the four new fields in a shared `config.yaml`. Until it is upgraded, it runs without the connection caps and the header-read timeout, and offers `endpoint_overrides` hosts TLS 1.2 only.
+- A 3.0.7 proxy resolves the HTTPS passthrough, `CONNECT` tunnels and the TLS proxy listener's destination checks through the public resolvers, whatever `dns_servers` says. A name listed in `endpoint_overrides` must then also resolve in public DNS.
+- A 3.0.7 proxy still caches buckets whose names start with `_` or `.`, and a 3.0.8 proxy forwards writes to them without updating that cache. If your origin serves such buckets, upgrade every proxy on the cache volume in one pass.
+- `cache.eviction_last_result.unexplained_shortfall_bytes` means what the version that ran the last eviction pass means by it. A 3.0.7 proxy does not report `protected_by_admission_window_bytes`, and a 3.0.8 proxy reports it as `null` after a 3.0.7 pass.
+
+## Rolling back from 3.0.8
+
+Rolling back to 3.0.7 needs no step on the cache volume and no change to `config.yaml`. A 3.0.7 proxy starts on a volume that 3.0.8 has written and serves what 3.0.8 cached, and while it runs it behaves as [During a rolling upgrade to 3.0.8](#during-a-rolling-upgrade-to-308) describes. Before upgrading again, check that `dns_servers`, if you set it, holds at least one IP address ([Before upgrading to 3.0.8](#before-upgrading-to-308)).
 
 ## Upgrading to 3.0.7
 
@@ -230,7 +266,7 @@ These differences last until the last 3.0.3 proxy is upgraded, so upgrade the fl
 
 ### Before upgrading to 3.0.2
 
-- **An allowlist with S3 on private addresses**: if you set `server.tls.connect_allowlist` and `connection_pool.dns_servers` resolves S3's hostnames to the private addresses of an interface endpoint, list those addresses in `connection_pool.endpoint_overrides` before upgrading ([S3 PrivateLink](CONFIGURATION.md#s3-privatelink-interface-vpc-endpoints)). With an allowlist set, the HTTP forwarding paths connect only to addresses the destination policy accepts, and the policy refuses a private address that `endpoint_overrides` does not list. A host listed in `endpoint_overrides` negotiates TLS 1.2.
+- **An allowlist with S3 on private addresses**: if you set `server.tls.connect_allowlist` and `connection_pool.dns_servers` resolves S3's hostnames to the private addresses of an interface endpoint, list those addresses in `connection_pool.endpoint_overrides` before upgrading ([S3 PrivateLink](CONFIGURATION.md#s3-privatelink-interface-vpc-endpoints)). With an allowlist set, the HTTP forwarding paths connect only to addresses the destination policy accepts, and the policy refuses a private address that `endpoint_overrides` does not list. Up to 3.0.7, a host listed in `endpoint_overrides` negotiates TLS 1.2 ([Upgrading to 3.0.8](#upgrading-to-308)).
 - **S3 Select**: send SelectObjectContent requests to S3 directly. The proxy answers them `501 NotImplemented`. Select requests through a `CONNECT` tunnel or the HTTPS passthrough (port 443) are not inspected, so they reach S3 unchanged.
 - **Dashboards and alarms on removed `/metrics` fields**: remove `cache.cache_etag_mismatches_total`, `cache.cache_range_invalidations_total`, `cache.cache_etag_validations_total`, `cache.cache_orphaned_ranges_cleaned_total` and `cache.cache_cleanup_failures_total`, and the OTLP series `cache.etag_mismatches_total` and `cache.range_invalidations_total`. Each read `0` on every proxy, and 3.0.2 removes them ([Metrics reference](METRICS_REFERENCE.md#cache)).
 - **Code built on the `s3_proxy` library crate**: the crate exports only what the `s3-proxy` binary uses. Types and functions the binary never called are removed, among them the `cache_validator` module, `CacheEntry`, `WriteCacheEntry` and the `CacheManager` methods `get_cached_response`, `get_write_cache_entry`, `check_cache_consistency` and `is_write_cache_entry_expired`. Most other items are now private to the crate. Code that uses a removed item needs changing before it builds against 3.0.2.

@@ -2709,3 +2709,838 @@ mod unverified_prefix_tests {
         assert!(dev.is_unverified_prefix(LEN));
     }
 }
+
+/// Corruption sweeps for the JSON documents peers write to shared storage.
+///
+/// A document a peer wrote can be read torn (a crash between write and rename on a volume that
+/// does not order them, or a reader racing a writer that skipped the rename) or damaged. The
+/// sweeps here take one valid document and a reader that returns what the production read path
+/// would accept, as a `serde_json::Value`, or `None` when it refuses the bytes, then check:
+///
+/// - every proper prefix is refused;
+/// - every single-bit flip is refused, or changes only what the flipped byte could carry: a flip
+///   in a value literal changes that value and nothing else, and a flip in a key reads exactly as
+///   the document with that key absent. A flip in punctuation, whitespace or a `true`, `false` or
+///   `null` literal is refused. A key listed as guarded (a schema number) is refused whatever its
+///   new value;
+/// - arbitrary bytes, and the document with arbitrary edits, never panic the reader.
+///
+/// None of these documents carries a checksum, so a flipped digit in a number is by design a
+/// plausible different number. What the sweep pins is that the damage stays inside the literal it
+/// hit: no flip can move a value to another field, invent a structure, or silently drop a field
+/// that the type requires.
+#[cfg(test)]
+pub(crate) mod json_document_corruption {
+    use serde_json::Value;
+
+    /// One step of a JSON pointer.
+    #[derive(Clone, Debug)]
+    enum Seg {
+        Key(String),
+        Index(usize),
+    }
+
+    /// What one byte of the original document is part of.
+    #[derive(Clone, Debug)]
+    enum Region {
+        /// Punctuation, whitespace, string quotes, or a `true`/`false`/`null` literal.
+        Structure,
+        /// Inside the name of a key of the object at `object`.
+        Key { object: Vec<Seg> },
+        /// Inside the number or string value at `at`.
+        Value { at: Vec<Seg> },
+    }
+
+    struct Scanner<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+        regions: Vec<Region>,
+    }
+
+    impl Scanner<'_> {
+        fn mark(&mut self, region: Region) {
+            self.regions.push(region);
+            self.pos += 1;
+        }
+        fn whitespace(&mut self) {
+            while self.pos < self.bytes.len() && b" \t\r\n".contains(&self.bytes[self.pos]) {
+                self.mark(Region::Structure);
+            }
+        }
+        /// A string starting at the opening quote, its content marked `content`; returns the
+        /// decoded string.
+        fn string(&mut self, content: Region) -> String {
+            let start = self.pos;
+            self.mark(Region::Structure);
+            while self.bytes[self.pos] != b'"' {
+                if self.bytes[self.pos] == b'\\' {
+                    self.mark(content.clone());
+                }
+                self.mark(content.clone());
+            }
+            self.mark(Region::Structure);
+            serde_json::from_slice(&self.bytes[start..self.pos]).expect("a valid JSON string")
+        }
+        fn value(&mut self, at: &mut Vec<Seg>) {
+            self.whitespace();
+            match self.bytes[self.pos] {
+                b'{' => {
+                    self.mark(Region::Structure);
+                    self.whitespace();
+                    if self.bytes[self.pos] == b'}' {
+                        self.mark(Region::Structure);
+                        return;
+                    }
+                    loop {
+                        self.whitespace();
+                        let name = self.string(Region::Key { object: at.clone() });
+                        self.whitespace();
+                        self.mark(Region::Structure); // ':'
+                        at.push(Seg::Key(name));
+                        self.value(at);
+                        at.pop();
+                        self.whitespace();
+                        let end = self.bytes[self.pos] == b'}';
+                        self.mark(Region::Structure); // ',' or '}'
+                        if end {
+                            return;
+                        }
+                    }
+                }
+                b'[' => {
+                    self.mark(Region::Structure);
+                    self.whitespace();
+                    if self.bytes[self.pos] == b']' {
+                        self.mark(Region::Structure);
+                        return;
+                    }
+                    let mut index = 0;
+                    loop {
+                        at.push(Seg::Index(index));
+                        self.value(at);
+                        at.pop();
+                        index += 1;
+                        self.whitespace();
+                        let end = self.bytes[self.pos] == b']';
+                        self.mark(Region::Structure);
+                        if end {
+                            return;
+                        }
+                    }
+                }
+                b'"' => {
+                    self.string(Region::Value { at: at.clone() });
+                }
+                b't' | b'f' | b'n' => {
+                    while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_alphabetic()
+                    {
+                        self.mark(Region::Structure);
+                    }
+                }
+                _ => {
+                    while self.pos < self.bytes.len()
+                        && !b",}] \t\r\n".contains(&self.bytes[self.pos])
+                    {
+                        self.mark(Region::Value { at: at.clone() });
+                    }
+                }
+            }
+        }
+    }
+
+    fn regions(bytes: &[u8]) -> Vec<Region> {
+        let mut scanner = Scanner {
+            bytes,
+            pos: 0,
+            regions: Vec::with_capacity(bytes.len()),
+        };
+        scanner.value(&mut Vec::new());
+        scanner.whitespace();
+        assert_eq!(scanner.pos, bytes.len(), "the fixture is one JSON value");
+        scanner.regions
+    }
+
+    fn pointer(path: &[Seg]) -> String {
+        path.iter()
+            .map(|s| match s {
+                Seg::Key(k) => format!("/{}", k.replace('~', "~0").replace('/', "~1")),
+                Seg::Index(i) => format!("/{i}"),
+            })
+            .collect()
+    }
+
+    /// What one sweep saw, for the test's own report.
+    #[derive(Debug, Default)]
+    pub(crate) struct FlipTally {
+        pub(crate) flips: usize,
+        pub(crate) refused: usize,
+        /// A flip in a value literal that read as a different value of that field only.
+        pub(crate) value_changed: usize,
+        /// A flip in a key that read as the document without that key.
+        pub(crate) key_absent: usize,
+    }
+
+    /// The reader's verdict on `original` must be the document itself, or the sweep would be
+    /// comparing against the wrong baseline.
+    fn baseline<R: Fn(&[u8]) -> Option<Value>>(original: &[u8], read: &R) -> Value {
+        let expected: Value = serde_json::from_slice(original).expect("the fixture is JSON");
+        let read_back = read(original).expect("the reader accepts the unmodified document");
+        assert_eq!(
+            read_back, expected,
+            "the fixture does not round-trip through the reader"
+        );
+        expected
+    }
+
+    /// Every proper prefix of `original` is refused.
+    pub(crate) fn assert_every_truncation_refused<R: Fn(&[u8]) -> Option<Value>>(
+        original: &[u8],
+        read: R,
+    ) -> usize {
+        baseline(original, &read);
+        for len in 0..original.len() {
+            assert!(
+                read(&original[..len]).is_none(),
+                "a {len}-byte prefix of a {}-byte document was accepted: {:?}",
+                original.len(),
+                String::from_utf8_lossy(&original[..len])
+            );
+        }
+        original.len()
+    }
+
+    /// Every single-bit flip of `original` is refused or confined to the literal it hit. A flip
+    /// inside the value of a key named in `guarded` must be refused.
+    pub(crate) fn assert_every_bit_flip_confined<R: Fn(&[u8]) -> Option<Value>>(
+        original: &[u8],
+        read: R,
+        guarded: &[&str],
+    ) -> FlipTally {
+        assert_every_bit_flip_confined_with(original, read, guarded, &[])
+    }
+
+    /// [`assert_every_bit_flip_confined`] for a document with a lenient field. A flip inside the
+    /// value of a key named in `lenient` may make the reader drop that whole value to absent,
+    /// not only change it: `lenient_file_identity` reads an identity it cannot parse (a digit
+    /// flip that overflows `i64`) as `None`. The flip is then confined if the rest of the
+    /// document reads as before.
+    pub(crate) fn assert_every_bit_flip_confined_with<R: Fn(&[u8]) -> Option<Value>>(
+        original: &[u8],
+        read: R,
+        guarded: &[&str],
+        lenient: &[&str],
+    ) -> FlipTally {
+        let expected = baseline(original, &read);
+        let regions = regions(original);
+        let mut tally = FlipTally::default();
+        for (pos, region) in regions.iter().enumerate() {
+            for bit in 0..8 {
+                tally.flips += 1;
+                let mut flipped = original.to_vec();
+                flipped[pos] ^= 1 << bit;
+                let Some(got) = read(&flipped) else {
+                    tally.refused += 1;
+                    continue;
+                };
+                let context = || {
+                    format!(
+                        "flipping bit {bit} of byte {pos} ({:?} in {:?}) was accepted as {got}",
+                        original[pos] as char, region
+                    )
+                };
+                match region {
+                    Region::Structure => panic!("{}: punctuation must be refused", context()),
+                    Region::Value { at } => {
+                        let p = pointer(at);
+                        if let Some(Seg::Key(k)) = at.last() {
+                            assert!(
+                                !guarded.contains(&k.as_str()),
+                                "{}: the value of {p} is guarded",
+                                context()
+                            );
+                        }
+                        let mut restored = got.clone();
+                        // The nearest enclosing lenient value, when this one's slot is gone.
+                        let lenient_ancestor = (1..=at.len()).rev().find_map(|n| {
+                            matches!(&at[n - 1], Seg::Key(k) if lenient.contains(&k.as_str()))
+                                .then(|| pointer(&at[..n]))
+                        });
+                        if restored.pointer(&p).is_none() {
+                            let ancestor = lenient_ancestor
+                                .unwrap_or_else(|| panic!("{}: {p} vanished", context()));
+                            let (parent, key) = ancestor.rsplit_once('/').expect("a pointer");
+                            assert!(
+                                restored.pointer(&ancestor).is_none(),
+                                "{}: {p} vanished but {ancestor} is still there",
+                                context()
+                            );
+                            restored
+                                .pointer_mut(parent)
+                                .and_then(Value::as_object_mut)
+                                .unwrap_or_else(|| panic!("{}: {parent} vanished", context()))
+                                .insert(
+                                    key.replace("~1", "/").replace("~0", "~"),
+                                    expected.pointer(&ancestor).expect("in the fixture").clone(),
+                                );
+                        }
+                        let slot = restored
+                            .pointer_mut(&p)
+                            .unwrap_or_else(|| panic!("{}: {p} vanished", context()));
+                        *slot = expected.pointer(&p).expect("in the fixture").clone();
+                        assert_eq!(
+                            restored,
+                            expected,
+                            "{}: a flip in the value at {p} changed something else",
+                            context()
+                        );
+                        tally.value_changed += 1;
+                    }
+                    Region::Key { object } => {
+                        let p = pointer(object);
+                        let name = match regions_key_name(original, pos) {
+                            Some(n) => n,
+                            None => panic!("{}: no key at byte {pos}", context()),
+                        };
+                        let mut without = expected.clone();
+                        without
+                            .pointer_mut(&p)
+                            .and_then(Value::as_object_mut)
+                            .expect("the key's object")
+                            .remove(&name);
+                        let absent = read(serde_json::to_string(&without).unwrap().as_bytes())
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "{}: but the document without {p}/{name} is refused, so \
+                                     the flip must be too",
+                                    context()
+                                )
+                            });
+                        let keep: Vec<String> = expected
+                            .pointer(&p)
+                            .and_then(Value::as_object)
+                            .expect("the key's object")
+                            .keys()
+                            .cloned()
+                            .collect();
+                        let only_known = |mut v: Value| {
+                            if let Some(obj) = v.pointer_mut(&p).and_then(Value::as_object_mut) {
+                                obj.retain(|k, _| keep.contains(k));
+                            }
+                            v
+                        };
+                        assert_eq!(
+                            only_known(got.clone()),
+                            only_known(absent),
+                            "{}: a flip in key {p}/{name} did not read as that key absent",
+                            context()
+                        );
+                        tally.key_absent += 1;
+                    }
+                }
+            }
+        }
+        tally
+    }
+
+    /// The decoded name of the key whose text contains byte `pos`.
+    fn regions_key_name(original: &[u8], pos: usize) -> Option<String> {
+        let start = original[..pos].iter().rposition(|b| *b == b'"')?;
+        let end = pos + original[pos..].iter().position(|b| *b == b'"')?;
+        serde_json::from_slice(&original[start..=end]).ok()
+    }
+
+    /// Each key path whose removal the reader refuses: the fields the type requires.
+    pub(crate) fn required_key_paths<R: Fn(&[u8]) -> Option<Value>>(
+        original: &[u8],
+        read: R,
+    ) -> Vec<String> {
+        let expected = baseline(original, &read);
+        let mut required = Vec::new();
+        let mut stack = vec![(String::new(), expected.clone())];
+        while let Some((p, value)) = stack.pop() {
+            match &value {
+                Value::Object(map) => {
+                    for (key, child) in map {
+                        let child_path =
+                            format!("{p}/{}", key.replace('~', "~0").replace('/', "~1"));
+                        let mut without = expected.clone();
+                        without
+                            .pointer_mut(&p)
+                            .and_then(Value::as_object_mut)
+                            .expect("object")
+                            .remove(key);
+                        if read(serde_json::to_string(&without).unwrap().as_bytes()).is_none() {
+                            required.push(child_path.clone());
+                        }
+                        stack.push((child_path, child.clone()));
+                    }
+                }
+                Value::Array(items) => {
+                    for (i, child) in items.iter().enumerate() {
+                        stack.push((format!("{p}/{i}"), child.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        required.sort();
+        required
+    }
+
+    /// The reader never panics on `bytes`; its verdict is not checked.
+    pub(crate) fn read_without_panicking<R: Fn(&[u8]) -> Option<Value>>(bytes: &[u8], read: &R) {
+        let _ = read(bytes);
+    }
+
+    /// `original` with up to eight overwrites, insertions or deletions at arbitrary positions.
+    pub(crate) fn edited(original: &[u8], edits: &[(u16, u8, u8)]) -> Vec<u8> {
+        let mut bytes = original.to_vec();
+        for (at, byte, op) in edits.iter().take(8) {
+            if bytes.is_empty() {
+                break;
+            }
+            let at = usize::from(*at) % bytes.len();
+            match op % 3 {
+                0 => bytes[at] = *byte,
+                1 => bytes.insert(at, *byte),
+                _ => {
+                    bytes.remove(at);
+                }
+            }
+        }
+        bytes
+    }
+}
+
+/// The `.meta` document under the corruption sweeps in [`json_document_corruption`].
+///
+/// Every reader of a `.meta` on the request path parses it with
+/// `serde_json::from_str::<NewCacheMetadata>` after `read_to_string`, so that is the predicate
+/// here: a document is accepted only if it is UTF-8 and deserialises.
+#[cfg(test)]
+mod meta_document_corruption {
+    use super::json_document_corruption::*;
+    use super::*;
+    use quickcheck::{QuickCheck, TestResult};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn read(bytes: &[u8]) -> Option<serde_json::Value> {
+        let text = std::str::from_utf8(bytes).ok()?;
+        let parsed = serde_json::from_str::<NewCacheMetadata>(text).ok()?;
+        Some(serde_json::to_value(parsed).expect("serialize"))
+    }
+
+    /// A `.meta` with two ranges, a part layout, HEAD state and both write-expiry and
+    /// revalidation instants set, written the way the cache writes it.
+    pub(super) fn document() -> Vec<u8> {
+        let t = |s: u64| UNIX_EPOCH + Duration::new(1_790_000_000 + s, 123_456_789);
+        let object_metadata = ObjectMetadata {
+            etag: "\"9b2cf535f27731c974343645a3985328\"".to_string(),
+            last_modified: "Wed, 21 Oct 2026 07:28:00 GMT".to_string(),
+            content_length: 16_777_216,
+            content_type: Some("application/octet-stream".to_string()),
+            upload_state: UploadState::Complete,
+            cumulative_size: 16_777_216,
+            parts: vec![PartInfo {
+                part_number: 1,
+                size: 2,
+                etag: "\"p1\"".to_string(),
+                data: vec![1, 2],
+            }],
+            ..Default::default()
+        };
+        let mut ranges = vec![
+            RangeSpec::new(
+                0,
+                8_388_607,
+                "bucket/ab/cde/key_0-8388607.bin".to_string(),
+                CompressionAlgorithm::Lz4,
+                1_024_000,
+                8_388_608,
+            ),
+            RangeSpec::new(
+                8_388_608,
+                16_777_215,
+                "bucket/ab/cde/key_8388608-16777215.bin".to_string(),
+                CompressionAlgorithm::Lz4,
+                2_048_000,
+                8_388_608,
+            ),
+        ];
+        // Range 0 is marked unservable and records an identity no file at its path has (the
+        // sweep's disk read puts a 100-byte file there); range 1 records one it can match.
+        ranges[0].unservable = true;
+        ranges[0].file_identity = Some(RangeFileIdentity {
+            size: 4242,
+            mtime_ns: 1_790_000_000_000_000_000,
+        });
+        ranges[1].file_identity = Some(RangeFileIdentity {
+            size: 2_048_000,
+            mtime_ns: 1_790_000_001_000_000_000,
+        });
+        let metadata = NewCacheMetadata {
+            cache_key: "bucket/path/to/key".to_string(),
+            object_metadata,
+            ranges,
+            created_at: t(0),
+            expires_at: t(3600),
+            compression_info: CompressionInfo::default(),
+            head_expires_at: Some(t(60)),
+            head_last_accessed: Some(t(30)),
+            head_access_count: 7,
+            head_cached_at: Some(t(1)),
+            last_validated_at: Some(t(2)),
+            write_expired_at: Some(t(3)),
+        };
+        serde_json::to_string_pretty(&metadata)
+            .expect("serialize")
+            .into_bytes()
+    }
+
+    #[test]
+    fn every_truncation_of_a_meta_is_refused() {
+        assert_every_truncation_refused(&document(), read);
+    }
+
+    #[test]
+    fn every_single_bit_flip_of_a_meta_is_refused_or_confined() {
+        let tally = assert_every_bit_flip_confined_with(&document(), read, &[], &["file_identity"]);
+        eprintln!("bit-flip tally: {tally:?}");
+        assert!(
+            tally.refused > 0
+                && tally.flips == tally.refused + tally.value_changed + tally.key_absent
+        );
+    }
+
+    /// The fields a `.meta` cannot be read without. A flip in one of these keys must refuse the
+    /// document rather than default the field; one that gains a serde default fails here, and
+    /// must be added to the sweep's reasoning before this list changes.
+    const REQUIRED: &[&str] = &[
+        "/cache_key",
+        "/compression_info",
+        "/compression_info/body_algorithm",
+        "/created_at",
+        "/created_at/nanos_since_epoch",
+        "/created_at/secs_since_epoch",
+        "/expires_at",
+        "/expires_at/nanos_since_epoch",
+        "/expires_at/secs_since_epoch",
+        "/head_cached_at/nanos_since_epoch",
+        "/head_cached_at/secs_since_epoch",
+        "/head_expires_at/nanos_since_epoch",
+        "/head_expires_at/secs_since_epoch",
+        "/head_last_accessed/nanos_since_epoch",
+        "/head_last_accessed/secs_since_epoch",
+        "/last_validated_at/nanos_since_epoch",
+        "/last_validated_at/secs_since_epoch",
+        "/object_metadata",
+        "/object_metadata/content_length",
+        "/object_metadata/etag",
+        "/object_metadata/last_modified",
+        "/object_metadata/parts/0/data",
+        "/object_metadata/parts/0/etag",
+        "/object_metadata/parts/0/part_number",
+        "/object_metadata/parts/0/size",
+        "/ranges",
+        "/ranges/0/access_count",
+        "/ranges/0/compressed_size",
+        "/ranges/0/compression_algorithm",
+        "/ranges/0/created_at",
+        "/ranges/0/created_at/nanos_since_epoch",
+        "/ranges/0/created_at/secs_since_epoch",
+        "/ranges/0/end",
+        "/ranges/0/file_path",
+        "/ranges/0/last_accessed",
+        "/ranges/0/last_accessed/nanos_since_epoch",
+        "/ranges/0/last_accessed/secs_since_epoch",
+        "/ranges/0/start",
+        "/ranges/0/uncompressed_size",
+        "/ranges/1/access_count",
+        "/ranges/1/compressed_size",
+        "/ranges/1/compression_algorithm",
+        "/ranges/1/created_at",
+        "/ranges/1/created_at/nanos_since_epoch",
+        "/ranges/1/created_at/secs_since_epoch",
+        "/ranges/1/end",
+        "/ranges/1/file_path",
+        "/ranges/1/last_accessed",
+        "/ranges/1/last_accessed/nanos_since_epoch",
+        "/ranges/1/last_accessed/secs_since_epoch",
+        "/ranges/1/start",
+        "/ranges/1/uncompressed_size",
+        "/write_expired_at/nanos_since_epoch",
+        "/write_expired_at/secs_since_epoch",
+    ];
+
+    #[test]
+    fn a_meta_missing_a_required_field_is_refused() {
+        assert_eq!(required_key_paths(&document(), read), REQUIRED);
+    }
+
+    /// Every object key path in the fixture.
+    fn object_key_paths(value: &serde_json::Value, at: &str, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    let path = format!("{at}/{}", key.replace('~', "~0").replace('/', "~1"));
+                    out.push(path.clone());
+                    object_key_paths(child, &path, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for (i, child) in items.iter().enumerate() {
+                    object_key_paths(child, &format!("{at}/{i}"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The keys a flip may read as absent: every key in the fixture that is not in `REQUIRED`.
+    /// The bit-flip sweep accepts a flip in the name of any of these, because the document
+    /// without that key parses. Adding an optional field to `NewCacheMetadata` changes this
+    /// set, and the sweep's reasoning ("a flip in this key reads as the key absent") must be
+    /// checked for it by whoever adds it, so the set is pinned and the test fails until the new
+    /// key is added here on purpose. A field that serialises only when set (`unservable`,
+    /// `file_identity`, `last_validated_at`, `write_expired_at`) is in the set only because the
+    /// fixture sets it; a new field of that kind must be set in the fixture to be seen at all.
+    const OPTIONAL: &[&str] = &[
+        "/compression_info/compressed_size",
+        "/compression_info/file_extension",
+        "/compression_info/original_size",
+        "/head_access_count",
+        "/head_cached_at",
+        "/head_expires_at",
+        "/head_last_accessed",
+        "/last_validated_at",
+        "/object_metadata/checksums_object_scoped",
+        "/object_metadata/compressed_size",
+        "/object_metadata/compression_algorithm",
+        "/object_metadata/content_type",
+        "/object_metadata/cumulative_size",
+        "/object_metadata/graduation_accounted",
+        "/object_metadata/is_write_cached",
+        "/object_metadata/part_layout_marked",
+        "/object_metadata/part_layout_verified",
+        "/object_metadata/part_ranges",
+        "/object_metadata/parts",
+        "/object_metadata/parts_count",
+        "/object_metadata/response_headers",
+        "/object_metadata/upload_id",
+        "/object_metadata/upload_state",
+        "/object_metadata/write_cache_created_at",
+        "/object_metadata/write_cache_expires_at",
+        "/object_metadata/write_cache_last_accessed",
+        "/ranges/0/file_identity",
+        "/ranges/0/file_identity/mtime_ns",
+        "/ranges/0/file_identity/size",
+        "/ranges/0/staged",
+        "/ranges/0/unservable",
+        "/ranges/1/file_identity",
+        "/ranges/1/file_identity/mtime_ns",
+        "/ranges/1/file_identity/size",
+        "/ranges/1/staged",
+        "/write_expired_at",
+    ];
+
+    #[test]
+    fn the_optional_keys_a_flip_may_read_as_absent_are_pinned() {
+        let fixture: serde_json::Value = serde_json::from_slice(&document()).expect("JSON");
+        let mut all = Vec::new();
+        object_key_paths(&fixture, "", &mut all);
+        let mut optional: Vec<String> = all
+            .into_iter()
+            .filter(|p| !REQUIRED.contains(&p.as_str()))
+            .collect();
+        optional.sort();
+        assert_eq!(
+            optional,
+            OPTIONAL,
+            "the optional keys of a .meta changed; actual set:\n{}",
+            optional.join("\n")
+        );
+    }
+
+    #[test]
+    fn arbitrary_bytes_and_edited_metas_never_panic_the_reader() {
+        fn arbitrary(bytes: Vec<u8>) -> TestResult {
+            read_without_panicking(&bytes, &read);
+            TestResult::passed()
+        }
+        fn edits(edits: Vec<(u16, u8, u8)>) -> TestResult {
+            read_without_panicking(&edited(&document(), &edits), &read);
+            TestResult::passed()
+        }
+        QuickCheck::new()
+            .tests(3000)
+            .quickcheck(arbitrary as fn(Vec<u8>) -> TestResult);
+        QuickCheck::new()
+            .tests(3000)
+            .quickcheck(edits as fn(Vec<(u16, u8, u8)>) -> TestResult);
+    }
+}
+
+/// A flip that drops `unservable` from a `.meta` reads as the key absent, which is `false`, so
+/// the extent reads as servable. At the default setting the extent's recorded file identity is
+/// what still refuses it, so the sweep's "confined" verdict for that key holds only if a read of
+/// the extent misses. This checks the read's own file check, `read_range_file_checked`, which the
+/// read path calls on every cached range, against the `.meta` each flip of the key's name leaves.
+#[cfg(test)]
+mod unservable_key_loss_tests {
+    use super::*;
+
+    /// The key `"unservable"` as the pretty-printed fixture spells it, with its quotes.
+    const KEY: &str = "\"unservable\"";
+
+    fn fixture_text() -> String {
+        let bytes = super::meta_document_corruption::document();
+        String::from_utf8(bytes).expect("the fixture is UTF-8")
+    }
+
+    #[test]
+    fn a_flip_that_drops_unservable_still_misses_at_the_default_setting() {
+        assert!(
+            !crate::disk_cache::trust_unverified_ranges(),
+            "PRECONDITION: the override is on in this process, so the identity check is not what is under test"
+        );
+        let text = fixture_text();
+        assert_eq!(text.matches(KEY).count(), 1, "only range 0 is marked");
+        let at = text.find(KEY).expect("the key is in the fixture");
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let original: NewCacheMetadata = serde_json::from_str(&text).expect("the fixture parses");
+        assert!(
+            original.ranges[0].unservable,
+            "PRECONDITION: range 0 is marked"
+        );
+        // The file at range 0's path is not the file its identity describes.
+        let path = dir.path().join(&original.ranges[0].file_path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, [7u8; 100]).expect("write the .bin");
+        let miss = |spec: &RangeSpec| {
+            matches!(
+                crate::disk_cache::read_range_file_checked(&path, spec.file_identity),
+                Ok(Err(_))
+            )
+        };
+        assert!(
+            miss(&original.ranges[0]),
+            "PRECONDITION: the listing's recorded identity does not match its file"
+        );
+        // Positive control: a listing whose identity is the file's own is not refused, so the
+        // check can say "serve".
+        let mut control = original.ranges[0].clone();
+        control.file_identity =
+            RangeFileIdentity::of(&std::fs::metadata(&path).expect("stat the .bin"));
+        assert!(
+            !miss(&control),
+            "CONTROL: a listing whose identity matches its file is refused by the read's check"
+        );
+        let (mut dropped, mut accepted, mut served) = (0, 0, Vec::new());
+        for pos in at..at + KEY.len() {
+            for bit in 0..8 {
+                let mut flipped = text.clone().into_bytes();
+                flipped[pos] ^= 1 << bit;
+                let Ok(flipped) = String::from_utf8(flipped) else {
+                    continue;
+                };
+                let Ok(meta) = serde_json::from_str::<NewCacheMetadata>(&flipped) else {
+                    continue;
+                };
+                accepted += 1;
+                if !meta.ranges[0].unservable {
+                    dropped += 1;
+                    if !miss(&meta.ranges[0]) {
+                        served.push((pos, bit));
+                    }
+                }
+            }
+        }
+        assert!(
+            dropped > 0 && accepted >= dropped,
+            "NOT EXERCISED: {accepted} flip(s) of the key were accepted and {dropped} dropped the mark"
+        );
+        assert!(
+            served.is_empty(),
+            "A FLIP THAT DROPPED unservable LEFT THE EXTENT READABLE AT THE DEFAULT SETTING \
+             (byte, bit): {served:?}"
+        );
+    }
+}
+
+/// The multipart part record (`CachedPartInfo`, one file per part) under the corruption sweeps.
+/// Its reader is `serde_json::from_str::<CachedPartInfo>`.
+#[cfg(test)]
+mod part_record_corruption {
+    use super::json_document_corruption::*;
+    use super::*;
+    use quickcheck::{QuickCheck, TestResult};
+
+    fn read(bytes: &[u8]) -> Option<serde_json::Value> {
+        let text = std::str::from_utf8(bytes).ok()?;
+        let parsed = serde_json::from_str::<CachedPartInfo>(text).ok()?;
+        Some(serde_json::to_value(parsed).expect("serialize"))
+    }
+
+    fn document() -> Vec<u8> {
+        let mut part = CachedPartInfo::new(
+            3,
+            8_388_608,
+            "\"0123456789abcdef0123456789abcdef\"".to_string(),
+            CompressionAlgorithm::Lz4,
+        );
+        part.compressed_size = 1_024_000;
+        part.file_identity = Some(RangeFileIdentity {
+            size: 1_024_000,
+            mtime_ns: 1_790_000_000_123_456_789,
+        });
+        part.file_inode = Some(4_194_305);
+        serde_json::to_string_pretty(&part)
+            .expect("serialize")
+            .into_bytes()
+    }
+
+    #[test]
+    fn every_truncation_of_a_part_record_is_refused() {
+        assert_every_truncation_refused(&document(), read);
+    }
+
+    #[test]
+    fn every_single_bit_flip_of_a_part_record_is_refused_or_confined() {
+        let tally = assert_every_bit_flip_confined_with(&document(), read, &[], &["file_identity"]);
+        eprintln!("part record bit-flip tally: {tally:?}");
+        assert!(
+            tally.refused > 0
+                && tally.flips == tally.refused + tally.value_changed + tally.key_absent
+        );
+    }
+
+    /// A flip in the name of `file_identity`, of one of its two keys, or of `file_inode` reads as
+    /// that evidence absent: the completed range is then unverified (`file_identity`) or skips
+    /// the inode check (`file_inode`). Both are in the sweep's "key absent" class by design; this
+    /// pins which keys the type requires so a new field is classified on purpose.
+    #[test]
+    fn a_part_record_missing_a_required_field_is_refused() {
+        assert_eq!(
+            required_key_paths(&document(), read),
+            ["/etag", "/part_number", "/size"]
+        );
+    }
+
+    #[test]
+    fn arbitrary_bytes_and_edited_part_records_never_panic_the_reader() {
+        fn arbitrary(bytes: Vec<u8>) -> TestResult {
+            read_without_panicking(&bytes, &read);
+            TestResult::passed()
+        }
+        fn edits(edits: Vec<(u16, u8, u8)>) -> TestResult {
+            read_without_panicking(&edited(&document(), &edits), &read);
+            TestResult::passed()
+        }
+        QuickCheck::new()
+            .tests(2000)
+            .quickcheck(arbitrary as fn(Vec<u8>) -> TestResult);
+        QuickCheck::new()
+            .tests(2000)
+            .quickcheck(edits as fn(Vec<(u16, u8, u8)>) -> TestResult);
+    }
+}

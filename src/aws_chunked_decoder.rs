@@ -893,3 +893,275 @@ mod tests {
 
     // ---- IncrementalAwsChunkedDecoder property tests (Task 1.2) ----
 }
+
+/// Generative tests of [`IncrementalAwsChunkedDecoder`] over arbitrary splits into reads.
+///
+/// The decoder sees a client's upload body in whatever pieces the socket delivers, so a chunk
+/// header, a chunk's data, its CRLF and the trailer section can each be split at any byte. The
+/// example tests above fix a few splits; these vary the payload, the chunk size, the trailers and
+/// every read boundary, and add arbitrary and corrupted input.
+#[cfg(test)]
+mod split_read_properties {
+    use super::*;
+    use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
+
+    /// One trailer line the encoder can write and the decoder must return unchanged: a key with
+    /// no colon, CR or LF, and a value with no CR or LF, neither with surrounding whitespace
+    /// (the decoder trims both).
+    #[derive(Clone, Debug)]
+    struct Trailer(String, String);
+
+    const KEY_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789-_.ABCXYZ";
+    const VALUE_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789+/=:;,. -_ABCXYZ";
+
+    fn string_of(g: &mut Gen, chars: &[u8], max: usize) -> String {
+        let len = usize::arbitrary(g) % (max + 1);
+        (0..len)
+            .map(|_| *g.choose(chars).expect("chars") as char)
+            .collect()
+    }
+
+    impl Arbitrary for Trailer {
+        fn arbitrary(g: &mut Gen) -> Self {
+            let key = string_of(g, KEY_CHARS, 24);
+            let value = string_of(g, VALUE_CHARS, 48);
+            Trailer(key.trim().to_string(), value.trim().to_string())
+        }
+    }
+
+    /// A chunk size from 1 byte to 70 KiB, weighted towards sizes smaller than the payload.
+    #[derive(Clone, Copy, Debug)]
+    struct ChunkSize(usize);
+
+    impl Arbitrary for ChunkSize {
+        fn arbitrary(g: &mut Gen) -> Self {
+            ChunkSize(match u8::arbitrary(g) % 4 {
+                0 => 1,
+                1 => 1 + usize::arbitrary(g) % 16,
+                2 => 1 + usize::arbitrary(g) % 512,
+                _ => 1 + usize::arbitrary(g) % (70 * 1024),
+            })
+        }
+    }
+
+    /// Feed `encoded` to a fresh decoder in reads whose sizes cycle through `reads` (each
+    /// `0..=69` bytes; a `0` also pushes an empty slice), then finish.
+    fn decode_in_reads(
+        encoded: &[u8],
+        reads: &[u8],
+    ) -> Result<(Vec<u8>, AwsChunkedTrailers), AwsChunkedError> {
+        let mut decoder = IncrementalAwsChunkedDecoder::new();
+        let mut decoded = Vec::new();
+        let mut pos = 0usize;
+        let mut index = 0usize;
+        while pos < encoded.len() {
+            let mut size = match reads.get(index % reads.len().max(1)) {
+                Some(r) => usize::from(*r) % 70,
+                None => encoded.len(),
+            };
+            index += 1;
+            if size == 0 {
+                decoded.extend_from_slice(&decoder.push(&[])?);
+                size = 1;
+            }
+            let end = (pos + size).min(encoded.len());
+            decoded.extend_from_slice(&decoder.push(&encoded[pos..end])?);
+            pos = end;
+        }
+        let trailers = decoder.finish()?;
+        Ok((decoded, trailers))
+    }
+
+    /// The encoding with bare `size\r\n` chunk headers, the form an unsigned-payload-trailer
+    /// upload sends; the decoder accepts it at `parse_chunk_size`'s no-semicolon branch.
+    fn encode_bare(payload: &[u8], chunk: ChunkSize, trailers: &[Trailer]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for piece in payload.chunks(chunk.0) {
+            out.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
+            out.extend_from_slice(piece);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"0\r\n");
+        for t in trailers.iter().take(4) {
+            out.extend_from_slice(format!("{}:{}\r\n", t.0, t.1).as_bytes());
+        }
+        out.extend_from_slice(b"\r\n");
+        out
+    }
+    /// The encoding with signed (`size;chunk-signature=...`) headers, or bare ones if `bare`.
+    fn encode(payload: &[u8], chunk: ChunkSize, trailers: &[Trailer], bare: bool) -> Vec<u8> {
+        if bare {
+            return encode_bare(payload, chunk, trailers);
+        }
+        let pairs: Vec<(&str, &str)> = trailers
+            .iter()
+            .take(4)
+            .map(|t| (t.0.as_str(), t.1.as_str()))
+            .collect();
+        encode_aws_chunked_with_trailers(payload, chunk.0, &pairs)
+    }
+    /// The bare form really is bare, so the properties below cannot drift back to signed-only.
+    #[test]
+    fn the_bare_form_has_no_chunk_signature_and_decodes() {
+        let payload = b"0123456789".to_vec();
+        let trailers = vec![Trailer("x-amz-checksum-crc32".into(), "AAAAAA==".into())];
+        let bare = encode(&payload, ChunkSize(4), &trailers, true);
+        assert!(
+            !String::from_utf8_lossy(&bare).contains("chunk-signature"),
+            "the bare encoding carries a chunk signature"
+        );
+        let signed = encode(&payload, ChunkSize(4), &trailers, false);
+        assert!(String::from_utf8_lossy(&signed).contains("chunk-signature="));
+        let (decoded, finished) = decode_in_reads(&bare, &[3, 0, 7]).expect("a bare encoding");
+        assert_eq!(decoded, payload);
+        assert_eq!(finished.trailers.len(), 1);
+    }
+
+    fn round_trips(
+        payload: Vec<u8>,
+        chunk: ChunkSize,
+        trailers: Vec<Trailer>,
+        reads: Vec<u8>,
+        bare: bool,
+    ) -> TestResult {
+        let encoded = encode(&payload, chunk, &trailers, bare);
+        let (decoded, finished) = match decode_in_reads(&encoded, &reads) {
+            Ok(r) => r,
+            Err(e) => {
+                return TestResult::error(format!(
+                    "a valid {}-byte encoding was refused: {e}",
+                    encoded.len()
+                ))
+            }
+        };
+        if decoded != payload {
+            return TestResult::error(format!(
+                "decoded {} bytes, payload is {} bytes; first difference at byte {:?}",
+                decoded.len(),
+                payload.len(),
+                decoded.iter().zip(&payload).position(|(a, b)| a != b)
+            ));
+        }
+        if finished.decoded_len != payload.len() as u64 {
+            return TestResult::error(format!(
+                "decoded_len {} for a {}-byte payload",
+                finished.decoded_len,
+                payload.len()
+            ));
+        }
+        let expected: Vec<(String, String)> = trailers
+            .iter()
+            .take(4)
+            .map(|t| (t.0.clone(), t.1.clone()))
+            .collect();
+        if finished.trailers != expected {
+            return TestResult::error(format!(
+                "trailers {:?}, expected {:?}",
+                finished.trailers, expected
+            ));
+        }
+        TestResult::passed()
+    }
+
+    #[test]
+    fn any_split_of_an_encoding_decodes_to_its_payload_and_trailers() {
+        QuickCheck::new().tests(3000).gen(Gen::new(400)).quickcheck(
+            round_trips as fn(Vec<u8>, ChunkSize, Vec<Trailer>, Vec<u8>, bool) -> TestResult,
+        );
+    }
+
+    /// Whatever the outcome, a decode that succeeds must account for every byte it emitted.
+    fn consistent(result: Result<(Vec<u8>, AwsChunkedTrailers), AwsChunkedError>) -> TestResult {
+        match result {
+            Ok((decoded, finished)) if finished.decoded_len != decoded.len() as u64 => {
+                TestResult::error(format!(
+                    "emitted {} bytes but decoded_len is {}",
+                    decoded.len(),
+                    finished.decoded_len
+                ))
+            }
+            _ => TestResult::passed(),
+        }
+    }
+
+    #[test]
+    fn arbitrary_bytes_decode_or_error_without_panicking() {
+        fn property(bytes: Vec<u8>, reads: Vec<u8>) -> TestResult {
+            consistent(decode_in_reads(&bytes, &reads))
+        }
+        QuickCheck::new()
+            .tests(5000)
+            .gen(Gen::new(600))
+            .quickcheck(property as fn(Vec<u8>, Vec<u8>) -> TestResult);
+    }
+
+    /// Arbitrary bytes rarely get past the first header line, so also corrupt valid encodings:
+    /// overwrite, insert or delete bytes at arbitrary positions.
+    #[test]
+    fn corrupted_encodings_decode_or_error_without_panicking() {
+        fn property(
+            payload: Vec<u8>,
+            chunk: ChunkSize,
+            trailers: Vec<Trailer>,
+            edits: Vec<(u16, u8, u8)>,
+            reads: Vec<u8>,
+            bare: bool,
+        ) -> TestResult {
+            let mut encoded = encode(&payload, chunk, &trailers, bare);
+            for (at, byte, op) in edits.iter().take(8) {
+                if encoded.is_empty() {
+                    break;
+                }
+                let at = usize::from(*at) % encoded.len();
+                match op % 3 {
+                    0 => encoded[at] = *byte,
+                    1 => encoded.insert(at, *byte),
+                    _ => {
+                        encoded.remove(at);
+                    }
+                }
+            }
+            consistent(decode_in_reads(&encoded, &reads))
+        }
+        QuickCheck::new().tests(5000).gen(Gen::new(300)).quickcheck(
+            property
+                as fn(
+                    Vec<u8>,
+                    ChunkSize,
+                    Vec<Trailer>,
+                    Vec<(u16, u8, u8)>,
+                    Vec<u8>,
+                    bool,
+                ) -> TestResult,
+        );
+    }
+
+    fn no_prefix_completes(
+        payload: Vec<u8>,
+        chunk: ChunkSize,
+        trailers: Vec<Trailer>,
+        reads: Vec<u8>,
+        bare: bool,
+    ) -> TestResult {
+        let encoded = encode(&payload, chunk, &trailers, bare);
+        for cut in 0..encoded.len() {
+            if let Ok((decoded, _)) = decode_in_reads(&encoded[..cut], &reads) {
+                return TestResult::error(format!(
+                    "a {cut}-byte prefix of a {}-byte encoding finished as a complete body of \
+                     {} bytes",
+                    encoded.len(),
+                    decoded.len()
+                ));
+            }
+        }
+        TestResult::passed()
+    }
+
+    #[test]
+    fn no_truncation_of_an_encoding_yields_a_complete_payload() {
+        QuickCheck::new().tests(400).gen(Gen::new(120)).quickcheck(
+            no_prefix_completes
+                as fn(Vec<u8>, ChunkSize, Vec<Trailer>, Vec<u8>, bool) -> TestResult,
+        );
+    }
+}

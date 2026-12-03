@@ -426,6 +426,14 @@ pub struct CacheMetrics {
     pub read_cache_disabled_invalidations_total: u64,
     // TTL-driven revalidation counter — freshness expired, conditional GET/HEAD to S3
     pub ttl_revalidations_total: u64,
+    /// The revalidations in `ttl_revalidations_total` that S3 answered `304 Not Modified`.
+    /// Per-instance, monotonic since process start.
+    #[serde(default)]
+    pub ttl_revalidations_304_total: u64,
+    /// The revalidations in `ttl_revalidations_total` that S3 answered with the object's data:
+    /// `200` for a whole object, `206` for a range. Per-instance, monotonic since process start.
+    #[serde(default)]
+    pub ttl_revalidations_200_total: u64,
     /// Real bytes consumed on the cache volume's filesystem, read via `statvfs`
     /// (`fs4::total_space(cache_dir) - fs4::available_space(cache_dir)`). Observability
     /// only — does not feed any eviction or admission decision.
@@ -470,6 +478,12 @@ pub struct CacheMetrics {
     /// frees down to `eviction_target_percent`, making room for the declined object.
     /// Per-instance, monotonic since process start.
     pub eviction_demand_passes_total: u64,
+    /// Read-cache eviction passes this process started from a consolidation cycle that did not
+    /// take the consolidation lock (another proxy held it, or taking it failed), on this
+    /// process's own size-refusal demand.
+    /// Per-instance, monotonic since process start.
+    #[serde(default)]
+    pub eviction_lock_not_taken_passes_total: u64,
     /// `max_cache_size` declines of an object larger than half of `max_cache_size` minus the
     /// eviction target (10% of `max_cache_size` at the default target), which start no eviction.
     /// Per-instance, monotonic since process start.
@@ -1440,6 +1454,11 @@ pub struct SystemMetrics {
     /// deserialises.
     #[serde(default)]
     pub volume_snapshot: VolumeSnapshotGauges,
+    /// The data-plane listeners' connection caps and what they refused. Zeroes until the
+    /// limiter is wired in. `#[serde(default)]` so a body from a build without this section
+    /// still deserialises.
+    #[serde(default)]
+    pub connection_limits: crate::accept_policy::ConnectionLimitMetrics,
 }
 
 /// When the shared-volume-derived figures in a `/metrics` response were collected.
@@ -2300,6 +2319,8 @@ pub struct MetricsManager {
     active_connections: Option<Arc<std::sync::atomic::AtomicUsize>>,
     /// Maximum concurrent requests from config
     max_concurrent_requests: usize,
+    /// The data-plane connection caps, shared with the listeners; read for `connection_limits`.
+    connection_limiter: Option<Arc<crate::accept_policy::ConnectionLimiter>>,
     /// Shared request-concurrency semaphore (shared with HttpProxy and the TLS
     /// listener). `available_permits()` gives permits_available directly;
     /// permits_held is `permits_total - permits_available`. Spec:
@@ -2689,6 +2710,9 @@ pub(crate) struct ErrorStats {
     read_cache_disabled_invalidations_total: u64,
     // TTL-driven revalidation counter — freshness expired, conditional GET/HEAD to S3
     ttl_revalidations_total: u64,
+    // Their answers: `304`, and the object's data (`200` or `206`)
+    ttl_revalidations_304_total: u64,
+    ttl_revalidations_200_total: u64,
 }
 
 /// Internal range storage metrics tracking
@@ -2874,6 +2898,7 @@ impl MetricsManager {
             otlp_exporter: None,
             active_connections: None,
             max_concurrent_requests: 200,
+            connection_limiter: None,
             request_semaphore: None,
             hedge_metrics: None,
             inflight_ledger: None,
@@ -2945,6 +2970,13 @@ impl MetricsManager {
     ) {
         self.active_connections = Some(active_connections);
         self.max_concurrent_requests = max_concurrent_requests;
+    }
+    /// Set the data-plane listeners' shared connection limiter for `connection_limits`.
+    pub fn set_connection_limiter(
+        &mut self,
+        limiter: Arc<crate::accept_policy::ConnectionLimiter>,
+    ) {
+        self.connection_limiter = Some(limiter);
     }
 
     /// Set the shared request-concurrency semaphore for permit observability
@@ -3875,6 +3907,11 @@ impl MetricsManager {
             // `Option`s because the figures are always knowable by then.
             metrics_collection: MetricsCollectionGauges::default(),
             volume_snapshot: VolumeSnapshotGauges::default(),
+            connection_limits: self
+                .connection_limiter
+                .as_ref()
+                .map(|limiter| limiter.metrics())
+                .unwrap_or_default(),
         }
     }
 
@@ -4157,6 +4194,8 @@ impl MetricsManager {
             read_cache_disabled_invalidations_total: error_stats
                 .read_cache_disabled_invalidations_total,
             ttl_revalidations_total: error_stats.ttl_revalidations_total,
+            ttl_revalidations_304_total: error_stats.ttl_revalidations_304_total,
+            ttl_revalidations_200_total: error_stats.ttl_revalidations_200_total,
             // Real volume-consumption reading, fail-open to 0 on error — see the field
             // doc. Compare against `total_cache_size` (above) for divergence, keeping in
             // mind the scope mismatch documented there.
@@ -4173,6 +4212,9 @@ impl MetricsManager {
                 cache_manager.get_cache_dir(),
             )
             .0,
+            eviction_lock_not_taken_passes_total: crate::cache::eviction_lock_not_taken_passes(
+                cache_manager.get_cache_dir(),
+            ),
             eviction_demand_refusals_over_cap_total: crate::cache::eviction_demand_counters(
                 cache_manager.get_cache_dir(),
             )
@@ -5305,6 +5347,17 @@ impl MetricsManager {
     pub(crate) async fn record_ttl_revalidation(&self) {
         let mut stats = self.error_stats.write().await;
         stats.ttl_revalidations_total += 1;
+    }
+    /// Record S3's answer to a revalidation [`Self::record_ttl_revalidation`] counted: `304`
+    /// moves `ttl_revalidations_304_total`, `200` or `206` moves `ttl_revalidations_200_total`,
+    /// and any other status moves neither.
+    pub(crate) async fn record_ttl_revalidation_outcome(&self, status: hyper::StatusCode) {
+        let mut stats = self.error_stats.write().await;
+        if status == hyper::StatusCode::NOT_MODIFIED {
+            stats.ttl_revalidations_304_total += 1;
+        } else if status == hyper::StatusCode::OK || status == hyper::StatusCode::PARTIAL_CONTENT {
+            stats.ttl_revalidations_200_total += 1;
+        }
     }
 
     /// Record connection creation

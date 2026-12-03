@@ -804,10 +804,6 @@ async fn straddling_read_fetches_both_pages_and_slices_correctly() {
             ))
         }
 
-        fn has_endpoint_overrides(&self) -> bool {
-            false
-        }
-
         async fn set_metrics_manager(
             &self,
             _metrics_manager: Arc<tokio::sync::RwLock<crate::metrics::MetricsManager>>,
@@ -1063,10 +1059,6 @@ async fn widened_fetch_failure_falls_back_to_original_range() {
             &self,
         ) -> Arc<tokio::sync::RwLock<crate::connection_pool::ConnectionPoolManager>> {
             self.inner.get_connection_pool()
-        }
-
-        fn has_endpoint_overrides(&self) -> bool {
-            self.inner.has_endpoint_overrides()
         }
 
         async fn set_metrics_manager(
@@ -1915,10 +1907,6 @@ async fn widened_fetch_failure_increments_fallback_metric() {
             self.inner.get_connection_pool()
         }
 
-        fn has_endpoint_overrides(&self) -> bool {
-            self.inner.has_endpoint_overrides()
-        }
-
         async fn set_metrics_manager(
             &self,
             metrics_manager: Arc<tokio::sync::RwLock<crate::metrics::MetricsManager>>,
@@ -2525,10 +2513,6 @@ async fn concurrent_sub_page_reads_coalesce_to_one_s3_fetch() {
             self.inner.get_connection_pool()
         }
 
-        fn has_endpoint_overrides(&self) -> bool {
-            self.inner.has_endpoint_overrides()
-        }
-
         async fn set_metrics_manager(
             &self,
             metrics_manager: Arc<tokio::sync::RwLock<crate::metrics::MetricsManager>>,
@@ -2745,10 +2729,6 @@ async fn straddle_with_both_pages_in_ram_serves_with_no_s3_fetch() {
                 crate::connection_pool::ConnectionPoolManager::new_with_config(Default::default())
                     .expect("pool"),
             ))
-        }
-
-        fn has_endpoint_overrides(&self) -> bool {
-            false
         }
 
         async fn set_metrics_manager(
@@ -3344,10 +3324,6 @@ async fn property_served_bytes_equal_origin_for_any_small_read() {
             ))
         }
 
-        fn has_endpoint_overrides(&self) -> bool {
-            false
-        }
-
         async fn set_metrics_manager(
             &self,
             _metrics_manager: Arc<tokio::sync::RwLock<crate::metrics::MetricsManager>>,
@@ -3600,10 +3576,6 @@ impl crate::S3ClientApi for IfRangeAwareStub {
             crate::connection_pool::ConnectionPoolManager::new_with_config(Default::default())
                 .expect("pool"),
         ))
-    }
-
-    fn has_endpoint_overrides(&self) -> bool {
-        false
     }
 
     async fn set_metrics_manager(

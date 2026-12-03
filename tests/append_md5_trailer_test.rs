@@ -167,6 +167,120 @@ async fn java_fill(rig: &Rig, path: &str, object: &Bytes) {
 /// Every read is recorded as (request, status, `Content-Length`, `Content-Range`, body
 /// SHA-256 matches the object's slice) and the list is compared once, so a failure prints all
 /// of them.
+/// The `.bin` files under the rig's `ranges/` directory.
+fn range_files(rig: &Rig) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut dirs = vec![rig.dir.path().join("ranges")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "bin") {
+                found.push(path.file_name().unwrap().to_string_lossy().into_owned());
+            }
+        }
+    }
+    found.sort();
+    found
+}
+/// A no-Range `x-amz-te` GET of a partly cached object of at most 8 MiB fetches the holes,
+/// gets S3's `200` to each, and falls back to the range fill path's whole-object `200` arm,
+/// where S3 answers with the object plus its MD5. The client gets S3's answer as sent, nothing
+/// is stored from it, and a plain GET afterwards reads the object's own bytes.
+#[tokio::test]
+async fn a_whole_object_trailer_answer_over_a_partial_entry_is_not_stored() {
+    let rig = Rig::new(RigOptions::default()).await;
+    let path = "/bucket/partial-whole-te.bin";
+    let len = 1 << 20;
+    let object = rig.mock.put(path, len);
+    rig.seed_range(path, 0, (len as u64) / 8 - 1).await;
+    let te = send(&rig, "GET", path, &[TE]).await;
+    assert_eq!(te.status, StatusCode::OK, "the x-amz-te GET");
+    assert_eq!(
+        (te.body.len(), te.header("x-amz-transfer-encoding")),
+        (len + 16, Some("append-md5")),
+        "the x-amz-te client gets S3's answer, trailer and header included"
+    );
+    assert_eq!(
+        &te.body[..len],
+        &object[..],
+        "the x-amz-te body starts with the object"
+    );
+    let plain = send(&rig, "GET", path, &[]).await;
+    assert_eq!(plain.status, StatusCode::OK, "the plain GET");
+    assert_eq!(
+        (plain.body.len(), sha(&plain.body)),
+        (len, sha(&object)),
+        "a plain GET after the x-amz-te GET reads the object's own bytes"
+    );
+}
+/// The same answer cut short upstream after three quarters of the object writes no range
+/// either. This passed before the whole-object `200` arm refused a trailer answer too, so it
+/// pins the outcome (no prefix of a trailer answer is salvaged as a range), not the arm's
+/// predicate.
+#[tokio::test]
+async fn a_cut_whole_object_trailer_answer_writes_no_range() {
+    let rig = Rig::new(RigOptions {
+        consolidate: false,
+        ..Default::default()
+    })
+    .await;
+    let path = "/bucket/partial-whole-te-cut.bin";
+    let len = 1 << 20;
+    rig.mock.put(path, len);
+    rig.seed_range(path, 0, (len as u64) / 8 - 1).await;
+    let seeded = range_files(&rig);
+    assert_eq!(
+        seeded.len(),
+        1,
+        "PRECONDITION: one seeded range file: {seeded:?}"
+    );
+    rig.mock.set_cut_whole_get(Some(len * 3 / 4));
+    let fut = async {
+        let stream = TcpStream::connect(rig.proxy).await.expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let request = Request::builder()
+            .method("GET")
+            .uri(path)
+            .header("host", rig.mock_host.as_str())
+            .header("authorization", AUTH)
+            .header(TE.0, TE.1)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        match sender.send_request(request).await {
+            Ok(resp) => {
+                let status = resp.status();
+                (Some(status), resp.into_body().collect().await.is_ok())
+            }
+            Err(_) => (None, false),
+        }
+    };
+    let (status, complete) = tokio::time::timeout(STEP, fut)
+        .await
+        .expect("the cut x-amz-te GET timed out");
+    assert!(
+        !complete,
+        "PRECONDITION: the cut body must reach the client as a failed body (status {status:?})"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let now = range_files(&rig);
+        assert!(
+            now == seeded,
+            "A CUT TRAILER ANSWER WAS WRITTEN AS A RANGE: range files {now:?}, seeded {seeded:?}"
+        );
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
 #[tokio::test]
 async fn reads_of_a_java_filled_key_return_the_objects_own_bytes_and_size() {
     for len in [1024usize, 3 * 1024 * 1024 + 7] {

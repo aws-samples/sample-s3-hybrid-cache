@@ -124,6 +124,7 @@ struct Instruments {
     cache_capacity_guard_floor_bytes: Gauge<u64>,
     cache_read_fills_declined_max_cache_size_total: Gauge<u64>,
     cache_eviction_demand_passes_total: Gauge<u64>,
+    cache_eviction_lock_not_taken_passes_total: Gauge<u64>,
     cache_eviction_demand_refusals_over_cap_total: Gauge<u64>,
     cache_eviction_demand_dedup_skips_total: Gauge<u64>,
     cache_eviction_demand_backoff_skips_total: Gauge<u64>,
@@ -193,6 +194,13 @@ struct Instruments {
     write_ledger_append_batched_entries_total: Gauge<u64>,
     write_ledger_pending_batches_total: Gauge<u64>,
     write_ledger_pending_batch_failures_total: Gauge<u64>,
+    // -- connection_limits: the data-plane listeners' caps and what they refused --
+    connection_limits_open_connections: Gauge<u64>,
+    connection_limits_max_connections: Gauge<u64>,
+    connection_limits_max_connections_per_source_ip: Gauge<u64>,
+    connection_limits_refused_connection_cap_total: Gauge<u64>,
+    connection_limits_refused_per_source_cap_total: Gauge<u64>,
+    connection_limits_header_read_timeouts_total: Gauge<u64>,
     // -- eviction_worklist: the eviction work list, per process --
     //
     // `chunks_claimed_total`, `items_refused_total` and `author_fallback_total` are one series per
@@ -309,6 +317,7 @@ struct Instruments {
     cache_eviction_last_result_shortfall_bytes: Gauge<u64>,
     cache_eviction_last_result_unevictable_in_progress_bytes: Gauge<u64>,
     cache_eviction_last_result_unexplained_shortfall_bytes: Gauge<u64>,
+    cache_eviction_last_result_protected_by_admission_window_bytes: Gauge<u64>,
     cache_eviction_last_result_reached_target: Gauge<u64>,
     cache_eviction_last_result_ranges_evicted: Gauge<u64>,
     // -- write_cache: the count-driven pass's last result (R12.1) --
@@ -536,6 +545,8 @@ struct Instruments {
     // -- cache: invalidation + revalidation --
     cache_read_disabled_invalidations_total: Gauge<u64>,
     cache_ttl_revalidations_total: Gauge<u64>,
+    cache_ttl_revalidations_304_total: Gauge<u64>,
+    cache_ttl_revalidations_200_total: Gauge<u64>,
     // -- top-level --
     uptime_seconds: Gauge<u64>,
     // -- process --
@@ -786,6 +797,9 @@ impl OtlpExporter {
                 "cache.read_fills_declined_max_cache_size_total"
             ),
             cache_eviction_demand_passes_total: g_u64!("cache.eviction_demand_passes_total"),
+            cache_eviction_lock_not_taken_passes_total: g_u64!(
+                "cache.eviction_lock_not_taken_passes_total"
+            ),
             cache_eviction_demand_refusals_over_cap_total: g_u64!(
                 "cache.eviction_demand_refusals_over_cap_total"
             ),
@@ -884,6 +898,20 @@ impl OtlpExporter {
             write_ledger_pending_batches_total: g_u64!("write_ledger.pending_batches_total"),
             write_ledger_pending_batch_failures_total: g_u64!(
                 "write_ledger.pending_batch_failures_total"
+            ),
+            connection_limits_open_connections: g_u64!("connection_limits.open_connections"),
+            connection_limits_max_connections: g_u64!("connection_limits.max_connections"),
+            connection_limits_max_connections_per_source_ip: g_u64!(
+                "connection_limits.max_connections_per_source_ip"
+            ),
+            connection_limits_refused_connection_cap_total: g_u64!(
+                "connection_limits.refused_connection_cap_total"
+            ),
+            connection_limits_refused_per_source_cap_total: g_u64!(
+                "connection_limits.refused_per_source_cap_total"
+            ),
+            connection_limits_header_read_timeouts_total: g_u64!(
+                "connection_limits.header_read_timeouts_total"
             ),
             eviction_worklist_generation: g_u64!("eviction_worklist.generation"),
             eviction_worklist_chunks_authored_total: g_u64!(
@@ -1027,6 +1055,9 @@ impl OtlpExporter {
             ),
             cache_eviction_last_result_unexplained_shortfall_bytes: g_u64!(
                 "cache.eviction_last_result.unexplained_shortfall_bytes"
+            ),
+            cache_eviction_last_result_protected_by_admission_window_bytes: g_u64!(
+                "cache.eviction_last_result.protected_by_admission_window_bytes"
             ),
             cache_eviction_last_result_reached_target: g_u64!(
                 "cache.eviction_last_result.reached_target"
@@ -1266,6 +1297,8 @@ impl OtlpExporter {
                 "cache.read_disabled_invalidations_total"
             ),
             cache_ttl_revalidations_total: g_u64!("cache.ttl_revalidations_total"),
+            cache_ttl_revalidations_304_total: g_u64!("cache.ttl_revalidations_304_total"),
+            cache_ttl_revalidations_200_total: g_u64!("cache.ttl_revalidations_200_total"),
             // top-level
             uptime_seconds: g_u64!("uptime_seconds"),
             memory_usage_bytes: g_u64!("process.memory_usage_bytes"),
@@ -1409,6 +1442,8 @@ impl OtlpExporter {
             // The size refusals' eviction demand. Always recorded: zero is a real reading.
             i.cache_eviction_demand_passes_total
                 .record(c.eviction_demand_passes_total, a);
+            i.cache_eviction_lock_not_taken_passes_total
+                .record(c.eviction_lock_not_taken_passes_total, a);
             i.cache_eviction_demand_refusals_over_cap_total
                 .record(c.eviction_demand_refusals_over_cap_total, a);
             i.cache_eviction_demand_dedup_skips_total
@@ -1766,6 +1801,21 @@ impl OtlpExporter {
             .record(wl.pending_batches_total, a);
         i.write_ledger_pending_batch_failures_total
             .record(wl.pending_batch_failures_total, a);
+        // connection_limits: always present, process atomics. Recorded every export, zero
+        // included, so a refusal count's rise is visible from its first sample.
+        let cl = &metrics.connection_limits;
+        i.connection_limits_open_connections
+            .record(cl.open_connections, a);
+        i.connection_limits_max_connections
+            .record(cl.max_connections, a);
+        i.connection_limits_max_connections_per_source_ip
+            .record(cl.max_connections_per_source_ip, a);
+        i.connection_limits_refused_connection_cap_total
+            .record(cl.refused_connection_cap_total, a);
+        i.connection_limits_refused_per_source_cap_total
+            .record(cl.refused_per_source_cap_total, a);
+        i.connection_limits_header_read_timeouts_total
+            .record(cl.header_read_timeouts_total, a);
         // eviction_worklist: always present. The attribute sets are closed, so every series is
         // recorded every export, zero included.
         let ew = &metrics.eviction_worklist;
@@ -1951,6 +2001,10 @@ impl OtlpExporter {
                 .record(c.read_cache_disabled_invalidations_total, a);
             i.cache_ttl_revalidations_total
                 .record(c.ttl_revalidations_total, a);
+            i.cache_ttl_revalidations_304_total
+                .record(c.ttl_revalidations_304_total, a);
+            i.cache_ttl_revalidations_200_total
+                .record(c.ttl_revalidations_200_total, a);
             // R12.1's pass count. Read it before the four executor counters beside it on
             // `/metrics`: it is what says whether their zeros are a population or an idle process.
             i.cache_eviction_passes_total
@@ -2118,6 +2172,10 @@ impl OtlpExporter {
                 }
                 if let Some(v) = lr.unexplained_shortfall_bytes {
                     i.cache_eviction_last_result_unexplained_shortfall_bytes
+                        .record(v, a);
+                }
+                if let Some(v) = lr.protected_by_admission_window_bytes {
+                    i.cache_eviction_last_result_protected_by_admission_window_bytes
                         .record(v, a);
                 }
                 i.cache_eviction_last_result_reached_target
@@ -2422,6 +2480,7 @@ mod tests {
             shortfall_bytes: 0,
             unevictable_in_progress_bytes: None,
             unexplained_shortfall_bytes: None,
+            protected_by_admission_window_bytes: None,
             reached_target: false,
             ranges_evicted: 0,
             duration_ms: None,
@@ -3382,6 +3441,7 @@ mod tests {
                 consumed_bytes: 4096,
                 read_fills_declined_max_cache_size_total: 0,
                 eviction_demand_passes_total: 0,
+                eviction_lock_not_taken_passes_total: 0,
                 eviction_demand_refusals_over_cap_total: 0,
                 eviction_demand_dedup_skips_total: 0,
                 eviction_demand_backoff_skips_total: 0,
@@ -3516,6 +3576,8 @@ mod tests {
                 bytes_served_from_cache: 0,
                 read_cache_disabled_invalidations_total: 0,
                 ttl_revalidations_total: 0,
+                ttl_revalidations_304_total: 0,
+                ttl_revalidations_200_total: 0,
             }),
             compression: Some(CompressionMetrics {
                 total_objects_compressed: 1,
@@ -3682,6 +3744,14 @@ mod tests {
                 collected_at_unix_secs: Some(1_790_000_000),
                 age_secs: Some(12),
                 interval_secs: 60,
+            },
+            connection_limits: crate::accept_policy::ConnectionLimitMetrics {
+                open_connections: 12,
+                max_connections: 10_000,
+                max_connections_per_source_ip: 0,
+                refused_connection_cap_total: 1,
+                refused_per_source_cap_total: 2,
+                header_read_timeouts_total: 3,
             },
         }
     }

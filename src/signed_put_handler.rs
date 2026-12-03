@@ -503,20 +503,21 @@ pub(crate) fn bounded_cache_tee_gated(
 /// Ten seconds leaves room for a slow shared volume without letting a genuinely
 /// lost part hold a client-visible request open indefinitely.
 ///
-/// The wait runs on the finalization's own task, which the Complete's response waits
-/// for at most [`MULTIPART_COMPLETE_RESPONSE_WAIT`], so it costs cache latency and
-/// never Complete latency.
+/// The wait runs on the finalization's own task, which starts once the Complete's
+/// result has arrived. The end of the Complete's response waits for that task at most
+/// [`MULTIPART_COMPLETE_RESPONSE_WAIT`], so this wait costs cache latency and at most that
+/// much Complete latency.
 ///
 /// Deliberately a fixed internal constant rather than a config field: no operator
 /// has needed to tune it, and the shape of the fix does not depend on the value.
 /// If a need appears, a field with this as its default is a compatible change.
 const MULTIPART_COMPLETE_CACHE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The longest a CompleteMultipartUpload response waits for its cache finalization, which
-/// continues on its own task after that. Long enough that a completion whose
-/// parts are all recorded is usually published before the client sees the response, so an
-/// immediate GET is a hit; short enough that a Complete is never held for cache work, such as
-/// a part another proxy skipped.
+/// The longest the end of a CompleteMultipartUpload's response waits for its cache
+/// finalization, which continues on its own task after that, within the write's cache-delay
+/// budget. Long enough that a completion whose parts are all recorded is usually published
+/// before the client has the whole response; short enough that a Complete is never held long
+/// for cache work, such as a part another proxy skipped.
 const MULTIPART_COMPLETE_RESPONSE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Gap between tracker polls while waiting for part records (see
@@ -1496,6 +1497,11 @@ impl SignedPutHandler {
     /// path, as an object PUT does. An ACL or tagging change leaves the bytes alone while a
     /// copy replaces them; invalidating on all of them is the one rule that is right for
     /// every case.
+    ///
+    /// A CopyObject or UploadPartCopy `200` is passed through as S3 sends it, before S3 has
+    /// done the copy, so the invalidation at the head can be followed by a GET that caches
+    /// the replaced version. The key is settled again on the copy's result, before the end of
+    /// the response reaches the client ([`crate::signed_request_proxy::after_result`]).
     async fn forward_non_object_put(
         &self,
         req: Request<hyper::body::Incoming>,
@@ -1524,7 +1530,23 @@ impl SignedPutHandler {
         .await;
         self.settle_prior_version_before_response(&cache_key, "PUT", write_effect(&response))
             .await;
+        if let Ok(response) = &response {
+            let settler = self.settler();
+            crate::signed_request_proxy::after_result(response, move |result| async move {
+                settler
+                    .settle_prior_version_before_response(&cache_key, "PUT", result.effect())
+                    .await;
+            });
+        }
         response
+    }
+
+    /// A detached copy of this handler that keeps the write's cache-delay budget, for the
+    /// work a passed-through response's result requires before its end reaches the client.
+    fn settler(&self) -> Self {
+        let mut settler = self.detached_clone();
+        settler.set_cache_delay_budget(self.cache_delay_budget.clone());
+        settler
     }
 
     /// Determine whether a PUT request should be cached
@@ -3190,8 +3212,10 @@ impl SignedPutHandler {
             }
         };
 
-        // Forward the original request body to S3 using the pre-buffered body
-        let s3_response = crate::signed_request_proxy::forward_signed_request_with_body_buffered(
+        // Forward the original request body to S3 using the pre-buffered body. A `2xx` is
+        // passed to the client as it arrives, because S3 can send its `200` long before the
+        // result; the result is parsed from the copy the body keeps.
+        let s3_response = crate::signed_request_proxy::forward_completion_with_body(
             method,
             uri,
             headers,
@@ -3218,196 +3242,227 @@ impl SignedPutHandler {
             }
         };
 
-        let status = s3_response.status();
-
-        if status.is_success() {
-            // Before finalization, so every skip below (unparsed body, no staging dir,
-            // missing parts, ETag mismatch, a lock error) still leaves the replaced object
-            // unservable. `finalize_multipart_upload` invalidates again before its renames,
-            // which is idempotent. Its token orders this completion against any other
-            // acknowledged write of the key.
-            let write_guard = self
-                .invalidate_prior_version_before_response(&cache_key, "CompleteMultipartUpload")
-                .await;
-
-            // Read response body to extract ETag from XML
-            // S3 returns CompleteMultipartUpload response as XML with ETag in the body
-
-            let (parts, body_bytes, reservation) = s3_response.into_parts();
-
-            // Extract response headers for cache metadata
-            let response_headers: std::collections::HashMap<String, String> = parts
-                .headers
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-                .collect();
-
-            // The forward holds the response body, bounded and reserved; read it in place.
-            // Extract ETag from XML response body
-            // Format: <CompleteMultipartUploadResult><ETag>"etag-value"</ETag>...</CompleteMultipartUploadResult>
-            let body_str = String::from_utf8_lossy(&body_bytes);
-            let etag = Self::extract_etag_from_xml(&body_str);
-
-            debug!(
-                "Extracted ETag from CompleteMultipartUpload response: cache_key={}, etag={}",
-                cache_key, etag
-            );
-
-            // A `200` can carry an `<Error>` document when S3 fails while assembling the object,
-            // and an empty ETag leaves nothing to validate the entry against. Neither describes
-            // an object to cache, so decline and remove the staging. A real
-            // result's `<Key>` is XML-escaped, so it cannot contain `<Error>`.
-            let error_document = body_str.contains("<Error>");
-
-            // What the cache does with this completion. A parse failure skips finalization:
-            // without the requested part list there is no statement of what the completed
-            // object contains.
-            enum Finish {
-                Finalize(Vec<RequestedPart>),
-                Decline,
-                Skip,
-            }
-            let finish = if error_document || etag.is_empty() {
-                warn!(
-                    "CompleteMultipartUpload answered 200 without a usable result (error document: {}, empty ETag: {}): cache_key={}, upload_id={}, declining cache finalization (response passed to the client unchanged)",
-                    error_document,
-                    etag.is_empty(),
-                    cache_key,
-                    upload_id
+        let passed = match s3_response {
+            crate::signed_request_proxy::CompletionResponse::PassedThrough(passed) => passed,
+            crate::signed_request_proxy::CompletionResponse::Buffered(s3_response) => {
+                // Mark upload as incomplete but don't delete parts (Requirement 5.5, 8.2, 9.3)
+                error!(
+                    "CompleteMultipartUpload S3 error: bucket={}, key={}, status={}",
+                    bucket,
+                    key,
+                    s3_response.status().as_u16()
                 );
-                Finish::Decline
-            } else if let Some(requested) = requested_parts {
-                Finish::Finalize(requested)
-            } else {
+                // S3's `500 InternalError` may have completed the upload: expire the replaced
+                // object without finalizing. The staged parts stay for the client's retry, whose
+                // `200` invalidates and finalizes under a newer token.
+                if s3_response.status().is_server_error()
+                    && crate::signed_request_proxy::s3_server_error_effect(
+                        s3_response.s3_server_error_code().as_deref(),
+                        false,
+                    ) == crate::signed_request_proxy::WriteEffect::MayHaveApplied
+                {
+                    self.expire_prior_version_before_response(
+                        &cache_key,
+                        "CompleteMultipartUpload",
+                    )
+                    .await;
+                }
+                return Ok(s3_response.into_response());
+            }
+        };
+
+        // At the head, so the replaced object is unservable from the moment the client can see
+        // the `200`, even if this process is lost before S3's result arrives. S3 has not
+        // completed the upload yet, so a GET can still fill the replaced version after this
+        // stamp; the result's work below stamps again, and its token, not this one, orders the
+        // finalization against any other acknowledged write of the key.
+        let _ = self
+            .invalidate_prior_version_before_response(&cache_key, "CompleteMultipartUpload")
+            .await;
+
+        // Extract response headers for cache metadata
+        let response_headers: std::collections::HashMap<String, String> = passed
+            .parts
+            .headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+            .collect();
+
+        // Everything that depends on S3's result runs once the body has reached its end, or
+        // failed to, and before that end reaches the client.
+        let response = passed.into_response();
+        let mut settler = self.settler();
+        crate::signed_request_proxy::after_result(&response, move |result| async move {
+            settler
+                .settle_completion_result(
+                    cache_key,
+                    upload_id,
+                    response_headers,
+                    requested_parts,
+                    result,
+                )
+                .await;
+        });
+        Ok(response)
+    }
+
+    /// The cache work a passed-through CompleteMultipartUpload's result requires, run before
+    /// the end of its response reaches the client
+    /// ([`crate::signed_request_proxy::after_result`]).
+    ///
+    /// It first settles the key for what the result says: S3 has now completed the upload, or
+    /// failed it, or the result never arrived. A completed or unknown outcome invalidates and
+    /// stamps again, because a GET between the `200` head and S3's completion can have filled
+    /// the replaced version under the head's stamp; this stamp refuses that fill's publish
+    /// and removes what it published. Every skip below runs after it. Then the cache entry is
+    /// finalized under this stamp's token on a task of its own, which the end of the response
+    /// waits for at most [`MULTIPART_COMPLETE_RESPONSE_WAIT`] within the write's cache-delay
+    /// budget. That task holds a pending-store permit, taken here once the result is in, so
+    /// detached Complete tasks are bounded with the other write-through stores; with none free
+    /// the cache work is declined (`skipped_puts_total{backlog_full}`) and the staged parts
+    /// are left for the incomplete-upload sweep.
+    async fn settle_completion_result(
+        &mut self,
+        cache_key: String,
+        upload_id: String,
+        response_headers: HashMap<String, String>,
+        requested_parts: Option<Vec<RequestedPart>>,
+        result: Arc<crate::signed_request_proxy::PassedResult>,
+    ) {
+        let write_guard = self
+            .settle_prior_version_before_response(
+                &cache_key,
+                "CompleteMultipartUpload",
+                result.effect(),
+            )
+            .await;
+        let dir = mpu_upload_dir(&self.cache_dir, &upload_id);
+
+        // A parse failure of the request skips finalization: without the requested part list
+        // there is no statement of what the completed object contains.
+        let Some(requested) = requested_parts else {
+            warn!(
+                "Skipping multipart cache finalization because the CompleteMultipartUpload body did not parse: cache_key={}, upload_id={} (upload unaffected — S3 already accepted it)",
+                cache_key, upload_id
+            );
+            return;
+        };
+
+        let body = match &result.kept {
+            Ok(kept) => kept.body.clone(),
+            Err(crate::signed_request_proxy::NoKeptBody::Aborted) => {
+                // S3 may still complete the upload. The staged parts stay for a retry, whose
+                // `200` finalizes under a newer token, or for the sweep.
                 warn!(
-                    "Skipping multipart cache finalization because the CompleteMultipartUpload body did not parse: cache_key={}, upload_id={} (upload unaffected — S3 already accepted it)",
+                    "CompleteMultipartUpload response ended before its result: cache_key={}, upload_id={}, not finalizing the cache entry",
                     cache_key, upload_id
                 );
-                Finish::Skip
-            };
+                return;
+            }
+            Err(crate::signed_request_proxy::NoKeptBody::OverBound) => {
+                warn!(
+                    "CompleteMultipartUpload result exceeds the buffered-response bound: cache_key={}, upload_id={}, declining cache finalization (response passed to the client unchanged)",
+                    cache_key, upload_id
+                );
+                self.decline_completion_in_background(dir, upload_id);
+                return;
+            }
+        };
 
-            // The client is answered when S3 answers. The cache work runs on
-            // its own task, carrying the write-order claim stamped above, and the response
-            // waits for it at most `MULTIPART_COMPLETE_RESPONSE_WAIT`. The task holds a
-            // pending-store permit, so detached Complete tasks are bounded with the other
-            // write-through stores. With none free the cache work is declined
-            // (`skipped_puts_total{backlog_full}`): the prior version is already invalidated,
-            // and the staged parts are left for the incomplete-upload sweep.
-            let finish_permit = match finish {
-                Finish::Skip => None,
-                Finish::Finalize(_) | Finish::Decline => {
-                    self.admit_pending_cache_write(&cache_key).await
+        // Extract ETag from XML response body
+        // Format: <CompleteMultipartUploadResult><ETag>"etag-value"</ETag>...</CompleteMultipartUploadResult>
+        let body_str = String::from_utf8_lossy(&body);
+        let etag = Self::extract_etag_from_xml(&body_str);
+        debug!(
+            "Extracted ETag from CompleteMultipartUpload response: cache_key={}, etag={}",
+            cache_key, etag
+        );
+
+        // A `200` can carry an `<Error>` document when S3 fails while assembling the object,
+        // and an empty ETag leaves nothing to validate the entry against. Neither describes
+        // an object to cache, so decline and remove the staging. A real
+        // result's `<Key>` is XML-escaped, so it cannot contain `<Error>`.
+        let error_document = body_str.contains("<Error>");
+        if error_document || etag.is_empty() {
+            warn!(
+                "CompleteMultipartUpload answered 200 without a usable result (error document: {}, empty ETag: {}): cache_key={}, upload_id={}, declining cache finalization (response passed to the client unchanged)",
+                error_document,
+                etag.is_empty(),
+                cache_key,
+                upload_id
+            );
+            self.decline_completion_in_background(dir, upload_id);
+            return;
+        }
+
+        let Some(finish_permit) = self.admit_pending_cache_write(&cache_key).await else {
+            warn!(
+                "CompleteMultipartUpload: write-through cache backlog full, not finalizing the cache entry (the upload is unaffected; staged parts are left for the incomplete-upload sweep): cache_key={}, upload_id={}",
+                cache_key, upload_id
+            );
+            return;
+        };
+        let mut finisher = self.detached_clone();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _finish_permit = finish_permit;
+            let _finished = finished_tx;
+            // An upload whose CreateMultipartUpload recorded no representation headers is not
+            // cached, since its entry would be served without them. Its staged parts are
+            // removed as for a declined completion.
+            match Self::recorded_representation_headers(&dir).await {
+                Some(recorded) => {
+                    if let Err(e) = finisher
+                        .finalize_multipart_upload_guarded(
+                            &cache_key,
+                            &upload_id,
+                            &etag,
+                            &response_headers,
+                            &requested,
+                            write_guard,
+                            Some(recorded),
+                        )
+                        .await
+                    {
+                        let (bucket, key) = parse_cache_key(&cache_key);
+                        error!(
+                            "CompleteMultipartUpload cache failed: bucket={}, key={}, error={}",
+                            bucket, key, e
+                        );
+                    }
                 }
-            };
-            let Some(finish_permit) = finish_permit else {
-                if !matches!(finish, Finish::Skip) {
-                    warn!(
-                        "CompleteMultipartUpload: write-through cache backlog full, not finalizing the cache entry (the upload is unaffected; staged parts are left for the incomplete-upload sweep): cache_key={}, upload_id={}",
-                        cache_key, upload_id
+                None => {
+                    info!(
+                        "CompleteMultipartUpload: no upload tracker recording the Create's representation headers, not caching the object (the upload is unaffected): cache_key={}, upload_id={}",
+                        cache_key,
+                        truncate_upload_id(&upload_id)
                     );
-                }
-                drop(write_guard);
-                return Ok(crate::signed_request_proxy::BufferedResponse::respond(
-                    parts,
-                    body_bytes,
-                    reservation,
-                ));
-            };
-            let mut finisher = self.detached_clone();
-            let task_key = cache_key.clone();
-            let task_upload = upload_id.clone();
-            let (finished_tx, finished_rx) = tokio::sync::oneshot::channel::<()>();
-            tokio::spawn(async move {
-                let _finish_permit = finish_permit;
-                let _finished = finished_tx;
-                match finish {
-                    Finish::Finalize(requested) => {
-                        // An upload whose CreateMultipartUpload recorded no representation
-                        // headers is not cached, since its entry would be served without them.
-                        // Its staged parts are removed as for a declined completion.
-                        let dir = mpu_upload_dir(&finisher.cache_dir, &task_upload);
-                        match Self::recorded_representation_headers(&dir).await {
-                            Some(recorded) => {
-                                if let Err(e) = finisher
-                                    .finalize_multipart_upload_guarded(
-                                        &task_key,
-                                        &task_upload,
-                                        &etag,
-                                        &response_headers,
-                                        &requested,
-                                        write_guard,
-                                        Some(recorded),
-                                    )
-                                    .await
-                                {
-                                    let (bucket, key) = parse_cache_key(&task_key);
-                                    error!(
-                                        "CompleteMultipartUpload cache failed: bucket={}, key={}, error={}",
-                                        bucket, key, e
-                                    );
-                                }
-                            }
-                            None => {
-                                info!(
-                                    "CompleteMultipartUpload: no upload tracker recording the Create's representation headers, not caching the object (the upload is unaffected): cache_key={}, upload_id={}",
-                                    task_key,
-                                    truncate_upload_id(&task_upload)
-                                );
-                                drop(write_guard);
-                                if dir.exists() {
-                                    finisher
-                                        .cleanup_incomplete_multipart_cache(&dir, &task_upload)
-                                        .await;
-                                }
-                            }
-                        }
+                    if dir.exists() {
+                        finisher
+                            .cleanup_incomplete_multipart_cache(&dir, &upload_id)
+                            .await;
                     }
-                    Finish::Decline => {
-                        let dir = mpu_upload_dir(&finisher.cache_dir, &task_upload);
-                        if dir.exists() {
-                            finisher
-                                .cleanup_incomplete_multipart_cache(&dir, &task_upload)
-                                .await;
-                        }
-                    }
-                    Finish::Skip => {}
                 }
-            });
-            let _ = self
-                .cache_delay_budget
-                .run(MULTIPART_COMPLETE_RESPONSE_WAIT, finished_rx)
-                .await;
-            // Success log is in finalize_multipart_upload with full details
+            }
+        });
+        // Success log is in finalize_multipart_upload with full details
+        let _ = self
+            .cache_delay_budget
+            .run(MULTIPART_COMPLETE_RESPONSE_WAIT, finished_rx)
+            .await;
+    }
 
-            // Reconstruct response to return to client
-            let response = crate::signed_request_proxy::BufferedResponse::respond(
-                parts,
-                body_bytes,
-                reservation,
-            );
-            Ok(response)
-        } else {
-            // Mark upload as incomplete but don't delete parts (Requirement 5.5, 8.2, 9.3)
-            error!(
-                "CompleteMultipartUpload S3 error: bucket={}, key={}, status={}",
-                bucket,
-                key,
-                status.as_u16()
-            );
-            // S3's `500 InternalError` may have completed the upload: expire the replaced
-            // object without finalizing. The staged parts stay for the client's retry, whose
-            // `200` invalidates and finalizes under a newer token.
-            if status.is_server_error()
-                && crate::signed_request_proxy::s3_server_error_effect(
-                    s3_response.s3_server_error_code().as_deref(),
-                    false,
-                ) == crate::signed_request_proxy::WriteEffect::MayHaveApplied
-            {
-                self.expire_prior_version_before_response(&cache_key, "CompleteMultipartUpload")
+    /// Remove a declined completion's staged parts on a task of its own, so the end of the
+    /// response does not wait for the removal.
+    fn decline_completion_in_background(&self, dir: PathBuf, upload_id: String) {
+        let cleaner = self.detached_clone();
+        tokio::spawn(async move {
+            if dir.exists() {
+                cleaner
+                    .cleanup_incomplete_multipart_cache(&dir, &upload_id)
                     .await;
             }
-            Ok(s3_response.into_response())
-        }
+        });
     }
 
     /// Handle AbortMultipartUpload request
@@ -17983,12 +18038,25 @@ mod tests {
         .expect("CompleteMultipartUpload did not finish within 60s")
         .expect("CompleteMultipartUpload must reach the mock upstream");
         assert_eq!(resp.status(), StatusCode::OK);
+        // The response body is passed through, and finalization parses the copy it keeps,
+        // so the cache work starts once a client has read the body to its end.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            resp.into_body().collect(),
+        )
+        .await
+        .expect("the Complete response body did not end within 10s")
+        .expect("the Complete response body");
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), upstream).await;
 
         // ---- The predicate: a served cache entry ----
         let metadata_file =
             crate::disk_cache::get_sharded_path(&cache_dir.join("metadata"), cache_key, ".meta")
                 .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !metadata_file.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         assert!(
             metadata_file.exists(),
             "SCNb: a multipart upload whose uploadId contains `..` must be write-through \
@@ -18572,6 +18640,96 @@ mod tests {
         assert_not_serving_prior_version(&cache_dir, cache_key, &v1, &v2, "capacity bypass").await;
     }
 
+    /// Cache v1, then PUT v2 through the write-through handler against a mock S3 that drains
+    /// the body, answers `reply` and closes. Asserts a GET is not then served v1, and returns
+    /// the handler's result.
+    async fn overwrite_answered(key_suffix: &str, reply: Vec<u8>, how: &str) -> Result<StatusCode> {
+        let temp_dir = TempDir::new().unwrap();
+        let cache_dir = temp_dir.path().to_path_buf();
+        let cache_manager = initialized_put_cache_manager(&cache_dir).await;
+        let cache_key = format!("test-bucket/{key_suffix}");
+        let path = format!("/{key_suffix}");
+        let v1: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let v2: Vec<u8> = (0..7000u32).map(|i| (i % 13) as u8 + 100).collect();
+        cache_v1(&cache_dir, &cache_manager, &cache_key, &path, &v1).await;
+
+        let mut handler = write_through_handler(&cache_dir, &cache_manager, u64::MAX);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(accept_drain_and_reply(listener, v2.len(), reply));
+        let (req, _keepalive) = incoming_request_with_method("PUT", &path, v2.clone()).await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            handler.handle_signed_put(
+                req,
+                cache_key.clone(),
+                "test-bucket.s3.amazonaws.com".to_string(),
+                transport_for(addr),
+            ),
+        )
+        .await
+        .expect("PUT did not finish within 60s");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), upstream).await;
+        assert_not_serving_prior_version(&cache_dir, &cache_key, &v1, &v2, how).await;
+        result.map(|resp| resp.status())
+    }
+
+    /// Red side: S3 answers v2's PUT with `100 Continue` and then an unframed `200` that it
+    /// closes. The `100 Continue` was buffered as the response, so the write was judged not
+    /// applied, v1 stayed served and the client got a bodiless `500`.
+    #[tokio::test]
+    async fn an_overwrite_answered_100_continue_then_an_unframed_200_stops_serving_the_prior_version(
+    ) {
+        let reply = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n".to_vec();
+        let status = overwrite_answered(
+            "continue-unframed",
+            reply,
+            "100 Continue, then an unframed 200",
+        )
+        .await;
+        assert_eq!(
+            status.ok(),
+            Some(StatusCode::OK),
+            "the client gets S3's 200"
+        );
+    }
+
+    /// Control: the same overwrite with the framed `200` S3 sends after `100 Continue`.
+    #[tokio::test]
+    async fn an_overwrite_answered_100_continue_then_a_framed_200_stops_serving_the_prior_version()
+    {
+        let mut reply = b"HTTP/1.1 100 Continue\r\n\r\n".to_vec();
+        reply.extend_from_slice(&put_ok_reply("\"v2\""));
+        let status =
+            overwrite_answered("continue-framed", reply, "100 Continue, then a framed 200").await;
+        assert_eq!(
+            status.ok(),
+            Some(StatusCode::OK),
+            "the client gets S3's 200"
+        );
+    }
+
+    /// Red side: S3's `200` to v2's PUT declares `Content-Length: 10` and the origin closes
+    /// after 3 body bytes. The response was cut short, so the outcome is unknown: the handler
+    /// returns an outcome-unknown `HttpError`, which `handle_put_request` answers `502`, and v1
+    /// is not served. Before the fix the client got the `200` with 3 of its 10 bytes.
+    #[tokio::test]
+    async fn an_overwrite_whose_200_the_origin_cuts_short_is_outcome_unknown_and_stops_serving_the_prior_version(
+    ) {
+        let reply = b"HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nContent-Length: 10\r\n\r\nabc".to_vec();
+        match overwrite_answered("short-200", reply, "a 200 cut short of its Content-Length").await
+        {
+            Err(e) => assert!(
+                matches!(e, ProxyError::HttpError(_))
+                    && crate::signed_request_proxy::write_outcome_unknown(&e),
+                "a cut-short 200 gave {e:?}, want an outcome-unknown HttpError"
+            ),
+            Ok(status) => {
+                panic!("a 200 cut short of its Content-Length reached the client as {status}")
+            }
+        }
+    }
+
     /// Red side: S3 completes a multipart upload over a cached key, but this proxy
     /// staged none of its parts, so `finalize_multipart_upload` skips before its own
     /// invalidation. Before the fix v1 stayed served.
@@ -18674,6 +18832,122 @@ mod tests {
         assert_not_serving_prior_version(&cache_dir, cache_key, &v1, &v2, "backlog full").await;
     }
 
+    /// A passed-through completion declined for a full pending-store backlog. S3's `200` head
+    /// arrives first; while S3 works an acknowledged PUT of v1 publishes after the head's stamp
+    /// (the shape of a GET fill or a peer's store in that window). The result's stamp runs
+    /// before the backlog check, so once the client has the end of the response v1 is not
+    /// served.
+    #[tokio::test]
+    async fn a_complete_declined_for_a_full_backlog_is_not_followed_by_a_version_cached_while_s3_worked(
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let temp_dir = TempDir::new().unwrap();
+        let cache_dir = temp_dir.path().to_path_buf();
+        let cache_manager = initialized_put_cache_manager(&cache_dir).await;
+        let cache_key = "test-bucket/complete-backlog-window";
+        let path = "/complete-backlog-window";
+        let upload_id = "complete-backlog-window-upload";
+        let v1: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let complete_body = b"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber>\
+             <ETag>\"p1\"</ETag></Part></CompleteMultipartUpload>"
+            .to_vec();
+        let result_xml = "<CompleteMultipartUploadResult><ETag>\"v2-1\"</ETag>\
+                          </CompleteMultipartUploadResult>";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let body_len = complete_body.len();
+        let upstream = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 65536];
+            let header_end = loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let mut body_read = buf.len() - header_end;
+            while body_read < body_len {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                body_read += n;
+            }
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n\
+                      Transfer-Encoding: chunked\r\n\r\n1\r\n \r\n",
+                )
+                .await;
+            let _ = sock.flush().await;
+            let _ = release_rx.await;
+            let _ = sock
+                .write_all(
+                    format!("{:x}\r\n{}\r\n0\r\n\r\n", result_xml.len(), result_xml).as_bytes(),
+                )
+                .await;
+            let _ = sock.flush().await;
+        });
+        let (req, _keepalive) = incoming_request_with_method(
+            "POST",
+            &format!("{path}?uploadId={upload_id}"),
+            complete_body,
+        )
+        .await;
+        let mut handler = write_through_handler(&cache_dir, &cache_manager, u64::MAX);
+        let metrics = Arc::new(RwLock::new(MetricsManager::new()));
+        handler.set_metrics_manager(metrics.clone());
+        handler.set_pending_cache_writes(Arc::new(tokio::sync::Semaphore::new(0)));
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            handler.handle_complete_multipart_upload(
+                req,
+                cache_key.to_string(),
+                "test-bucket.s3.amazonaws.com".to_string(),
+                transport_for(addr),
+                upload_id.to_string(),
+            ),
+        )
+        .await
+        .expect("the completion's head within 60s")
+        .expect("the completion must reach the mock upstream");
+        assert_eq!(resp.status(), StatusCode::OK);
+        cache_v1(&cache_dir, &cache_manager, cache_key, path, &v1).await;
+        let _ = release_tx.send(());
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            http_body_util::BodyExt::collect(resp.into_body()),
+        )
+        .await
+        .expect("the completion's body within 30s")
+        .expect("the completion's body")
+        .to_bytes();
+        assert!(
+            String::from_utf8_lossy(&body).contains("</CompleteMultipartUploadResult>"),
+            "the completion's body carries its result: {:?}",
+            String::from_utf8_lossy(&body)
+        );
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), upstream).await;
+        assert_eq!(
+            skipped_put_count(&metrics, BACKLOG_FULL_SKIP_REASON).await,
+            1,
+            "fixture precondition: the completion is declined for a full backlog"
+        );
+        assert_not_serving_prior_version(
+            &cache_dir,
+            cache_key,
+            &v1,
+            &[],
+            "CompleteMultipartUpload declined for a full backlog, v1 cached while S3 worked",
+        )
+        .await;
+    }
     /// The pending-store bound: with `bound` stores held inside their publish, further PUTs
     /// spawn no store, are counted `backlog_full`, and still return S3's 200. Releasing the
     /// held stores commits them and returns every permit.

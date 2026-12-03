@@ -594,10 +594,6 @@ mod tests {
             unimplemented!("not used by race_first_byte")
         }
 
-        fn has_endpoint_overrides(&self) -> bool {
-            false
-        }
-
         async fn set_metrics_manager(
             &self,
             _: Arc<tokio::sync::RwLock<crate::metrics::MetricsManager>>,

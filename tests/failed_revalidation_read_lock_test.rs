@@ -121,10 +121,6 @@ impl s3_proxy::S3ClientApi for FailingS3 {
         self.stub.get_inflight_ledger()
     }
 
-    fn has_endpoint_overrides(&self) -> bool {
-        self.stub.has_endpoint_overrides()
-    }
-
     async fn set_metrics_manager(
         &self,
         metrics_manager: Arc<tokio::sync::RwLock<s3_proxy::metrics::MetricsManager>>,

@@ -1803,10 +1803,6 @@ mod full_object_waiter_followups {
             self.delegate.get_connection_pool()
         }
 
-        fn has_endpoint_overrides(&self) -> bool {
-            false
-        }
-
         async fn set_metrics_manager(
             &self,
             _metrics_manager: Arc<tokio::sync::RwLock<MetricsManager>>,
@@ -2005,4 +2001,114 @@ fn flights_registered(tracker: &InFlightTracker, cache_key: &str) -> usize {
         tracker,
         &keys.iter().map(String::as_str).collect::<Vec<_>>(),
     )
+}
+// =========================================================================
+// The proxy's Referer on each coalescing waiter's revalidation
+// =========================================================================
+/// The Referer the requests below are sent with, as `server.add_referer_header` builds it.
+const PROXY_REFERER: &str = "s3-hybrid-cache/waiter-test-host";
+/// The `Referer` of each request `stub` received, if it carried one, with `(none)` for a
+/// request that carried no `If-None-Match` (not a revalidation).
+fn captured_referer(stub: &StubS3Client) -> Vec<Option<String>> {
+    stub.captured()
+        .iter()
+        .map(|req| {
+            if req.if_none_match().is_none() {
+                return Some("(none: not a revalidation)".to_string());
+            }
+            req.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+                .map(|(_, v)| v.clone())
+        })
+        .collect()
+}
+/// With `add_referer_header` on, the conditional request each coalescing waiter sends to
+/// revalidate its cached copy carries the proxy's Referer, as every other request the proxy
+/// forwards does, so an S3 access-log query that groups by Referer counts it as proxied. One
+/// arm each: the full-object waiter and the range waiter. The proxy supplied the validator
+/// on both, so the Referer carries the revalidation mark.
+///
+/// Red side: both waiters built their conditional request from the client's headers and
+/// sent it with no Referer (S3 answered the revalidations `304`, and the access log recorded
+/// them without one).
+#[tokio::test]
+async fn validated_waiter_revalidations_carry_the_proxy_referer() {
+    let referer = Some(PROXY_REFERER.to_string());
+    let want = vec![Some(format!("{PROXY_REFERER} revalidation"))];
+    let config = zero_ttl_config();
+    let (_temp_dir, cache_manager, disk_cache_manager) = make_cache_infra(&config).await;
+    let range_handler = Arc::new(RangeHandler::new(
+        Arc::clone(&cache_manager),
+        Arc::clone(&disk_cache_manager),
+    ));
+    let mut wrong = Vec::new();
+    // The full-object waiter.
+    let cache_key = "bucket/referer-full.bin".to_string();
+    prime_cache(&cache_manager, &cache_key).await;
+    let stub =
+        StubS3Client::new().with_response_for_etag(CACHED_ETAG, StubResponse::not_modified());
+    let _ = HttpProxy::serve_from_cache_validated(
+        Method::GET,
+        "/bucket/referer-full.bin".parse().unwrap(),
+        "s3.amazonaws.com".to_string(),
+        signed_headers(&waiter_auth()),
+        cache_key,
+        Arc::clone(&cache_manager),
+        Arc::clone(&range_handler),
+        stub.clone().into_trait_object(),
+        Arc::clone(&config),
+        None,
+        &ResolvedSettings::default(),
+        &referer,
+        None,
+    )
+    .await
+    .unwrap();
+    if captured_referer(&stub) != want {
+        wrong.push(format!(
+            "serve_from_cache_validated: {:?}",
+            captured_referer(&stub)
+        ));
+    }
+    // The range waiter.
+    let cache_key = "bucket/referer-range.bin".to_string();
+    prime_cache(&cache_manager, &cache_key).await;
+    let stub = StubS3Client::new().with_response_for_etag(
+        CACHED_ETAG,
+        StubResponse::not_modified_with_etag(CACHED_ETAG),
+    );
+    let _ = HttpProxy::serve_range_from_cache_validated(
+        Method::GET,
+        "/bucket/referer-range.bin".parse().unwrap(),
+        "s3.amazonaws.com".to_string(),
+        signed_range_headers(&waiter_auth(), 0, CACHED_BODY.len() as u64 - 1),
+        cache_key,
+        RangeSpec {
+            start: 0,
+            end: CACHED_BODY.len() as u64 - 1,
+        },
+        Arc::clone(&cache_manager),
+        Arc::clone(&range_handler),
+        stub.clone().into_trait_object(),
+        Arc::clone(&config),
+        true,
+        None,
+        &ResolvedSettings::default(),
+        &referer,
+        None,
+    )
+    .await
+    .unwrap();
+    if captured_referer(&stub) != want {
+        wrong.push(format!(
+            "serve_range_from_cache_validated: {:?}",
+            captured_referer(&stub)
+        ));
+    }
+    assert!(
+        wrong.is_empty(),
+        "A WAITER'S REVALIDATION REACHED S3 WITHOUT THE PROXY'S REFERER (want {want:?}):\n{}",
+        wrong.join("\n")
+    );
 }

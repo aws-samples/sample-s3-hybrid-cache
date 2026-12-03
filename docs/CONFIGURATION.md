@@ -180,6 +180,54 @@ The `inflight_memory` block on `/metrics` also reports `reserved_bytes`, `ceilin
 (reported while the ceiling is disabled too), `rejected_total` and
 `aborted_accumulations_total`.
 
+### Connection limits
+
+```yaml
+server:
+  max_connections: 10000            # default; 0 = no cap
+  max_connections_per_source_ip: 2500  # default; 0 = no cap
+  header_read_timeout: "75s"        # default; "0s" = no timeout
+```
+
+These limits apply to the HTTP listener (port 80), or the forward proxy in `proxy_only`
+mode, the HTTPS passthrough (port 443) and the TLS proxy listener (port 3129). The
+monitoring listeners have none.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `max_connections` | `usize` | `10000` | Connections one proxy holds open at once, counted over the three listeners together. `0` removes the cap |
+| `max_connections_per_source_ip` | `usize` | `2500` | Connections open at once from one client IP address. `0` removes the cap |
+| `header_read_timeout` | `Duration` | `75s` | Time a connection has to send each complete request head, counted from when the proxy starts waiting for it. On the TLS proxy listener it also bounds the TLS handshake. `0s` turns it off |
+
+A connection past either cap is closed as soon as it is accepted, with no response, so the
+client sees a connection error. The default `max_connections` allows ten connections for
+each of the 1,000 default [request permits](#max-concurrent-requests), so idle pooled
+connections do not reach it first. Each connection uses a file descriptor, so keep the
+process's open-file limit (`LimitNOFILE` in a systemd unit) above `max_connections` plus the
+proxy's upstream connections and cache files. The [shipped systemd unit](../config/s3-proxy.service)
+sets `LimitNOFILE=65535`.
+
+`header_read_timeout` also closes a keep-alive connection that sends no new request in that
+time. S3 closes its own idle connections after about 23 seconds, so client connection pools
+already open a new connection when one closes. HAProxy drops a closed connection from its pool
+in the same way ([Idle connections to the proxies](REQUEST_AWARE_ROUTING.md#idle-connections-to-the-proxies)).
+The default is longer than the 60 seconds
+after which the AWS SDK for Java 2.x closes an idle pooled connection, so the SDK closes its
+idle connections before the proxy does. The HTTPS passthrough waits up to 10 seconds
+for the client's TLS ClientHello, whatever this field says.
+
+`max_connections_per_source_ip` is on by default at `2500`. It binds only when one address
+holds more than 2,500 connections to one proxy. Set it to `0` where many clients share one
+address and together can hold more than that, or the cap refuses the load balancer's connections. Every connection then carries one address, as
+behind a central HAProxy router ([Request-aware routing](REQUEST_AWARE_ROUTING.md)) or a Network
+Load Balancer with IP targets on TCP or TLS listeners, which does not preserve client addresses
+by default. PrivateLink, and IPv6 clients reaching IPv4 targets through a translating load
+balancer, do the same.
+
+Each closed connection is counted under its reason in
+[`connection_limits`](METRICS_REFERENCE.md#connection_limits) on `/metrics`, and the proxy
+logs at most one warning a minute for each reason.
+
 ### Proxy identification
 
 ```yaml
@@ -187,32 +235,55 @@ server:
   add_referer_header: true   # Add Referer header to forwarded requests (default: true)
 ```
 
-When `add_referer_header` is `true`, the proxy adds `Referer: Hybrid Cache for Amazon S3/{version} ({hostname})` to each request it forwards to S3, so S3 server access logs show which proxy sent it. It skips a request that already carries a `Referer` or signs one in `SignedHeaders`, since adding it would break the signature.
+When `add_referer_header` is `true`, the proxy adds `Referer: Hybrid Cache for Amazon S3/{version} ({hostname})` to each request it sends to S3, so S3 server access logs show which proxy sent it. On a revalidation, where the proxy adds the cached entry's `If-None-Match` or `If-Modified-Since`, the value ends in ` revalidation`. The proxy skips a request that already carries a `Referer` or signs one in `SignedHeaders`, since adding it would break the signature.
 
 Separately from `add_referer_header`, the proxy appends a `Via: 1.1 s3-proxy-<token>` entry to every request it forwards, and answers `508 Loop Detected` to a request that already carries its own entry. There is no setting for it. It is skipped only for a request that signs `via`, in `SignedHeaders` or in a presigned URL's `X-Amz-SignedHeaders`. See [Request loops](ERROR_HANDLING.md#9-request-loops-via-and-508-loop-detected).
 
-**Querying S3 server access logs.** The `Referer` field shows which proxy, at which version,
-forwarded each request. A request without it came through HTTPS passthrough, carried its own
-`Referer`, or did not pass through the proxy. An access log entry with the field:
+#### Querying S3 server access logs
 
-```text
-bucket-name [01/Jan/2024:12:00:00 +0000] 192.0.2.1 - REQ123 REST.GET.OBJECT file.txt "GET /file.txt HTTP/1.1" 200 - 1024 1024 10 9 "Hybrid Cache for Amazon S3/3.0.0 (proxy-1)" "aws-cli/2.x" -
-```
-
-Athena queries:
+The `Referer` field shows which proxy, at which version, sent each request. A request without it
+came through the HTTPS passthrough, carried its own `Referer`, or did not pass through a proxy.
+To query the logs with Athena, deliver S3 server access logs to CloudWatch Logs with the
+[S3 Tables integration](https://aws.amazon.com/blogs/storage/query-amazon-s3-access-logs-instantly-with-cloudwatch-and-s3-tables/).
+The table holds the field as `referer`, without quotes, and `NULL` when a request has none:
 
 ```sql
--- Count requests by proxy
-SELECT referer, COUNT(*) as request_count
-FROM s3_access_logs
-WHERE referer LIKE 'Hybrid Cache for Amazon S3/%'
+-- Requests and bytes sent, by proxy
+SELECT referer AS proxy, COUNT(*) AS requests, SUM(bytes_sent_size) AS bytes_sent
+FROM "s3tablescatalog/aws-cloudwatch"."logs"."amazon_s3__server_access"
+WHERE cwl__timestamp > current_timestamp - interval '1' day
+  AND request_time > current_timestamp - interval '1' day
+  AND referer LIKE 'Hybrid Cache for Amazon S3/%'
 GROUP BY referer
-ORDER BY request_count DESC;
+ORDER BY requests DESC;
 
--- Identify requests that bypassed the cache (HTTPS passthrough)
-SELECT *
-FROM s3_access_logs
-WHERE referer IS NULL OR referer NOT LIKE 'Hybrid Cache for Amazon S3/%';
+-- Revalidations, other requests through a proxy, and requests that did not pass through one
+SELECT CASE WHEN referer LIKE 'Hybrid Cache for Amazon S3/% revalidation'
+                 AND CAST(http_status AS VARCHAR) = '304' THEN 'revalidation, unchanged'
+            WHEN referer LIKE 'Hybrid Cache for Amazon S3/% revalidation' THEN 'revalidation, returned data'
+            WHEN referer LIKE 'Hybrid Cache for Amazon S3/%' THEN 'other request through a proxy'
+            ELSE 'not forwarded by a proxy' END AS path,
+       COUNT(*) AS requests, SUM(bytes_sent_size) AS bytes_sent
+FROM "s3tablescatalog/aws-cloudwatch"."logs"."amazon_s3__server_access"
+WHERE cwl__timestamp > current_timestamp - interval '1' day
+  AND request_time > current_timestamp - interval '1' day
+  AND bucket_name = '<bucket>'
+GROUP BY 1
+ORDER BY 1;
+```
+
+When a whole-object revalidation finds that the object has changed, the proxy fetches it again
+with the plain `Referer`. That client request then counts once as `revalidation, returned data`
+and once as `other request through a proxy`.
+
+For logs delivered to an S3 bucket, create the table that
+[Querying access logs for requests by using Amazon Athena](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-s3-access-logs-to-identify-requests.html)
+defines. In its `input.regex`, change the referrer group from `([^ ]*)` to `(\"[^\"]*\"|-)`,
+so the table can read the proxy's `Referer`, which contains spaces. The column is `referrer` and
+keeps its quotes, so match it with a leading `%`:
+
+```sql
+SELECT COUNT(*) AS rows_read, COUNT(bucket_name) AS rows_parsed, COUNT_IF(referrer LIKE '%Hybrid Cache for Amazon S3/%') AS via_proxy FROM <database>.<table>
 ```
 
 ### Request body size and streaming writes
@@ -281,7 +352,7 @@ server:
 
 **Certificate generation.** See [Generating a self-signed certificate](GETTING_STARTED.md#generating-a-self-signed-certificate) for the `openssl` commands and the subject alternative names to include.
 
-**Certificate verification.** Only the AWS CRT transfer client verifies the proxy's certificate; botocore-based clients (`aws s3api`, `aws s3` with the classic transfer client, boto3) encrypt the hop without verifying it. See [Configuring clients to trust the certificate](GETTING_STARTED.md#configuring-clients-to-trust-the-certificate).
+**Certificate verification.** Every SDK and data library measured, except the botocore-based ones, verifies the proxy's certificate; botocore-based clients (`aws s3api`, `aws s3` with the classic transfer client, boto3) encrypt the hop without verifying it, as does the HeadObject request `aws s3` sends before a CRT download. See [Configuring clients to trust the certificate](GETTING_STARTED.md#configuring-clients-to-trust-the-certificate).
 
 ## Cache configuration
 
@@ -1110,7 +1181,7 @@ connection_pool:
 | `connection_timeout` | `Duration` | `10s` | One deadline over the whole connect for a write: every TCP attempt, every TLS handshake and the pauses between retries. It also bounds each [recovery probe](CONNECTION_POOLING.md#3a-recovery-probing) |
 | `upstream_write_idle_timeout` | `Duration` | `120s` | How long the origin may go without moving a byte while the proxy sends a write's request, waits for the response head and reads the response. Startup rejects `0s` |
 
-Any byte written or read restarts the idle timer, so a transfer that keeps moving is never cut off and an upload has no overall time limit. The timer never runs while the proxy waits for the client's next body bytes, and over TLS it sees progress only when a whole TLS record moves. When either bound expires, the proxy answers `504 Gateway Timeout`; [Writes the origin stops answering](ERROR_HANDLING.md#10-writes-the-origin-stops-answering) describes what happens to the cached copy. The keepalive fields and `tcp_recv_buffer_size` under [TCP socket options](#tcp-socket-options) apply to write connections too.
+Any byte written or read restarts the idle timer, so a transfer that keeps moving is never cut off and an upload has no overall time limit. The timer never runs while the proxy waits for the client's next body bytes or for the client to read more of the response, and over TLS it sees progress only when a whole TLS record moves. When either bound expires, the proxy answers `504 Gateway Timeout`, or aborts the connection if it has already passed S3's `200` to the client. [Writes the origin stops answering](ERROR_HANDLING.md#10-writes-the-origin-stops-answering) describes both, and what happens to the cached copy. The keepalive fields and `tcp_recv_buffer_size` under [TCP socket options](#tcp-socket-options) apply to write connections too.
 
 ### Hedged requests governor
 
@@ -1160,7 +1231,7 @@ connection issues).
 
 ## DNS server configuration
 
-By default the proxy resolves origin hostnames through the Google and Cloudflare public resolvers and never reads `/etc/hosts`. Their addresses are `8.8.8.8`, `8.8.4.4`, `2001:4860:4860::8888` and `2001:4860:4860::8844` for Google, and `1.1.1.1`, `1.0.0.1`, `2606:4700:4700::1111` and `2606:4700:4700::1001` for Cloudflare. `connection_pool.dns_servers` replaces them for upstream requests through the connection pool. The HTTPS passthrough on port 443, CONNECT tunnels through the TLS proxy listener, and destination-policy lookups on the HTTP forwarding path always use the public resolvers.
+By default the proxy resolves origin hostnames through the Google and Cloudflare public resolvers and never reads `/etc/hosts`. Their addresses are `8.8.8.8`, `8.8.4.4`, `2001:4860:4860::8888` and `2001:4860:4860::8844` for Google, and `1.1.1.1`, `1.0.0.1`, `2606:4700:4700::1111` and `2606:4700:4700::1001` for Cloudflare. `connection_pool.dns_servers` replaces them for every upstream lookup: requests through the connection pool, the HTTPS passthrough on port 443, `CONNECT` tunnels through the TLS proxy listener, and destination-policy lookups on the HTTP forwarding path. A hostname listed in `endpoint_overrides` is answered from that list and never reaches DNS. OTLP metrics export resolves its collector through the system resolver.
 
 The proxy ignores `/etc/hosts` because a hosts file or DNS zone may point S3's hostnames at the proxy itself. For the same reason, `dns_servers` must not name a resolver that answers S3's hostnames with the proxy's address, which would create a loop.
 
@@ -1179,7 +1250,7 @@ connection_pool:
   dns_servers: ["2001:4860:4860::8888", "2001:4860:4860::8844", "2606:4700:4700::1111", "2606:4700:4700::1001"]
 ```
 
-The HTTPS passthrough, `CONNECT` tunnels and destination-policy lookups still use all eight addresses, so on such a host only the IPv6 servers can answer them.
+The HTTPS passthrough, `CONNECT` tunnels and destination-policy lookups ask the same four servers.
 
 ### Address families
 
@@ -1258,11 +1329,10 @@ It does not decide the TLS server name or which distributor a failure removes th
 follow the hostname the request itself targeted. Failure counts and the excluded state belong to the
 address, so every hostname sharing it sees an exclusion, and the recovery probe restores it.
 
-**TLS version**: a host matched by `endpoint_overrides` negotiates TLS 1.2 only, because
-interface endpoints do not support 1.3. Every other host negotiates TLS 1.2 or 1.3.
+**TLS version**: a host matched by `endpoint_overrides` offers TLS 1.2 and 1.3, like every other host, and negotiates 1.3 where the server supports it. An endpoint that only supports 1.2, such as a Multi-Region Access Point endpoint, negotiates 1.2. Set `connection_pool.endpoint_overrides_tls12_only: true` to offer these hosts TLS 1.2 only (default `false`).
 
 **Scope**: overrides apply to both the HTTP caching path and the HTTPS passthrough handler
-on port 443. `dns_servers` does not cover the passthrough handler.
+on port 443, and `dns_servers` covers both.
 
 **Health exclusion**: an ENI IP that health tracking excludes, from an exact or a suffix
 entry, returns to round-robin only when a recovery probe to it succeeds. See
@@ -1279,7 +1349,7 @@ connection_pool:
   dns_servers: ["10.0.1.50", "10.0.2.50"]  # Route 53 Resolver inbound endpoint IPs
 ```
 
-Use this for proxies on premises only, with private DNS enabled on the interface endpoint. It does not apply to HTTPS passthrough, which always uses the public resolvers.
+Use this for proxies on premises only, with private DNS enabled on the interface endpoint. HTTPS passthrough and `CONNECT` tunnels use the same servers, so an S3 name that resolves to the interface endpoint's private addresses there is refused unless you list those addresses in `endpoint_overrides`.
 
 ### Verifying the route
 
@@ -1368,7 +1438,7 @@ In either mode the proxy resolves the upstream hostname with its own configured 
 
 ### Relationship to `endpoint_overrides`
 
-`upstream_overrides` (how to connect: scheme and validation) is independent of `endpoint_overrides` (what IP a hostname resolves to, plus its TLS-1.2 lock). Reach a store on a non-default transport with `upstream_overrides` alone. Using an IP-literal key keeps the TLS-1.2 lock off, since that lock applies only to hosts listed in `endpoint_overrides`. The two combine only when you must address a store by a hostname the proxy's own DNS cannot resolve, such as a private name needed for TLS SNI or certificate matching. Then `endpoint_overrides` pins the IP and `upstream_overrides` sets the port and transport. Note that any host in `endpoint_overrides` is TLS-1.2-locked, so a validated-TLS upstream override on such a host negotiates TLS 1.2.
+`upstream_overrides` (how to connect: scheme and validation) is independent of `endpoint_overrides` (what IP a hostname resolves to). Reach a store on a non-default transport with `upstream_overrides` alone. The two combine only when you must address a store by a hostname the proxy's own DNS cannot resolve, such as a private name needed for TLS SNI or certificate matching. Then `endpoint_overrides` pins the IP and `upstream_overrides` sets the port and transport.
 
 ### Chaining to another proxy
 
@@ -1479,7 +1549,7 @@ logging:
   access_log_buffer_size: 1000          # default
 ```
 
-The proxy writes access logs in the [S3 server access log format](https://docs.aws.amazon.com/AmazonS3/latest/userguide/LogFormat.html), so tools and Athena queries written for S3's own logs read them unchanged; [Access log format](ACCESS_LOG_FORMAT.md) describes each field. `access_log_mode: all` logs every request. `cached_only` logs only the requests served from the cache, which never reach S3 and so are missing from S3's own access logs; use it when S3 server access logging is on, to avoid logging cache misses twice. `log_level` sets the detail of the application log, from `error` to `trace`; `info` is the recommended level.
+The proxy writes access logs in a format based on the [S3 server access log format](https://docs.aws.amazon.com/AmazonS3/latest/userguide/LogFormat.html); [Access log format](ACCESS_LOG_FORMAT.md) describes each field and where the two differ. `access_log_mode: all` logs every request. `cached_only` logs only the requests served from the cache, which never reach S3 and so are missing from S3's own access logs; use it when S3 server access logging is on, to avoid logging cache misses twice. `log_level` sets the detail of the application log, from `error` to `trace`; `info` is the recommended level.
 
 Access logs go to `{access_log_dir}/YYYY/MM/DD/{YYYY-MM-DD-HH-MM-SS}-{hostname}`, a new file every `access_log_file_rotation_interval`. Application logs go to `{app_log_dir}/{hostname}/s3-proxy.log.{date}`.
 

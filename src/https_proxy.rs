@@ -3,6 +3,7 @@
 //! Handles HTTPS connections using TCP passthrough mode:
 //! - TCP passthrough: Direct TCP tunneling without TLS termination
 
+use crate::accept_policy::ConnectionLimiter;
 use crate::connection_pool::EndpointOverrides;
 use crate::destination_policy::{DestinationPolicy, OwnAddresses};
 use crate::{config::Config, tcp_proxy::TcpProxy, Result};
@@ -16,8 +17,12 @@ pub struct HttpsProxy {
     listen_addr: SocketAddr,
     overrides: EndpointOverrides,
     destination_policy: Arc<DestinationPolicy>,
+    dns_servers: Vec<String>,
     dns_ip_strategy: crate::config::DnsIpStrategy,
     own_addresses: Arc<OwnAddresses>,
+    /// Built from `config`; `main` replaces it with the HTTP proxy's so the data-plane
+    /// listeners share one cap.
+    connection_limiter: Arc<ConnectionLimiter>,
 }
 impl HttpsProxy {
     /// Create a new HTTPS proxy instance
@@ -41,16 +46,17 @@ impl HttpsProxy {
             .as_ref()
             .and_then(|tls| tls.connect_allowlist.clone());
 
-        let destination_policy = Arc::new(DestinationPolicy::new(
-            443,
-            connect_allowlist,
-            endpoint_override_ips,
-        ));
+        let destination_policy = Arc::new(
+            DestinationPolicy::new(443, connect_allowlist, endpoint_override_ips)
+                .with_endpoint_overrides(overrides.clone()),
+        );
 
         Self {
             listen_addr,
+            connection_limiter: Arc::new(ConnectionLimiter::from_config(&config.server)),
             overrides,
             destination_policy,
+            dns_servers: config.connection_pool.dns_servers.clone(),
             dns_ip_strategy: config.connection_pool.dns_ip_strategy,
             own_addresses: Arc::new(OwnAddresses::new(
                 config
@@ -61,6 +67,12 @@ impl HttpsProxy {
                     .unwrap_or_default(),
             )),
         }
+    }
+    /// Count the passthrough's connections against `limiter`, the one the other data-plane
+    /// listeners use.
+    pub fn with_connection_limiter(mut self, limiter: Arc<ConnectionLimiter>) -> Self {
+        self.connection_limiter = limiter;
+        self
     }
     /// Start the HTTPS proxy server in TCP passthrough mode
     pub async fn start(&self, shutdown_signal: crate::shutdown::ShutdownSignal) -> Result<()> {
@@ -73,8 +85,10 @@ impl HttpsProxy {
             self.overrides.clone(),
             self.destination_policy.clone(),
             self.dns_ip_strategy,
+            &self.dns_servers,
             Arc::clone(&self.own_addresses),
-        );
+        )
+        .with_connection_limiter(Arc::clone(&self.connection_limiter));
         tcp_proxy.start(shutdown_signal).await
     }
 }

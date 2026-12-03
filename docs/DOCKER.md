@@ -338,9 +338,9 @@ The key must be readable by UID 65532. Mount the certificate and key at run time
 copying them into the image: a `COPY` puts the private key in every layer of every tag you push,
 including in any registry.
 
-Only the AWS CRT transfer client verifies the proxy's certificate; botocore-based clients
-(`aws s3api`, `aws s3` with the classic transfer client, boto3) encrypt the hop without
-verifying it. See [Configuring clients to trust the certificate](GETTING_STARTED.md#configuring-clients-to-trust-the-certificate),
+Every SDK and data library measured, except the botocore-based ones, verifies the proxy's certificate; botocore-based
+clients (`aws s3api`, `aws s3` with the classic transfer client, boto3) encrypt the hop without
+verifying it, as does the HeadObject request `aws s3` sends before a CRT download. See [Configuring clients to trust the certificate](GETTING_STARTED.md#configuring-clients-to-trust-the-certificate),
 and [TLS proxy listener configuration](GETTING_STARTED.md#tls-proxy-listener-configuration) for
 creating the certificate.
 

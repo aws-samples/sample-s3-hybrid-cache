@@ -45,7 +45,9 @@ const SCHEMA: u32 = 1;
 /// # The decomposition is an identity, not two adjacent gauges
 ///
 /// ```text
-///   shortfall_bytes  ==  unevictable_in_progress_bytes  +  unexplained_shortfall_bytes
+///   shortfall_bytes  ==  unevictable_in_progress_bytes
+///                     +  protected_by_admission_window_bytes
+///                     +  unexplained_shortfall_bytes
 /// ```
 ///
 /// That is what "a named component of `shortfall_bytes`" means here, and it is asserted
@@ -88,6 +90,16 @@ pub struct EvictionPassResult {
     /// not. `None` when the in-progress component is unreadable, because a residual
     /// computed against an unknown term is not a residual.
     pub unexplained_shortfall_bytes: Option<u64>,
+    /// **The named component of `shortfall_bytes`** the read tier's 60-second admission window
+    /// protected: the bytes of the candidates the pass's selection reached and skipped because
+    /// they were filled less than 60 seconds before it (`NowHot`), clamped to the shortfall left
+    /// after `unevictable_in_progress_bytes`. They become evictable once the window passes.
+    ///
+    /// `None` when the in-progress component is unreadable, as `unexplained_shortfall_bytes` is,
+    /// and in a document from a build without the field. No schema change: a build without the
+    /// field ignores it when it reads a document that has it.
+    #[serde(default)]
+    pub protected_by_admission_window_bytes: Option<u64>,
     /// Whether the pass reached its target.
     pub reached_target: bool,
     /// Ranges evicted, for context on whether the pass did any work at all.
@@ -220,6 +232,7 @@ impl EvictionPassResult {
         let unevictable_in_progress_bytes = in_progress_part_bytes.map(|p| p.min(shortfall_bytes));
         let unexplained_shortfall_bytes =
             unevictable_in_progress_bytes.map(|c| shortfall_bytes.saturating_sub(c));
+        let protected_by_admission_window_bytes = unevictable_in_progress_bytes.map(|_| 0);
         Self {
             schema: SCHEMA,
             instance_id,
@@ -232,11 +245,26 @@ impl EvictionPassResult {
             shortfall_bytes,
             unevictable_in_progress_bytes,
             unexplained_shortfall_bytes,
+            protected_by_admission_window_bytes,
             reached_target: shortfall_bytes == 0,
             ranges_evicted,
             duration_ms: active_duration.map(|d| d.as_millis() as u64),
             mode: EvictionMode::Legacy,
         }
+    }
+
+    /// Move `admission_window_bytes`, the bytes the pass's selection skipped as inside the
+    /// admission window, out of `unexplained_shortfall_bytes` into
+    /// [`Self::protected_by_admission_window_bytes`], clamped to what the residual holds. Nothing
+    /// changes when the in-progress component is unreadable.
+    pub fn with_admission_window_bytes(mut self, admission_window_bytes: u64) -> Self {
+        if let Some(in_progress) = self.unevictable_in_progress_bytes {
+            let rest = self.shortfall_bytes.saturating_sub(in_progress);
+            let protected = admission_window_bytes.min(rest);
+            self.protected_by_admission_window_bytes = Some(protected);
+            self.unexplained_shortfall_bytes = Some(rest - protected);
+        }
+        self
     }
 
     /// `{cache_dir}/metadata/_shard_state/eviction_last_result.json`.
@@ -346,12 +374,14 @@ impl EvictionPassResult {
     pub fn summary(&self) -> String {
         format!(
             "bytes_requested={} bytes_freed={} shortfall_bytes={} \
-             unevictable_in_progress_bytes={} unexplained_shortfall_bytes={} \
-             reached_target={} ranges_evicted={} duration_ms={}",
+             unevictable_in_progress_bytes={} protected_by_admission_window_bytes={} \
+             unexplained_shortfall_bytes={} reached_target={} ranges_evicted={} duration_ms={}",
             self.bytes_requested,
             self.bytes_freed,
             self.shortfall_bytes,
             self.unevictable_in_progress_bytes
+                .map_or_else(|| "UNREADABLE".to_string(), |v| v.to_string()),
+            self.protected_by_admission_window_bytes
                 .map_or_else(|| "UNREADABLE".to_string(), |v| v.to_string()),
             self.unexplained_shortfall_bytes
                 .map_or_else(|| "UNREADABLE".to_string(), |v| v.to_string()),
@@ -667,6 +697,76 @@ mod tests {
     /// re-derived from `min(P, shortfall)` — a re-derivation would just restate the
     /// implementation and pass against any version of it. The `(100, 0, Some(40))` row is
     /// the one that discriminates: only a real split gives `40 / 60`.
+    /// The admission-window component takes the window's bytes out of the residual, clamped to
+    /// the residual, so `in_progress + protected + unexplained == shortfall` in every row.
+    ///
+    /// Red side (lever: `with_admission_window_bytes` a no-op): every row with window bytes kept
+    /// them in the residual and named none.
+    #[test]
+    fn the_admission_window_component_is_a_share_of_the_shortfall() {
+        // (requested, freed, P, window bytes, expected (in progress, protected, unexplained))
+        let cases = [
+            (100u64, 0u64, Some(40u64), 30u64, (40u64, 30u64, 30u64)),
+            (100, 0, Some(0), 100, (0, 100, 0)),
+            (100, 0, Some(40), 500, (40, 60, 0)),
+            (100, 0, Some(0), 0, (0, 0, 100)),
+            (100, 100, Some(0), 70, (0, 0, 0)),
+        ];
+        for (requested, freed, p, window, want) in cases {
+            let r = EvictionPassResult::new("host:1".into(), requested, freed, 3, p, None)
+                .with_admission_window_bytes(window);
+            let got = (
+                r.unevictable_in_progress_bytes.unwrap(),
+                r.protected_by_admission_window_bytes.unwrap(),
+                r.unexplained_shortfall_bytes.unwrap(),
+            );
+            assert_eq!(
+                got, want,
+                "wrong split for requested={requested} freed={freed} p={p:?} window={window}"
+            );
+            assert_eq!(got.0 + got.1 + got.2, r.shortfall_bytes, "not an identity");
+        }
+        let unreadable = EvictionPassResult::new("host:1".into(), 100, 0, 0, None, None)
+            .with_admission_window_bytes(50);
+        assert_eq!(
+            (
+                unreadable.protected_by_admission_window_bytes,
+                unreadable.unexplained_shortfall_bytes
+            ),
+            (None, None),
+            "an unreadable in-progress component leaves both terms unknown"
+        );
+    }
+
+    /// No schema change, in both directions: a document written before the field reads as
+    /// `None` for it, and one written with it, read by a type without it (here, a field this
+    /// build does not know, which is what 3.0.7's reader sees), still reads and keeps `schema`.
+    #[test]
+    fn the_admission_window_field_needs_no_schema_change() {
+        let dir = TempDir::new().unwrap();
+        let path = EvictionPassResult::path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut old: serde_json::Value = serde_json::to_value(
+            EvictionPassResult::new("h:1".into(), 100, 0, 0, Some(0), None)
+                .with_admission_window_bytes(60),
+        )
+        .unwrap();
+        old.as_object_mut()
+            .unwrap()
+            .remove("protected_by_admission_window_bytes");
+        std::fs::write(&path, old.to_string()).unwrap();
+        let read = EvictionPassResult::load(dir.path()).expect("a document without the field");
+        assert_eq!(read.protected_by_admission_window_bytes, None);
+        let mut newer = old.clone();
+        newer
+            .as_object_mut()
+            .unwrap()
+            .insert("a_field_from_a_later_build".into(), serde_json::json!(7));
+        std::fs::write(&path, newer.to_string()).unwrap();
+        let read = EvictionPassResult::load(dir.path()).expect("a document with an unknown field");
+        assert_eq!(read.schema, SCHEMA);
+    }
+
     #[test]
     fn the_shortfall_decomposition_is_an_identity() {
         // (requested, freed, P, expected component, expected residual)
@@ -996,5 +1096,116 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, br#"{"schema":99}"#).unwrap();
         assert!(WriteCacheCountPassResult::load(tmp.path()).is_none());
+    }
+}
+
+/// `eviction_last_result.json` under the corruption sweeps in
+/// `crate::cache_types::json_document_corruption`.
+///
+/// Any proxy may write the document and every proxy reads it, both for `/metrics` and, through
+/// [`PassEvidence`], for the next pass's exhausted-shortfall and demand-backoff decisions. The
+/// predicate is [`EvictionPassResult::load_with_evidence`]. `schema` is guarded: a document whose
+/// schema number changed must be ignored, never read under the current layout.
+#[cfg(test)]
+mod document_corruption {
+    use super::*;
+    use crate::cache_types::json_document_corruption::*;
+    use quickcheck::{QuickCheck, TestResult};
+
+    /// Install `bytes` as the document and read it back through `load_with_evidence`.
+    fn reader(dir: &Path) -> impl Fn(&[u8]) -> Option<serde_json::Value> + '_ {
+        move |bytes: &[u8]| {
+            let path = EvictionPassResult::path(dir);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("create the directory");
+            std::fs::write(&path, bytes).expect("write the document");
+            let (result, evidence) = EvictionPassResult::load_with_evidence(dir)?;
+            Some(
+                serde_json::to_value(EvictionResultFile {
+                    result,
+                    exhausted_shortfall_bytes: evidence.exhausted_shortfall_bytes,
+                    demand_backoff_streak: evidence.demand_backoff_streak,
+                })
+                .expect("serialize"),
+            )
+        }
+    }
+
+    /// An authored pass with a shortfall, both evidence fields set, written the way
+    /// `install_with_evidence` writes it.
+    fn document() -> Vec<u8> {
+        let mut result = EvictionPassResult::authored(
+            "proxy-a:4242".to_string(),
+            10_000_000,
+            6_000_000,
+            321,
+            Some(1_500_000),
+            Some(Duration::from_millis(78_800)),
+        );
+        result.completed_at = 1_790_000_000;
+        serde_json::to_string_pretty(&EvictionResultFile {
+            result,
+            exhausted_shortfall_bytes: Some(2_500_000),
+            demand_backoff_streak: Some(3),
+        })
+        .expect("serialize")
+        .into_bytes()
+    }
+
+    #[test]
+    fn every_truncation_of_the_eviction_result_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_every_truncation_refused(&document(), reader(dir.path()));
+    }
+
+    #[test]
+    fn every_single_bit_flip_of_the_eviction_result_is_refused_or_confined() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tally = assert_every_bit_flip_confined(&document(), reader(dir.path()), &["schema"]);
+        eprintln!("bit-flip tally: {tally:?}");
+        assert_eq!(
+            tally.flips,
+            tally.refused + tally.value_changed + tally.key_absent
+        );
+    }
+
+    /// The fields the document cannot be read without.
+    const REQUIRED: &[&str] = &[
+        "/bytes_freed",
+        "/bytes_requested",
+        "/completed_at",
+        "/instance_id",
+        "/ranges_evicted",
+        "/reached_target",
+        "/schema",
+        "/shortfall_bytes",
+    ];
+
+    #[test]
+    fn an_eviction_result_missing_a_required_field_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            required_key_paths(&document(), reader(dir.path())),
+            REQUIRED
+        );
+    }
+
+    #[test]
+    fn arbitrary_bytes_and_edited_eviction_results_never_panic_the_reader() {
+        fn arbitrary(bytes: Vec<u8>) -> TestResult {
+            let dir = tempfile::tempdir().expect("tempdir");
+            read_without_panicking(&bytes, &reader(dir.path()));
+            TestResult::passed()
+        }
+        fn edits(edits: Vec<(u16, u8, u8)>) -> TestResult {
+            let dir = tempfile::tempdir().expect("tempdir");
+            read_without_panicking(&edited(&document(), &edits), &reader(dir.path()));
+            TestResult::passed()
+        }
+        QuickCheck::new()
+            .tests(1000)
+            .quickcheck(arbitrary as fn(Vec<u8>) -> TestResult);
+        QuickCheck::new()
+            .tests(1000)
+            .quickcheck(edits as fn(Vec<(u16, u8, u8)>) -> TestResult);
     }
 }

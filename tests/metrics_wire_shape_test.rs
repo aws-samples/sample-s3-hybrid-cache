@@ -150,6 +150,7 @@ fn populated_metrics() -> SystemMetrics {
             capacity_guard: s3_proxy::capacity_guard::CapacityGuardGauges::default(),
             read_fills_declined_max_cache_size_total: 7,
             eviction_demand_passes_total: 9,
+            eviction_lock_not_taken_passes_total: 14,
             eviction_demand_refusals_over_cap_total: 10,
             eviction_demand_dedup_skips_total: 11,
             eviction_demand_backoff_skips_total: 13,
@@ -268,6 +269,8 @@ fn populated_metrics() -> SystemMetrics {
             bytes_served_from_cache: 0,
             read_cache_disabled_invalidations_total: 0,
             ttl_revalidations_total: 0,
+            ttl_revalidations_304_total: 0,
+            ttl_revalidations_200_total: 0,
         }),
         compression: None,
         connection_pool: None,
@@ -426,6 +429,7 @@ fn populated_metrics() -> SystemMetrics {
             age_secs: Some(12),
             interval_secs: 60,
         },
+        connection_limits: Default::default(),
     }
 }
 

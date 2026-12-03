@@ -39,6 +39,31 @@ pub struct CacheInitializationCoordinator {
     config: CacheConfig,
 }
 
+/// How long `initialize_with_locking` waits for another instance's initialization to release
+/// the lock before it runs without it.
+///
+/// Since 3.0.5 a holder's run does no `.meta` walk, so it takes a few round trips per
+/// directory, but the holders of a fleet that starts together queue behind one another: 32
+/// proxies at a few seconds each is about 100 s. The previous bound, six attempts over 3.1 s,
+/// made contention at that size fall back to an unlocked run and log an error (89 times in
+/// the 3.0.5 fleet-size runs). The bound only matters if a holder is wedged.
+const INITIALIZATION_LOCK_WAIT_BOUND: Duration = Duration::from_secs(120);
+/// The longest pause between two attempts while waiting for the initialization lock.
+const INITIALIZATION_LOCK_POLL_CAP: Duration = Duration::from_secs(2);
+/// Why one attempt at the initialization lock failed.
+enum LockAttemptError {
+    /// Another instance holds the lock.
+    Contended,
+    /// The lock file could not be opened or locked.
+    Failed(ProxyError),
+}
+/// Why waiting for the initialization lock ended without it.
+enum InitializationLockWaitError {
+    /// Another instance still held the lock after the bound (the time waited).
+    TimedOut(Duration),
+    /// A lock-file error; waiting cannot fix it.
+    LockFile(ProxyError),
+}
 impl CacheInitializationCoordinator {
     /// Create a new cache initialization coordinator
     pub fn new(cache_dir: PathBuf, write_cache_enabled: bool, config: CacheConfig) -> Self {
@@ -319,7 +344,8 @@ impl CacheInitializationCoordinator {
         }
 
         // Check write permissions on cache directory with enhanced error messages
-        let test_file = self.cache_dir.join(".permission_test");
+        crate::permissions::remove_stale_probes(&self.cache_dir);
+        let test_file = self.cache_dir.join(crate::permissions::unique_probe_name());
         match std::fs::write(&test_file, b"test") {
             Ok(_) => {
                 // Clean up test file
@@ -393,7 +419,8 @@ impl CacheInitializationCoordinator {
             }
 
             // Check write permissions on each subdirectory with error recovery
-            let test_file = subdir_path.join(".permission_test");
+            crate::permissions::remove_stale_probes(&subdir_path);
+            let test_file = subdir_path.join(crate::permissions::unique_probe_name());
             match std::fs::write(&test_file, b"test") {
                 Ok(_) => {
                     // Clean up test file
@@ -661,8 +688,10 @@ impl CacheInitializationCoordinator {
     }
 
     /// Whether `metadata/` holds anything but this cache's own `_`-prefixed state directories
-    /// (`_journals`, `_shard_state`, `_write_ledger`). One directory listing: S3 bucket names
-    /// cannot start with `_`, so any other entry is a bucket's data.
+    /// (`_journals`, `_shard_state`, `_write_ledger`) and write probes
+    /// ([`crate::permissions::PROBE_PREFIX`]) a killed process left. One directory listing: the
+    /// proxy refuses to cache a bucket whose name starts with `_` or `.`
+    /// (`validate_bucket_segment`), so any other entry is a bucket's data.
     ///
     /// `Ok(false)` only when `metadata/` is absent (NotFound) or was listed to the end with no
     /// such entry. Any other error, opening the directory or mid-listing, is `Err`: an
@@ -674,7 +703,9 @@ impl CacheInitializationCoordinator {
             Err(e) => return Err(e),
         };
         while let Some(entry) = entries.next_entry().await? {
-            if !entry.file_name().to_string_lossy().starts_with('_') {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with('_') && !name.starts_with(crate::permissions::PROBE_PREFIX) {
                 return Ok(true);
             }
         }
@@ -750,89 +781,17 @@ impl CacheInitializationCoordinator {
     /// - Requirement 10.5: Recover from failed/incomplete validation
     async fn perform_validation_recovery_if_needed(&self) -> Result<()> {
         let validation_file = self.cache_dir.join("size_tracking").join("validation.json");
-        let validation_lock = self.cache_dir.join("size_tracking").join("validation.lock");
 
-        // Remove the validation lock file ONLY if no instance currently holds the lock.
+        // `size_tracking/validation.lock` is never removed here.
         //
-        // # The liveness signal is the lock itself, never the mtime
-        //
-        // This used to remove `validation.lock` whenever its mtime was more than an hour old,
-        // with no check on whether a validation pass was running. Two facts make that unsafe,
-        // and the second is what turns it from useless into harmful:
-        //
-        //  - **The mtime never advances.** `try_acquire_validation_lock` opens the file with
-        //    `.create(true).write(true).truncate(false)` and then only `flock`s it; nothing ever
-        //    writes a byte, sets the mtime, or syncs it. So the mtime is fixed at the instant the
-        //    inode was first created — possibly weeks before any given pass — and `age > 1 hour`
-        //    was satisfied on essentially every start, regardless of what any instance was doing.
-        //  - **`flock` binds to the open file description, not to the path.** Removing the path
-        //    does not release a held lock: the holder keeps it, while the next instance to open
-        //    the recreated path gets a *different inode* and therefore an *independent* lock. So
-        //    the removal did not recover a stuck lock — it manufactured concurrent validation.
-        //
-        // Concurrent validation is not a cosmetic problem. The validation install was then an
-        // absolute install of `total_size`, `write_cache_size` and `cached_objects` that took no
-        // lock of its own and also deleted every delta file and reset the accumulator, so two
-        // overlapping passes discarded each other's post-scan deltas. The install is relative
-        // now, but a rolling pass's *extrapolated* figures can still land on top of a full
-        // pass's census. This `flock` is the only thing serialising them.
-        //
-        // # There is no such thing as a stale `flock`, which is why the removal recovers nothing
-        //
-        // The kernel drops an `flock` when the holding descriptor closes, including on process
-        // death — so a crashed instance leaves no lock behind (on NFS, after at most the
-        // server's lease). A *wedged* instance still holds a live lock, and removing its path
-        // would not take the lock away from it; it would only let a second instance acquire an
-        // independent one, which is the outcome above. Either way, removal is not the remedy.
-        //
-        // What is left for this code to do is bounded housekeeping: drop the file when it is
-        // provably unheld, so a deployment does not accumulate a sentinel whose mtime misleads
-        // the next reader. Acquiring the lock IS the proof, so that is what is required. On
-        // contention the file is left exactly as it is.
-        if validation_lock.exists() {
-            match std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(&validation_lock)
-            {
-                Ok(probe) => {
-                    if fs4::FileExt::try_lock(&probe).is_ok() {
-                        // Nobody holds it. Remove while still holding, so an instance that
-                        // opens the path between the unlink and the unlock contends with us
-                        // rather than acquiring a second, independent lock.
-                        info!(
-                            "Cache initialization: removing an unheld validation lock file at {:?}",
-                            validation_lock
-                        );
-                        if let Err(e) = tokio::fs::remove_file(&validation_lock).await {
-                            debug!(
-                                "Cache initialization: could not remove the unheld validation \
-                                 lock at {:?}: {}. Harmless — it is a zero-byte sentinel.",
-                                validation_lock, e
-                            );
-                        }
-                        let _ = fs4::FileExt::unlock(&probe);
-                    } else {
-                        // A live holder. This is the case the old mtime test could not see, and
-                        // the one where removal would have created a second concurrent pass.
-                        info!(
-                            "Cache initialization: another instance holds the validation lock; \
-                             leaving it in place. A held lock is never stale — the kernel \
-                             releases it if that instance dies."
-                        );
-                    }
-                }
-                Err(e) => {
-                    debug!(
-                        "Cache initialization: could not open the validation lock at {:?} to test \
-                         whether it is held: {}. Leaving it alone.",
-                        validation_lock, e
-                    );
-                }
-            }
-        }
-
+        // The file is a zero-byte sentinel and the lock on it is an `flock`, which binds to the
+        // open file description, not to the path. Unlinking the path (even while holding the
+        // lock) does not release anyone else's lock, and it lets the next opener create a new
+        // inode with an independent lock. An opener that had already opened the old inode can
+        // lock it after the unlock and then unlink the path a third process has just created
+        // and locked, so two validation passes run at once and a rolling pass's extrapolated
+        // figures can land on a full pass's census. The init lock does not close that window,
+        // because running validators take no init lock. Keeping the sentinel costs nothing.
         // Check for failed/incomplete validation
         if validation_file.exists() {
             if let Ok(content) = tokio::fs::read_to_string(&validation_file).await {
@@ -1082,20 +1041,43 @@ impl CacheInitializationCoordinator {
 
     /// Try to acquire lock once (internal helper)
     async fn try_acquire_lock_once(&self, lock_path: &PathBuf) -> Result<InitializationLock> {
+        self.try_lock_classified(lock_path)
+            .map_err(|attempt| match attempt {
+                LockAttemptError::Contended => ProxyError::CacheError(format!(
+                    "Failed to acquire initialization lock: {}",
+                    fs4::TryLockError::WouldBlock
+                )),
+                LockAttemptError::Failed(e) => e,
+            })
+    }
+    /// One non-blocking attempt at the initialization lock, telling another holder
+    /// (`Contended`) apart from a lock-file error (`Failed`).
+    fn try_lock_classified(
+        &self,
+        lock_path: &PathBuf,
+    ) -> std::result::Result<InitializationLock, LockAttemptError> {
         let lock_file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(false)
             .open(lock_path)
             .map_err(|e| {
-                ProxyError::CacheError(format!("Failed to open initialization lock file: {}", e))
+                LockAttemptError::Failed(ProxyError::CacheError(format!(
+                    "Failed to open initialization lock file: {}",
+                    e
+                )))
             })?;
-
         // Try to acquire exclusive lock (non-blocking)
-        fs4::FileExt::try_lock(&lock_file).map_err(|e| {
-            ProxyError::CacheError(format!("Failed to acquire initialization lock: {}", e))
-        })?;
-
+        match fs4::FileExt::try_lock(&lock_file) {
+            Ok(()) => {}
+            Err(fs4::TryLockError::WouldBlock) => return Err(LockAttemptError::Contended),
+            Err(e) => {
+                return Err(LockAttemptError::Failed(ProxyError::CacheError(format!(
+                    "Failed to acquire initialization lock: {}",
+                    e
+                ))))
+            }
+        }
         debug!(
             "Cache initialization: Acquired initialization lock at {:?}",
             lock_path
@@ -1104,6 +1086,61 @@ impl CacheInitializationCoordinator {
             file: lock_file,
             path: lock_path.clone(),
         })
+    }
+    /// Wait for the initialization lock while another instance holds it.
+    ///
+    /// Contention is retried with a backoff capped at [`INITIALIZATION_LOCK_POLL_CAP`] until
+    /// `bound` has passed, then reported as [`InitializationLockWaitError::TimedOut`]. A
+    /// lock-file error (no `flock` on this filesystem, an unwritable `locks/`) is reported at
+    /// once as [`InitializationLockWaitError::LockFile`], since waiting cannot fix it.
+    async fn wait_for_initialization_lock(
+        &self,
+        bound: Duration,
+    ) -> std::result::Result<InitializationLock, InitializationLockWaitError> {
+        let lock_path = self.cache_dir.join("locks").join("initialization.lock");
+        if let Some(parent) = lock_path.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                InitializationLockWaitError::LockFile(ProxyError::CacheError(format!(
+                    "Failed to create initialization lock directory: {}",
+                    e
+                )))
+            })?;
+        }
+        let started = Instant::now();
+        let mut backoff = Duration::from_millis(100);
+        let mut announced = false;
+        loop {
+            match self.try_lock_classified(&lock_path) {
+                Ok(lock) => {
+                    if announced {
+                        info!(
+                            "Cache initialization: Acquired initialization lock after waiting {:?}",
+                            started.elapsed()
+                        );
+                    }
+                    return Ok(lock);
+                }
+                Err(LockAttemptError::Failed(e)) => {
+                    return Err(InitializationLockWaitError::LockFile(e))
+                }
+                Err(LockAttemptError::Contended) => {
+                    let waited = started.elapsed();
+                    if waited >= bound {
+                        return Err(InitializationLockWaitError::TimedOut(waited));
+                    }
+                    if !announced {
+                        announced = true;
+                        info!(
+                            "Cache initialization: another instance holds the initialization \
+                             lock; waiting up to {:?} for it",
+                            bound
+                        );
+                    }
+                    tokio::time::sleep(backoff.min(bound - waited)).await;
+                    backoff = (backoff * 2).min(INITIALIZATION_LOCK_POLL_CAP);
+                }
+            }
+        }
     }
 
     /// Coordinate full cache initialization process with distributed locking
@@ -1120,17 +1157,41 @@ impl CacheInitializationCoordinator {
         write_cache_manager: Option<&mut WriteCacheManager>,
         size_tracker: &mut Option<Arc<CacheSizeTracker>>,
     ) -> Result<InitializationSummary> {
+        self.initialize_with_locking_within(
+            write_cache_manager,
+            size_tracker,
+            INITIALIZATION_LOCK_WAIT_BOUND,
+        )
+        .await
+    }
+    /// [`Self::initialize_with_locking`] with the wait for another holder bounded by
+    /// `lock_wait_bound`. Another holder is waited for, never raced: only a lock-file error,
+    /// or a holder still there after the bound, lets initialization run without the lock.
+    async fn initialize_with_locking_within(
+        &self,
+        write_cache_manager: Option<&mut WriteCacheManager>,
+        size_tracker: &mut Option<Arc<CacheSizeTracker>>,
+        lock_wait_bound: Duration,
+    ) -> Result<InitializationSummary> {
         let start_time = Instant::now();
-
         info!("Cache initialization: Starting coordinated initialization with distributed locking");
-
-        // Try to acquire initialization lock with retry logic
-        let _initialization_lock = match self.try_acquire_initialization_lock().await {
+        let _initialization_lock = match self.wait_for_initialization_lock(lock_wait_bound).await {
             Ok(lock) => {
                 info!("Cache initialization: Successfully acquired distributed lock");
                 lock
             }
-            Err(e) => {
+            Err(InitializationLockWaitError::TimedOut(waited)) => {
+                // A holder that has not finished after the bound is wedged or very slow.
+                // Startup must not hang behind it, and the unlocked run only reads
+                // `size_state.json` and writes idempotent directories and probe files.
+                warn!(
+                    "Cache initialization: the initialization lock was still held after {:?}; \
+                     running initialization without it",
+                    waited
+                );
+                return self.initialize(write_cache_manager, size_tracker).await;
+            }
+            Err(InitializationLockWaitError::LockFile(e)) => {
                 error!(
                     "Cache initialization: Failed to acquire distributed lock: {}",
                     e
@@ -2804,6 +2865,42 @@ mod tests {
         assert_eq!(results.summary_string(), "Cross-validation not performed");
     }
 
+    /// Write probes a killed process left in `metadata/` are not a bucket's data, so a cache
+    /// holding only its own state directories and such probes is empty. Phase 1 also removes
+    /// the probes once they are an hour old.
+    ///
+    /// Red side: `cache_holds_data` counted any entry not starting with `_`, so one probe in
+    /// `metadata/` made an empty cache read as holding data and forced a full scan, and nothing
+    /// removed it.
+    #[tokio::test]
+    async fn probes_left_in_metadata_are_not_data_and_are_removed_when_old() {
+        let temp_dir = TempDir::new().unwrap();
+        let metadata = temp_dir.path().join("metadata");
+        std::fs::create_dir_all(metadata.join("_journals")).unwrap();
+        let old = metadata.join(".permission_test.41.00000000000000aa");
+        let young = metadata.join(".permission_test.42.00000000000000bb");
+        for path in [&old, &young] {
+            std::fs::write(path, b"test").unwrap();
+        }
+        let aged = std::fs::OpenOptions::new().write(true).open(&old).unwrap();
+        aged.set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 3600))
+            .unwrap();
+        let coordinator = CacheInitializationCoordinator::new(
+            temp_dir.path().to_path_buf(),
+            true,
+            create_test_cache_config(),
+        );
+        assert!(
+            !coordinator.cache_holds_data().await.unwrap(),
+            "a metadata/ holding only _journals and write probes holds no data"
+        );
+        let _ = coordinator.execute_phase_1().await;
+        assert_eq!(
+            (old.exists(), young.exists()),
+            (false, true),
+            "(two-hour-old probe, young probe) present in metadata/ after phase 1"
+        );
+    }
     #[tokio::test]
     async fn test_initialization_lock_acquisition() {
         let temp_dir = TempDir::new().unwrap();
@@ -2829,6 +2926,53 @@ mod tests {
         drop(second_lock);
     }
 
+    /// Another instance holding the initialization lock for longer than the old 3.1 s retry
+    /// window must make `initialize_with_locking` wait, not fall back to an unlocked run.
+    #[tokio::test]
+    async fn test_initialize_with_locking_waits_for_a_holder_past_the_old_bound() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = create_test_cache_config();
+        let coordinator =
+            CacheInitializationCoordinator::new(temp_dir.path().to_path_buf(), false, config);
+        let holder = coordinator.try_acquire_initialization_lock().await.unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(4500)).await;
+            drop(holder);
+            Instant::now()
+        });
+        let mut size_tracker = None;
+        let result = coordinator
+            .initialize_with_locking(None, &mut size_tracker)
+            .await;
+        let finished = Instant::now();
+        let released_at = release.await.unwrap();
+        assert!(result.is_ok(), "initialization failed: {:?}", result.err());
+        assert!(
+            finished >= released_at,
+            "initialize_with_locking ran unlocked {:?} before the holder released",
+            released_at.duration_since(finished)
+        );
+    }
+    /// A holder that outlasts the bound does not hang startup: the run goes ahead unlocked.
+    #[tokio::test]
+    async fn test_initialize_with_locking_proceeds_unlocked_after_the_bound() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = create_test_cache_config();
+        let coordinator =
+            CacheInitializationCoordinator::new(temp_dir.path().to_path_buf(), false, config);
+        let _holder = coordinator.try_acquire_initialization_lock().await.unwrap();
+        let started = Instant::now();
+        let mut size_tracker = None;
+        let result = coordinator
+            .initialize_with_locking_within(None, &mut size_tracker, Duration::from_millis(1500))
+            .await;
+        assert!(result.is_ok(), "initialization failed: {:?}", result.err());
+        assert!(
+            started.elapsed() >= Duration::from_millis(1500),
+            "ran unlocked after only {:?}, before the bound",
+            started.elapsed()
+        );
+    }
     #[tokio::test]
     async fn test_cache_consistency_info() {
         let mut info = CacheConsistencyInfo::new();
@@ -3023,12 +3167,14 @@ mod validation_lock_staleness_tests {
         dir.path().join("size_tracking").join("validation.lock")
     }
 
-    /// A lock nobody holds is removed, however old or new its mtime.
+    /// A lock nobody holds is left in place too.
     ///
-    /// This is the arm that keeps the housekeeping intent alive, so the fix cannot be mistaken
-    /// for "stop removing the file".
+    /// Recovery used to unlink it while holding it. An opener that had opened the old inode
+    /// before the unlink could then lock it after the unlock, and a third process that created
+    /// and locked the recreated path lost its lock to that opener's own unlink: two validation
+    /// passes at once. The file is a zero-byte sentinel, so keeping it costs nothing.
     #[tokio::test]
-    async fn unheld_validation_lock_is_removed() {
+    async fn unheld_validation_lock_is_left_in_place() {
         let dir = TempDir::new().unwrap();
         let coordinator = coordinator_over(&dir);
         let path = lock_path(&dir);
@@ -3044,8 +3190,8 @@ mod validation_lock_staleness_tests {
             .expect("recovery must not error");
 
         assert!(
-            !path.exists(),
-            "an UNHELD validation lock must be removed; it survived at {:?}",
+            path.exists(),
+            "an UNHELD validation lock must stay: recovery unlinked {:?}",
             path
         );
     }
@@ -3097,10 +3243,9 @@ mod validation_lock_staleness_tests {
         drop(holder);
     }
 
-    /// After the holder releases, the same call now removes it — so the fix defers the
-    /// housekeeping rather than abandoning it.
+    /// After the holder releases, a recovery pass still leaves the file in place.
     #[tokio::test]
-    async fn lock_is_removed_once_the_holder_releases() {
+    async fn lock_stays_once_the_holder_releases() {
         let dir = TempDir::new().unwrap();
         let coordinator = coordinator_over(&dir);
         let path = lock_path(&dir);
@@ -3129,8 +3274,8 @@ mod validation_lock_staleness_tests {
             .await
             .unwrap();
         assert!(
-            !path.exists(),
-            "once released, the lock file must be removed by the next recovery pass"
+            path.exists(),
+            "once released, the lock file must still be there after the next recovery pass"
         );
     }
 }

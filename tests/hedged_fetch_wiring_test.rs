@@ -140,10 +140,6 @@ impl S3ClientApi for DelayedHedgeStub {
         ))
     }
 
-    fn has_endpoint_overrides(&self) -> bool {
-        false
-    }
-
     async fn set_metrics_manager(
         &self,
         _: Arc<tokio::sync::RwLock<s3_proxy::metrics::MetricsManager>>,
@@ -206,10 +202,6 @@ impl S3ClientApi for BlackHoledStub {
             )
             .unwrap(),
         ))
-    }
-
-    fn has_endpoint_overrides(&self) -> bool {
-        false
     }
 
     async fn set_metrics_manager(
@@ -694,10 +686,6 @@ impl S3ClientApi for SlowRangeStub {
             )
             .unwrap(),
         ))
-    }
-
-    fn has_endpoint_overrides(&self) -> bool {
-        false
     }
 
     async fn set_metrics_manager(

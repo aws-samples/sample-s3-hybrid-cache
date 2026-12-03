@@ -28,6 +28,8 @@ mod connection_pool_validation_property_test;
 mod dns_resolution_preservation_test;
 #[path = "ip_distribution_property_test.rs"]
 mod ip_distribution_property_test;
+#[path = "listener_caps_test.rs"]
+mod listener_caps_test;
 #[path = "nat64_destination_policy_test.rs"]
 mod nat64_destination_policy_test;
 #[path = "resolver_strategy_test.rs"]

@@ -24,8 +24,12 @@ mod cache_bypass_headers_integration_test;
 mod cache_bypass_headers_property_test;
 #[path = "cache_key_access_point_test.rs"]
 mod cache_key_access_point_test;
+#[path = "cache_key_path_property_test.rs"]
+mod cache_key_path_property_test;
 #[path = "cache_key_virtual_hosted_test.rs"]
 mod cache_key_virtual_hosted_test;
+#[path = "control_dir_bucket_names_test.rs"]
+mod control_dir_bucket_names_test;
 #[path = "host_header_ipv6_integration_test.rs"]
 mod host_header_ipv6_integration_test;
 #[path = "path_traversal_integration_test.rs"]

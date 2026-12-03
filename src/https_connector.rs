@@ -5,8 +5,8 @@
 //! Applies TCP socket options (keepalive, receive buffer) via socket2 before TLS handshake.
 //!
 //! Also provides [`build_tls_config_for_host`], the single source of truth for
-//! outbound TLS version selection: override-matched hosts get TLS 1.2 only;
-//! all others get the default (TLS 1.2 or 1.3).
+//! outbound TLS version selection: every host gets the default (TLS 1.2 and 1.3), except
+//! an override-matched host while `endpoint_overrides_tls12_only` is set.
 
 use crate::config::ConnectionPoolConfig;
 use crate::connection_pool::{ConnectionPoolManager, IpHealthTracker};
@@ -32,9 +32,11 @@ use tracing::{debug, warn};
 
 /// Build the appropriate `rustls::ClientConfig` for an outbound connection to `host`.
 ///
-/// Override-matched hosts (those present in `pool_manager.resolve_override`) receive
-/// a TLS 1.2-only configuration (VPC interface endpoints / PrivateLink don't support
-/// TLS 1.3). All other hosts receive the default configuration (TLS 1.2 or 1.3).
+/// Every host, override-matched or not, receives the default configuration (TLS 1.2 and
+/// 1.3, the server picks), so a PrivateLink endpoint that supports 1.3 negotiates it and one
+/// that only speaks 1.2 (a Multi-Region Access Point endpoint) negotiates 1.2. The one
+/// exception is an override-matched host while `connection_pool.endpoint_overrides_tls12_only`
+/// is set, which receives the TLS 1.2-only configuration.
 ///
 /// This is the single source of truth for outbound TLS version selection — all
 /// callsites that need a per-host `ClientConfig` should use this function.
@@ -43,10 +45,11 @@ pub(crate) fn build_tls_config_for_host(
     root_store: Arc<rustls::RootCertStore>,
     pool_manager: &ConnectionPoolManager,
 ) -> rustls::ClientConfig {
-    if pool_manager.resolve_override(host).is_some() {
+    if pool_manager.endpoint_overrides_tls12_only() && pool_manager.resolve_override(host).is_some()
+    {
         debug!(
             host = %host,
-            "Using TLS 1.2-only config for PrivateLink/override-matched destination"
+            "Using TLS 1.2-only config for override-matched destination (endpoint_overrides_tls12_only)"
         );
         build_tls12_only_config(root_store)
     } else {
@@ -54,6 +57,16 @@ pub(crate) fn build_tls_config_for_host(
     }
 }
 
+/// The protocol version and cipher suite a finished client handshake negotiated, in rustls's
+/// `Debug` form (`TLSv1_2`, `TLSv1_3`), for the "TLS connection established" debug lines.
+pub(crate) fn negotiated_tls<IO>(stream: &TlsStream<IO>) -> String {
+    let (_, connection) = stream.get_ref();
+    format!(
+        "{:?} {:?}",
+        connection.protocol_version(),
+        connection.negotiated_cipher_suite().map(|s| s.suite())
+    )
+}
 /// Build the default TLS configuration (TLS 1.2 or 1.3).
 pub(crate) fn build_tls_default_config(
     root_store: Arc<rustls::RootCertStore>,
@@ -63,7 +76,7 @@ pub(crate) fn build_tls_default_config(
         .with_no_client_auth()
 }
 
-/// Build a TLS 1.2-only configuration for PrivateLink / VPC interface endpoints.
+/// Build a TLS 1.2-only configuration, for `endpoint_overrides_tls12_only`.
 pub(crate) fn build_tls12_only_config(
     root_store: Arc<rustls::RootCertStore>,
 ) -> rustls::ClientConfig {
@@ -895,8 +908,11 @@ impl Service<Uri> for CustomHttpsConnector {
                 })?;
 
             debug!(
-                "[HTTPS_CONNECTOR] TLS connection established to {} ({}:{})",
-                tls_hostname, connect_ip, connect_port
+                "[HTTPS_CONNECTOR] TLS connection established to {} ({}:{}) {}",
+                tls_hostname,
+                connect_ip,
+                connect_port,
+                negotiated_tls(&tls)
             );
 
             // Record connection creation in metrics
@@ -1036,67 +1052,124 @@ mod tests {
         let _connector2 = connector.clone();
     }
 
-    #[test]
-    fn test_build_tls_config_default() {
+    /// A handshake of `host`, with the client configuration `build_tls_config_for_host`
+    /// returns for `config`, against a loopback server that offers TLS 1.2 and 1.3 (or 1.2
+    /// only). Returns the version the two negotiated.
+    async fn negotiated_version(
+        config: ConnectionPoolConfig,
+        host: &str,
+        server_tls12_only: bool,
+    ) -> rustls::ProtocolVersion {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        use tokio::net::TcpListener;
         let _ = rustls::crypto::ring::default_provider().install_default();
-
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-        let config = ConnectionPoolConfig::default();
+        let cert = rcgen::generate_simple_self_signed(vec![
+            "s3.override.test".to_string(),
+            "plain.example.test".to_string(),
+        ])
+        .expect("self-signed certificate");
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
+        let builder = if server_tls12_only {
+            rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
+        } else {
+            rustls::ServerConfig::builder()
+        };
+        let server_config = builder
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .expect("server config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                let _ = acceptor.accept(tcp).await;
+            }
+        });
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
         let pm = ConnectionPoolManager::new_with_config(config).unwrap();
-
-        // Non-override host should get default TLS config (1.2 + 1.3)
-        let cfg =
-            build_tls_config_for_host("s3.us-east-1.amazonaws.com", Arc::new(root_store), &pm);
-        // Default config supports TLS 1.2 and 1.3
-        assert!(cfg.alpn_protocols.is_empty()); // no ALPN set by default
+        let client_config = build_tls_config_for_host(host, Arc::new(roots), &pm);
+        let connector = TlsConnector::from(Arc::new(client_config));
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let stream = tokio::time::timeout(
+            Duration::from_secs(10),
+            connector.connect(ServerName::try_from(host.to_string()).unwrap(), tcp),
+        )
+        .await
+        .expect("the handshake finishes in time")
+        .expect("the handshake succeeds");
+        stream.get_ref().1.protocol_version().expect("a version")
     }
-
-    #[test]
-    fn test_build_tls_config_override_matched() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-        // Create a config with endpoint overrides
+    fn config_with_overrides(keys: &[&str]) -> ConnectionPoolConfig {
         let mut config = ConnectionPoolConfig::default();
-        config.endpoint_overrides.insert(
-            "vpce-bucket.s3.us-east-1.vpce.amazonaws.com".to_string(),
-            vec!["10.0.1.100".parse().unwrap()],
+        for key in keys {
+            config
+                .endpoint_overrides
+                .insert(key.to_string(), vec!["127.0.0.1".to_string()]);
+        }
+        config
+    }
+    /// R5.1: an override-matched host offers 1.2 and 1.3 and negotiates 1.3.
+    #[tokio::test]
+    async fn an_override_matched_host_negotiates_tls13() {
+        let version = negotiated_version(
+            config_with_overrides(&["s3.override.test"]),
+            "s3.override.test",
+            false,
+        )
+        .await;
+        assert_eq!(version, rustls::ProtocolVersion::TLSv1_3);
+    }
+    /// R5.2 (R3): a server that only speaks 1.2 still negotiates 1.2.
+    #[tokio::test]
+    async fn an_override_matched_host_still_negotiates_tls12_with_a_tls12_only_server() {
+        let version = negotiated_version(
+            config_with_overrides(&["s3.override.test"]),
+            "s3.override.test",
+            true,
+        )
+        .await;
+        assert_eq!(version, rustls::ProtocolVersion::TLSv1_2);
+    }
+    /// R5.3: a host with no override negotiates 1.3 (control, green before and after).
+    #[tokio::test]
+    async fn a_host_without_an_override_negotiates_tls13() {
+        let version = negotiated_version(
+            config_with_overrides(&["s3.override.test"]),
+            "plain.example.test",
+            false,
+        )
+        .await;
+        assert_eq!(version, rustls::ProtocolVersion::TLSv1_3);
+    }
+    /// R5.4: with `endpoint_overrides_tls12_only` set, an override-matched host negotiates 1.2
+    /// and a host with no override still negotiates 1.3.
+    #[tokio::test]
+    async fn the_rollback_field_limits_override_matched_hosts_to_tls12() {
+        let mut config = config_with_overrides(&["s3.override.test"]);
+        config.endpoint_overrides_tls12_only = true;
+        assert_eq!(
+            negotiated_version(config.clone(), "s3.override.test", false).await,
+            rustls::ProtocolVersion::TLSv1_2
         );
-        let pm = ConnectionPoolManager::new_with_config(config).unwrap();
-
-        // Override-matched host should get TLS 1.2-only config
-        let _cfg = build_tls_config_for_host(
-            "vpce-bucket.s3.us-east-1.vpce.amazonaws.com",
-            Arc::new(root_store),
-            &pm,
+        assert_eq!(
+            negotiated_version(config, "plain.example.test", false).await,
+            rustls::ProtocolVersion::TLSv1_3
         );
-        // The config is TLS 1.2 only — verified by the builder_with_protocol_versions call
     }
-
-    #[test]
-    fn test_build_tls_default_config_fn() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-        let _cfg = build_tls_default_config(Arc::new(root_store));
+    /// R5.5: a suffix key matches like an exact one.
+    #[tokio::test]
+    async fn a_suffix_override_matched_host_negotiates_tls13() {
+        let version = negotiated_version(
+            config_with_overrides(&["*.override.test"]),
+            "s3.override.test",
+            false,
+        )
+        .await;
+        assert_eq!(version, rustls::ProtocolVersion::TLSv1_3);
     }
-
-    #[test]
-    fn test_build_tls12_only_config_fn() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-        let _cfg = build_tls12_only_config(Arc::new(root_store));
-    }
-
     #[test]
     fn test_build_tls_accept_any_config_fn() {
         let _ = rustls::crypto::ring::default_provider().install_default();

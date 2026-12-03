@@ -252,7 +252,8 @@ replaces the cached object, and the old one keeps serving until then; see
 
 ### DNS resolution
 
-`src/connection_pool.rs` builds a hickory resolver from `connection_pool.dns_servers`, or from
+`src/connection_pool.rs` builds every hickory resolver (the pool's, the HTTP-path policy's, the TLS listener's and the
+port-443 passthrough's) with `upstream_resolver_config` from `connection_pool.dns_servers`, or from
 the `GOOGLE` and `CLOUDFLARE` name-server sets when that list is empty, instead of the system
 resolver. It ignores `/etc/hosts`, which may point S3's hostnames at the proxy, so it resolves
 the real S3 addresses, avoids routing loops and lets the pool spread requests across S3's IPs.

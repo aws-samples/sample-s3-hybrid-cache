@@ -398,7 +398,10 @@ fn generation_dir(cache_dir: &Path, generation: u64) -> PathBuf {
 }
 
 fn shard_file(cache_dir: &Path, generation: u64, shard: &Shard, suffix: &str) -> Option<PathBuf> {
-    if !is_safe_path_component(&shard.bucket) || !is_safe_path_component(&shard.l1) {
+    if !is_safe_path_component(&shard.bucket)
+        || !is_safe_path_component(&shard.l1)
+        || shard.bucket.starts_with(['_', '.'])
+    {
         return None;
     }
     Some(
@@ -1536,8 +1539,8 @@ pub(crate) async fn unfinished_work(cache_dir: &Path, generation: u64) -> Result
 // ---------------------------------------------------------------------------------------------
 
 /// The abort marker's file name in a generation directory. The leading underscore keeps it out
-/// of the bucket namespace (an S3 bucket name cannot contain `_`), so no bucket directory can
-/// collide with it.
+/// of the bucket namespace: `validate_bucket_segment` refuses a bucket name starting with `_`
+/// and `shard_file` refuses to write one, so no bucket directory can collide with it.
 const ABORT_FILE: &str = "_aborted.json";
 
 /// How long a done-marker may stay unreadable (an I/O error on every read) before the
@@ -3741,6 +3744,68 @@ mod driver_tests {
             highest_generation_dir(dir).await.unwrap(),
             7,
             "the author's next generation is still one above every directory left"
+        );
+    }
+}
+
+/// A bucket named like the abort marker. `_aborted.json` sits in a generation directory
+/// beside the bucket directories, on the assumption that no bucket can be named like it. The
+/// proxy accepts a bucket whose name starts with `_`, so a chunk written for a bucket named
+/// `_aborted.json` creates a directory with the marker's name, and `read_aborted`, which tests
+/// only that the name exists, reads the generation as aborted.
+#[cfg(test)]
+mod control_named_bucket_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn a_bucket_named_like_the_abort_marker_gets_no_chunk_and_aborts_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let shard = Shard::new("_aborted.json", "ab");
+        let mut failures: Vec<String> = Vec::new();
+        match chunk_path(dir, 1, &shard) {
+            None => {}
+            Some(path) => {
+                failures.push(format!("chunk_path accepted the bucket: {:?}", path));
+                let chunk = Chunk::new(1, "instance-a", 1_790_000_100, Vec::new());
+                if let Err(e) = publish_chunk(&path, &chunk).await {
+                    failures.push(format!("publishing the chunk failed: {e}"));
+                }
+            }
+        }
+        match read_aborted(dir, 1).await {
+            Ok(false) => {}
+            Ok(true) => failures.push(
+                "generation 1 reads as aborted because a bucket directory has the marker's name"
+                    .to_string(),
+            ),
+            Err(e) => failures.push(format!("read_aborted failed: {e}")),
+        }
+        assert!(failures.is_empty(), "{}", failures.join("; "));
+    }
+
+    /// A 3.0.7 peer can still create `{gen}/_aborted.json/` as a bucket directory on shared
+    /// storage while a fixed proxy runs, and the fix leaves no chunk path to create it through,
+    /// so the test above would pass without ever reaching `read_aborted`. This arm makes the
+    /// directory itself and records what `read_aborted` reads today: any existing entry, a
+    /// directory included, counts as the marker. Whether it should require a regular file is for
+    /// the 3.0.8 fix unit to decide; if it changes the reading, this test fails and says so.
+    #[tokio::test]
+    async fn read_aborted_reads_a_directory_named_like_the_marker_as_aborted() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let marker = abort_path(dir, 1);
+        tokio::fs::create_dir_all(&marker).await.unwrap();
+        assert!(
+            marker.is_dir(),
+            "PRECONDITION: the marker's name is a directory"
+        );
+        assert_eq!(
+            read_aborted(dir, 1).await.map_err(|e| e.kind()),
+            Ok(true),
+            "read_aborted no longer reads a directory named like the marker as aborted: the \
+             3.0.8 fix changed it; confirm the change is intended and update this test"
         );
     }
 }

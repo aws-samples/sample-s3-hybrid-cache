@@ -5,6 +5,7 @@
 //! handler for caching and forwarding. This enables encrypted client-to-proxy
 //! traffic while maintaining full caching capability.
 
+use crate::accept_policy::{ConnectionLimiter, ConnectionRefusal, PermitIo};
 use crate::{
     cache::CacheManager,
     config::Config,
@@ -18,11 +19,10 @@ use crate::{
     ProxyError, Result,
 };
 use bytes::Bytes;
-use hickory_resolver::config::{ResolverConfig, CLOUDFLARE, GOOGLE};
+
 use hickory_resolver::TokioResolver;
 use http_body_util::Full;
 use hyper::body::Incoming;
-use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -30,7 +30,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -69,6 +69,10 @@ pub struct TlsProxyListener {
     resolver: Arc<TokioResolver>,
     /// Addresses a CONNECT tunnel is never relayed to, because they lead back to a proxy.
     own_addresses: Arc<OwnAddresses>,
+    /// The data-plane connection caps and header-read timeout. Built from `config` here;
+    /// `main` replaces it with the HTTP proxy's through [`Self::with_connection_limiter`] so
+    /// all three listeners count against one cap.
+    connection_limiter: Arc<ConnectionLimiter>,
 }
 
 impl TlsProxyListener {
@@ -95,14 +99,10 @@ impl TlsProxyListener {
         let server_config = load_tls_config(cert_path, key_path)?;
         let tls_acceptor = TlsAcceptor::from(Arc::new(server_config));
 
-        // Build DNS resolver (bypass /etc/hosts, same as TcpProxy and ConnectionPoolManager)
-        let mut resolver_config = ResolverConfig::default();
-        for ns in GOOGLE.udp_and_tcp() {
-            resolver_config.add_name_server(ns);
-        }
-        for ns in CLOUDFLARE.udp_and_tcp() {
-            resolver_config.add_name_server(ns);
-        }
+        // Build DNS resolver (bypass /etc/hosts; servers from connection_pool.dns_servers, as for
+        // TcpProxy and ConnectionPoolManager)
+        let resolver_config =
+            crate::connection_pool::upstream_resolver_config(&config.connection_pool.dns_servers);
         let resolver = Arc::new(
             crate::connection_pool::build_resolver(
                 resolver_config,
@@ -128,22 +128,31 @@ impl TlsProxyListener {
             }
         }
 
-        let destination_policy = Arc::new(DestinationPolicy::new(
-            443,
-            connect_allowlist.clone(),
-            endpoint_override_ips.clone(),
-        ));
+        let endpoint_overrides = crate::connection_pool::EndpointOverrides::from_config(
+            &config.connection_pool.endpoint_overrides,
+        );
+        let destination_policy = Arc::new(
+            DestinationPolicy::new(
+                443,
+                connect_allowlist.clone(),
+                endpoint_override_ips.clone(),
+            )
+            .with_endpoint_overrides(endpoint_overrides.clone()),
+        );
 
         // Second policy for the non-CONNECT HTTP forwarding path, built the way
         // `HttpProxy::new` builds its own: same allowlist, same endpoint-override
         // carve-out, but `allowed_port` at the HTTP endpoint port. `map` over the
         // allowlist gives the gate — no allowlist, no policy, no evaluation.
         let http_destination_policy = connect_allowlist.map(|allowlist| {
-            Arc::new(DestinationPolicy::new(
-                config.server.http_port,
-                Some(allowlist),
-                endpoint_override_ips,
-            ))
+            Arc::new(
+                DestinationPolicy::new(
+                    config.server.http_port,
+                    Some(allowlist),
+                    endpoint_override_ips,
+                )
+                .with_endpoint_overrides(endpoint_overrides),
+            )
         });
 
         let own_addresses = Arc::new(OwnAddresses::new(
@@ -154,6 +163,8 @@ impl TlsProxyListener {
                 .map(|tls| tls.tunnel_refused_addresses.as_slice())
                 .unwrap_or_default(),
         ));
+
+        let connection_limiter = Arc::new(ConnectionLimiter::from_config(&config.server));
 
         Ok(Self {
             listen_addr,
@@ -172,7 +183,15 @@ impl TlsProxyListener {
             http_destination_policy,
             resolver,
             own_addresses,
+            connection_limiter,
         })
+    }
+
+    /// Count this listener's connections against `limiter`, the one the other data-plane
+    /// listeners use.
+    pub fn with_connection_limiter(mut self, limiter: Arc<ConnectionLimiter>) -> Self {
+        self.connection_limiter = limiter;
+        self
     }
 
     /// Start the TLS proxy listener accept loop.
@@ -210,6 +229,18 @@ impl TlsProxyListener {
                         Ok((stream, addr)) => {
                             debug!("TLS connection from {}", addr);
 
+                            // Closed with no response: a response needs the TLS handshake,
+                            // which is the work the cap exists to refuse.
+                            let connection_permit =
+                                match self.connection_limiter.try_acquire(addr.ip()) {
+                                    Ok(permit) => permit,
+                                    Err(reason) => {
+                                        self.connection_limiter.record_refusal(reason, addr);
+                                        drop(stream);
+                                        continue;
+                                    }
+                                };
+
                             // Set TCP_NODELAY to disable Nagle's algorithm for lower latency
                             if let Err(e) = stream.set_nodelay(true) {
                                 warn!("Failed to set TCP_NODELAY for {}: {}", addr, e);
@@ -230,10 +261,29 @@ impl TlsProxyListener {
                             let http_destination_policy = self.http_destination_policy.clone();
                             let resolver = Arc::clone(&self.resolver);
                             let own_addresses = Arc::clone(&self.own_addresses);
+                            let limiter = Arc::clone(&self.connection_limiter);
 
                             tokio::spawn(async move {
-                                // Perform TLS handshake
-                                let tls_stream = match tls_acceptor.accept(stream).await {
+                                // The handshake is bounded by the header-read timeout: a client
+                                // that never finishes it holds a connection as long as one that
+                                // never sends a request head.
+                                let handshake = tls_acceptor.accept(stream);
+                                let handshake = match limiter.header_read_timeout() {
+                                    Some(timeout) => {
+                                        match tokio::time::timeout(timeout, handshake).await {
+                                            Ok(result) => result,
+                                            Err(_) => {
+                                                limiter.record_refusal(
+                                                    ConnectionRefusal::HeaderReadTimeout,
+                                                    addr,
+                                                );
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    None => handshake.await,
+                                };
+                                let tls_stream = match handshake {
                                     Ok(tls_stream) => tls_stream,
                                     Err(e) => {
                                         warn!("TLS handshake failed for {}: {}", addr, e);
@@ -241,12 +291,18 @@ impl TlsProxyListener {
                                     }
                                 };
 
-                                let io = TokioIo::new(tls_stream);
+                                // The permit rides on the socket, so a CONNECT tunnel, which
+                                // keeps the socket after hyper's connection future completes,
+                                // stays counted until it closes.
+                                let io = TokioIo::new(PermitIo::new(tls_stream, connection_permit));
+                                let requests_started = Arc::new(AtomicU64::new(0));
+                                let requests_seen = Arc::clone(&requests_started);
 
                                 // Track active connection
                                 active_connections.fetch_add(1, Ordering::Relaxed);
 
                                 let service = service_fn(move |req: Request<Incoming>| {
+                                    requests_seen.fetch_add(1, Ordering::Relaxed);
                                     let config = Arc::clone(&config);
                                     let cache_manager = Arc::clone(&cache_manager);
                                     let s3_client = Arc::clone(&s3_client);
@@ -334,11 +390,18 @@ impl TlsProxyListener {
                                     }
                                 });
 
-                                if let Err(err) = http1::Builder::new()
-                                    .serve_connection(io, service)
-                                    .with_upgrades()
-                                    .await
-                                {
+                                let result = crate::accept_policy::http1_builder(
+                                    limiter.header_read_timeout(),
+                                )
+                                .serve_connection(io, service)
+                                .with_upgrades()
+                                .await;
+                                if result.as_ref().is_err_and(|err| err.is_timeout()) {
+                                    limiter.on_header_read_timeout(
+                                        requests_started.load(Ordering::Relaxed),
+                                        addr,
+                                    );
+                                } else if let Err(err) = result {
                                     let err_str = err.to_string();
                                     if err_str.contains("connection closed")
                                         || err_str.contains("broken pipe")
@@ -716,7 +779,7 @@ mod connect_target_tests {
         let loopback: IpAddr = "::1".parse().unwrap();
         let policy = DestinationPolicy::new(443, None, HashSet::from([loopback]));
         let resolver = crate::connection_pool::build_resolver(
-            ResolverConfig::default(),
+            hickory_resolver::config::ResolverConfig::default(),
             crate::config::DnsIpStrategy::Ipv6AndIpv4,
         )
         .unwrap();

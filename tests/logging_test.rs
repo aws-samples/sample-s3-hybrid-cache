@@ -31,7 +31,7 @@ fn test_access_log_entry_creation() {
     let entry = logger.create_access_log_entry(
         "GET",
         "192.168.1.1".to_string(),
-        "/test-bucket/test-key".to_string(),
+        "/test-key".to_string(),
         200,
         1024,
         Some(1024),

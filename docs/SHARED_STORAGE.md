@@ -324,10 +324,10 @@ Consequences:
   twice its value.
 - **A proxy that stops without its final consolidation leaves its last few seconds of updates in
   its journal.** After a kill, a crash or an out-of-memory stop, the next consolidation cycle on
-  any proxy applies them, usually a peer's on a fleet. A proxy that restarts and finds an
-  unapplied journal from a stopped process on its own host, last written more than 5 minutes
-  before the start, removes it and logs a warning naming the file. Those objects are fetched
-  from S3 again.
+  any proxy applies them: a peer's on a fleet, or the restarted proxy's own. A restarted proxy
+  removes such a journal of a stopped process on its own host if it still holds unapplied
+  updates once more than 5 minutes old, and logs a warning naming the file. Those objects are
+  fetched from S3 again.
 
 Lock acquisition retries up to `lock_max_retries` times (default `5`), with exponential backoff
 between attempts. The retry count is the whole bound; there is no time limit.
@@ -654,7 +654,7 @@ journalctl -u s3-proxy | grep 'Orphan reclaim:'
 | High miss rate on repeat downloads, each proxy fetching from S3 on its own | `lookupcache=pos` missing |
 | Concurrent eviction, corrupt `.meta`, interleaved multipart publishes, nothing in the logs | Locks are host-local: `nolock`, `local_lock=flock`, `local_lock=all`, or NFSv3 without working NLM |
 | `consolidation.last_consolidation_timestamp` stops advancing | Consolidator stalled; metadata updates accumulating in journals |
-| WARN `Discarded unapplied journal of a stopped process on this host` at startup | A proxy on this host stopped without its final consolidation and was restarted more than 5 minutes later, and no peer applied its journal in between. On a fleet the file usually holds only lines no proxy could apply. On a single proxy its last few seconds of cache fills were not recorded, so those objects are fetched from S3 again and their range files are left for [orphan recovery](#orphan-recovery) |
+| WARN `Discarded unapplied journal of a stopped process on this host` at startup | A proxy on this host stopped without its final consolidation, and neither a peer nor the restarted proxy's own consolidation applied all of its journal first. On a fleet the file usually holds only lines no proxy could apply. On a single proxy its last few seconds of cache fills were not recorded, so those objects are fetched from S3 again and their range files are left for [orphan recovery](#orphan-recovery) |
 | `cache.metadata_lock_retry_exhausted_total` climbing | Metadata slot-lock contention: callers are using up `lock_max_retries` and giving up. Raise `lock_max_retries`, or lengthen `consolidation_interval` so the consolidator competes for the same slots less often. `atomic_metadata.metadata_lock_hold_time_ms_total` divided by `metadata_lock_acquisitions_successful` shows whether the holds themselves are slow, which points at volume latency instead |
 | `atomic_metadata.metadata_lock_wait_budget_expired_total` climbing | Metadata slot-lock contention on the budgeted path: requests give up after `lock_acquire_wait_budget` instead of waiting. The client sees a retryable error and nothing was written. Raise the budget to favor waiting over failing, or reduce how long holds last; the same hold-time division as the row above separates contention from a slow volume |
 | `eviction_coordination.stale_locks_recovered` climbing | Read cache eviction passes holding the lock longer than `eviction_lock_timeout`, with a peer retrying as one ends. A write cache pass stops at that time and counts here only when its last stage runs past it. No two proxies ran a pass at once |

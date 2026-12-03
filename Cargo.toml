@@ -1,6 +1,6 @@
 [package]
 name = "s3-proxy"
-version = "3.0.7"
+version = "3.0.8"
 edition = "2021"
 # MSRV. `time` and `hickory-{resolver,proto,net}` declare rust-version = "1.88", so the floor
 # cannot go below 1.88 whatever this crate does. 1.89 is retained rather than lowered to 1.88:
@@ -84,6 +84,8 @@ tokio-stream = "0.1"
 gethostname = "0.4"
 hostname = "0.3"
 libc = "0.2"
+# `link-local` keeps the fe80:: own addresses the tunnel-to-self gate refuses.
+if-addrs = { version = "0.15", features = ["link-local"] }
 httpdate = "1.0"
 urlencoding = "2.1"
 percent-encoding = "2.3"
@@ -444,10 +446,18 @@ path = "tests/download_coordination_bug_condition_property_test.rs"
 [[test]]
 name = "part_layout_trust_unverified_test"
 path = "tests/part_layout_trust_unverified_test.rs"
+# unservable_mark_trust_test: sets cache.trust_unverified_ranges, process-global (as trust_unverified_ranges_test below)
+[[test]]
+name = "unservable_mark_trust_test"
+path = "tests/unservable_mark_trust_test.rs"
 # get_heal_counter_test: asserts exact deltas on cache.metadata_heal_overwrite_total, a process-global counter other tests' heals move
 [[test]]
 name = "get_heal_counter_test"
 path = "tests/get_heal_counter_test.rs"
+# accounting_model_test: re-executes this test binary as one worker process per cache instance (instance identity is hostname:pid), so a worker must load only this file's entry point; its fixed seeds also run for minutes, which a group's wall time would absorb
+[[test]]
+name = "accounting_model_test"
+path = "tests/accounting_model_test.rs"
 # trust_unverified_ranges_test: sets cache.trust_unverified_ranges, a process-global read by every serve path and the consolidator, so it cannot share a process with tests that run under the default
 [[test]]
 name = "trust_unverified_ranges_test"

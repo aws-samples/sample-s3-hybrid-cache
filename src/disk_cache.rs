@@ -9425,6 +9425,25 @@ static JOURNAL_ENUMERATION_DELAY_FOR_TESTS: std::sync::Mutex<
     Option<(PathBuf, std::time::Duration)>,
 > = std::sync::Mutex::new(None);
 
+/// The `*.journal` regular files in `journals_dir`, none when the directory does not exist.
+fn journal_files_in(journals_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    if !journals_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(journals_dir)?.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".journal"))
+        {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
 /// The `RangeSpec` of every unfolded `JournalOperation::Add` entry for `cache_key`, across every
 /// instance's journal file, with each `file_path` checked by [`is_safe_relative_file_path`].
 ///
@@ -9440,36 +9459,26 @@ pub(crate) async fn unfolded_journal_add_ranges(
     let mut candidates = Vec::new();
 
     let journals_dir = cache_dir.join("metadata").join("_journals");
-    if !journals_dir.exists() {
-        return candidates;
-    }
-
-    let journal_files = match std::fs::read_dir(&journals_dir) {
-        Ok(entries) => entries,
-        Err(e) => {
-            debug!(
-                "Range invalidation: failed to read journals directory: key={}, error={}",
-                cache_key, e
-            );
-            return candidates;
-        }
-    };
-
-    for journal_file in journal_files {
-        let journal_file = match journal_file {
-            Ok(f) => f,
-            Err(_) => continue,
+    // The listing is blocking work on the shared volume, so it runs on the blocking pool.
+    let journal_paths =
+        match tokio::task::spawn_blocking(move || journal_files_in(&journals_dir)).await {
+            Ok(Ok(paths)) => paths,
+            Ok(Err(e)) => {
+                debug!(
+                    "Range invalidation: failed to read journals directory: key={}, error={}",
+                    cache_key, e
+                );
+                return candidates;
+            }
+            Err(e) => {
+                debug!(
+                    "Range invalidation: the journal listing task failed: key={}, error={}",
+                    cache_key, e
+                );
+                return candidates;
+            }
         };
-
-        let journal_path = journal_file.path();
-        if !journal_path.is_file() {
-            continue;
-        }
-        match journal_path.file_name().and_then(|n| n.to_str()) {
-            Some(name) if name.ends_with(".journal") => name,
-            _ => continue,
-        };
-
+    for journal_path in journal_paths {
         let entries =
             match crate::journal_manager::read_entries_for_key(&journal_path, cache_key).await {
                 Ok(entries) => entries,
@@ -9643,6 +9652,12 @@ impl DiskCacheManager {
             cache_key, candidate_count, metadata_derived_total, journal_derived_count
         );
 
+        // The unlinks are blocking work on the shared volume, so they run on the blocking pool.
+        // A caller holding the key's slot lock keeps holding it across the await.
+        let key = cache_key.to_string();
+        let (removed_count, total_size_freed, failed_removals, failed_meta_extents, marker_entries) =
+            tokio::task::spawn_blocking(move || {
+        let cache_key = key.as_str();
         for candidate in &candidates {
             debug!(
                 "Removing range file: key={}, range={}-{}, path={:?}, compressed_size={}, source={}",
@@ -9743,6 +9758,15 @@ impl DiskCacheManager {
                 ));
             }
         }
+        (removed_count, total_size_freed, failed_removals, failed_meta_extents, marker_entries)
+            })
+            .await
+            .map_err(|e| {
+                ProxyError::CacheError(format!(
+                    "Range removal task failed: key={}, error={}",
+                    cache_key, e
+                ))
+            })?;
 
         // The Removal_Marker, written AFTER the removals (R3.3). A crash between the two
         // leaves a deleted `.bin` with no marker, which degrades to pre-change behaviour —
@@ -10042,7 +10066,6 @@ impl DiskCacheManager {
         // `head_expires_at` is set, never its value.
         // Whether the sharded `.meta` this call unlinked was parseable, so counted in
         // `cached_objects`; debited after the slot is released.
-        let mut counted_meta_unlinked = false;
         let retained_meta = if removal.failed_meta_extents.is_empty() {
             None
         } else {
@@ -10058,6 +10081,14 @@ impl DiskCacheManager {
                 meta
             })
         };
+        // The `.meta` unlink or rewrite and the legacy flat removal are blocking work on the
+        // shared volume, so they run on the blocking pool. The slot lock moves there and is
+        // dropped when they are done, as before, so the hold is unbroken.
+        let key = cache_key.to_string();
+        let legacy_metadata_file_path = self.get_legacy_flat_metadata_file_path(cache_key);
+        let counted_meta_unlinked = tokio::task::spawn_blocking(move || -> Result<bool> {
+        let cache_key = key.as_str();
+        let mut counted_meta_unlinked = false;
         if let Some(meta) = retained_meta.filter(|m| !m.ranges.is_empty()) {
             let mut meta_writes = 0u32;
             Self::rewrite_metadata_file(
@@ -10111,7 +10142,6 @@ impl DiskCacheManager {
         // Skipped when the two constructions coincide, which they do for a full-object key
         // whose cache key cannot be parsed into bucket and object key — `get_new_metadata_file_path`
         // then falls back to the same flat path.
-        let legacy_metadata_file_path = self.get_legacy_flat_metadata_file_path(cache_key);
         if legacy_metadata_file_path != metadata_file_path && legacy_metadata_file_path.exists() {
             match std::fs::remove_file(&legacy_metadata_file_path) {
                 Ok(_) => {
@@ -10131,6 +10161,15 @@ impl DiskCacheManager {
 
         // Nothing below needs exclusion.
         drop(meta_lock);
+        Ok(counted_meta_unlinked)
+        })
+        .await
+        .map_err(|e| {
+            ProxyError::CacheError(format!(
+                "Invalidation .meta removal task failed: key={}, error={}",
+                cache_key, e
+            ))
+        })??;
         // `decrement_cached_objects` takes `size_state.lock`, so it runs with the slot released.
         if counted_meta_unlinked {
             if let Some(consolidator) = &self.journal_consolidator {
@@ -10207,6 +10246,10 @@ impl DiskCacheManager {
 /// - Empty strings (already rejected upstream but defensive)
 /// - Strings containing `/`, `\`, or NUL (path separators and string terminators)
 /// - Strings containing any ASCII control character (0x00–0x1F, 0x7F)
+/// - Strings starting with `_` or `.`. `metadata/` holds the proxy's own `_journals`,
+///   `_shard_state`, `_write_ledger` and `_meta_locks` beside the bucket directories, and
+///   scanners and the eviction work list skip a leading-`_` entry as not a bucket. A request
+///   for such a name is forwarded to the origin and never cached.
 ///
 /// Does NOT enforce the S3 bucket naming rules (lowercase, length) — the
 /// proxy forwards to S3, and S3 will reject invalid bucket names. We only
@@ -10220,6 +10263,13 @@ fn validate_bucket_segment(bucket: &str) -> Result<()> {
     if bucket == "." || bucket == ".." {
         return Err(ProxyError::CacheError(format!(
             "Invalid cache key: bucket segment '{}' is not allowed",
+            bucket
+        )));
+    }
+    if bucket.starts_with('_') || bucket.starts_with('.') {
+        return Err(ProxyError::CacheError(format!(
+            "Invalid cache key: bucket segment '{}' starts with '_' or '.', which the proxy \
+             reserves for its own directories",
             bucket
         )));
     }
@@ -20790,6 +20840,88 @@ mod identity_less_fill_publish_tests {
             found,
             vec![1, 0],
             "(pending Adds found as coverage for the clean fill, for the append-md5 fill)"
+        );
+    }
+}
+
+/// What `invalidate_all_ranges` leaves listed when a `.bin` unlink fails. The caller has just
+/// learnt from S3 that the cached version is stale, so the retained listing must not be served
+/// and the document must not be fresh.
+#[cfg(test)]
+mod invalidate_retention_servability_tests {
+    use super::*;
+    use crate::cache_types::{ObjectMetadata, RangeLookupPurpose, UploadState};
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn invalidate_all_ranges_leaves_a_failed_unlink_extent_neither_servable_nor_fresh() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut cache_manager =
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+        cache_manager.initialize().await.unwrap();
+        let cache_key = "test-bucket/retention-servability";
+        let object_metadata = ObjectMetadata {
+            etag: "\"retention-etag\"".to_string(),
+            last_modified: "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
+            content_length: 10240,
+            upload_state: UploadState::Complete,
+            cumulative_size: 10240,
+            ..Default::default()
+        };
+        for start in [0u64, 4096] {
+            cache_manager
+                .store_range_witnessed(
+                    cache_key,
+                    start,
+                    start + 1023,
+                    &[3u8; 1024],
+                    object_metadata.clone(),
+                    Duration::from_secs(3600),
+                    true,
+                )
+                .await
+                .unwrap();
+        }
+        let meta = cache_manager
+            .get_metadata(cache_key)
+            .await
+            .unwrap()
+            .unwrap();
+        let failing = meta.ranges.iter().find(|r| r.start == 0).unwrap();
+        let failing_path = temp_dir.path().join("ranges").join(&failing.file_path);
+        unlink_fault::arm(&failing_path);
+        cache_manager
+            .invalidate_all_ranges(cache_key)
+            .await
+            .unwrap();
+        assert!(
+            failing_path.exists(),
+            "precondition: the injected failure must leave the .bin"
+        );
+        let kept = cache_manager
+            .get_metadata(cache_key)
+            .await
+            .unwrap()
+            .expect("precondition: the .meta survives listing the extent whose unlink failed");
+        assert_eq!(
+            kept.ranges.len(),
+            1,
+            "precondition: the .meta lists exactly the survivor"
+        );
+        let looked_up = cache_manager
+            .find_cached_ranges(cache_key, 0, 1023, None, RangeLookupPurpose::FreshServe)
+            .await
+            .unwrap();
+        let now = std::time::SystemTime::now();
+        assert!(
+            kept.ranges[0].unservable && kept.expires_at <= now && looked_up.ranges.is_empty(),
+            "AFTER S3 SHOWED THE CACHED VERSION STALE, THE EXTENT WHOSE UNLINK FAILED IS STILL \
+             SERVABLE OR FRESH: (listing unservable, document expired, a fresh-serve lookup \
+             finds nothing) = ({}, {}, {}); the lookup returned {} range(s)",
+            kept.ranges[0].unservable,
+            kept.expires_at <= now,
+            looked_up.ranges.is_empty(),
+            looked_up.ranges.len()
         );
     }
 }

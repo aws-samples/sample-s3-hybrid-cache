@@ -30,6 +30,7 @@ fn test_system_metrics() -> SystemMetrics {
             capacity_guard: s3_proxy::capacity_guard::CapacityGuardGauges::default(),
             read_fills_declined_max_cache_size_total: 3,
             eviction_demand_passes_total: 5,
+            eviction_lock_not_taken_passes_total: 8,
             eviction_demand_refusals_over_cap_total: 6,
             eviction_demand_dedup_skips_total: 7,
             eviction_demand_backoff_skips_total: 0,
@@ -125,6 +126,8 @@ fn test_system_metrics() -> SystemMetrics {
             bytes_served_from_cache: 50_000_000,
             read_cache_disabled_invalidations_total: 0,
             ttl_revalidations_total: 0,
+            ttl_revalidations_304_total: 0,
+            ttl_revalidations_200_total: 0,
         }),
         compression: Some(CompressionMetrics {
             total_objects_compressed: 100,
@@ -216,6 +219,7 @@ fn test_system_metrics() -> SystemMetrics {
         write_ledger: Default::default(),
         metrics_collection: Default::default(),
         volume_snapshot: Default::default(),
+        connection_limits: Default::default(),
         orphan_reclaim: Default::default(),
         eviction_worklist: Default::default(),
     }
@@ -390,6 +394,7 @@ async fn export_metrics_with_minimal_metrics_succeeds() {
         write_ledger: Default::default(),
         metrics_collection: Default::default(),
         volume_snapshot: Default::default(),
+        connection_limits: Default::default(),
         orphan_reclaim: Default::default(),
         eviction_worklist: Default::default(),
     };
