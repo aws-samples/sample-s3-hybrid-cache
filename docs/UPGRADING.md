@@ -293,7 +293,7 @@ Rolling back to 3.0.1 needs no step: 3.0.1 ignores `connection_pool.upstream_wri
 
 - From a 2.x release, upgrade every proxy on a cache volume in one pass, as [During a rolling upgrade](#during-a-rolling-upgrade) describes. A 2.x proxy that is still running keeps caching ranges with no file identity, which 3.0.1 proxies refuse and fetch from S3 again.
 - A 3.0.1 proxy discards the journal entries that 2.x proxies write for their fills, so those ranges are fetched from S3 again. It deletes the range file such an entry wrote if the file is already 10 minutes old when the entry is discarded and no cached metadata or other pending entry names it. A running 2.x proxy's entries are discarded at the next consolidation (every 5 seconds by default), so their files are left to [orphan recovery](SHARED_STORAGE.md#orphan-recovery), which starts about an hour after the last 2.x proxy stops, or after the first 3.0.1 proxy starts if that is later.
-- From 3.0.0, where objects are overwritten in place, upgrade every proxy in one pass too. Until every proxy runs 3.0.1, a 3.0.0 proxy can replace a range file that a 3.0.1 proxy has just written for an object with no cached metadata, and keeps its other 3.0.0 behavior ([Cache integrity](../SECURITY.md#cache-integrity)). Where each object is written once, one proxy at a time is safe.
+- From 3.0.0, where objects are overwritten in place, upgrade every proxy in one pass too. Until every proxy runs 3.0.1, a 3.0.0 proxy can replace a range file that a 3.0.1 proxy has just written for an object with no cached metadata, and keeps its other 3.0.0 behavior (the [3.0.1 changelog](../CHANGELOG.md#301---2026-11-03) lists what 3.0.1 fixed). Where each object is written once, one proxy at a time is safe.
 
 ### What you will see after upgrading to 3.0.1
 
@@ -305,7 +305,7 @@ Rolling back to 3.0.1 needs no step: 3.0.1 ignores `connection_pool.upstream_wri
 
 ## Rolling back from 3.0.1
 
-Rolling back to 3.0.0 needs no step. 3.0.1 adds one field to an object's cached metadata, which 3.0.0 ignores, so 3.0.0 reads the cache volume as 3.0.1 left it. The 3.0.0 behavior listed in [Cache integrity](../SECURITY.md#cache-integrity) returns. A part layout that 3.0.0 rewrites loses the mark 3.0.1 adds, so after upgrading again each of its parts is fetched from S3 once. To roll back to a 2.8 release, follow [Rolling back from 3.0.0](#rolling-back-from-300).
+Rolling back to 3.0.0 needs no step. 3.0.1 adds one field to an object's cached metadata, which 3.0.0 ignores, so 3.0.0 reads the cache volume as 3.0.1 left it. The 3.0.0 behavior that the [3.0.1 changelog](../CHANGELOG.md#301---2026-11-03) lists as fixed returns. A part layout that 3.0.0 rewrites loses the mark 3.0.1 adds, so after upgrading again each of its parts is fetched from S3 once. To roll back to a 2.8 release, follow [Rolling back from 3.0.0](#rolling-back-from-300).
 
 ## Upgrading to 3.0.0
 

@@ -32,11 +32,14 @@ deploy this software there; no configuration change makes it hold.
 **1. The proxy does not authenticate clients or authorize requests.** It holds no AWS credentials and
 cannot validate them. Amazon S3 remains the authorization boundary, but only for requests that reach
 S3, and a cache hit does not. Network controls are your access boundary, and they also decide who can
-use the proxy's capacity. Beyond two limits, `server.max_concurrent_requests` and
-`server.max_inflight_buffer_bytes`, the proxy is not hardened against a hostile client that can reach
-its listeners. Both limits apply per proxy and are shared by every client, and the second has no
-effect until you set it ([In-flight memory ceiling](docs/CONFIGURATION.md#in-flight-memory-ceiling)).
-Allow only clients you trust to reach the data-plane listeners.
+use the proxy's capacity. By default each proxy's data-plane listeners hold at most 10,000
+connections open, 2,500 of them from one client address, and the proxy handles at most 1,000
+requests at once ([Connection limits](docs/CONFIGURATION.md#connection-limits),
+[Max concurrent requests](docs/CONFIGURATION.md#max-concurrent-requests)). It closes a connection
+that sends no complete request head within `75s`, and bounds buffered bytes only when you set
+`server.max_inflight_buffer_bytes` ([In-flight memory ceiling](docs/CONFIGURATION.md#in-flight-memory-ceiling)).
+Beyond these limits, which every client shares, the proxy is not hardened against a hostile client
+that can reach its listeners. Allow only clients you trust to reach the data-plane listeners.
 
 **2. The cache volume is your boundary.** Anyone who can read the cache volume can read cached object
 data directly. Anyone who can write to it can influence what the proxy serves. The proxy cannot tell
@@ -49,12 +52,12 @@ and the proxy opens verified TLS to S3 on the upstream side. Point clients at th
 `HTTP_PROXY=https://<proxy-host>:3129` and `--endpoint-url http://s3.<region>.amazonaws.com`. The
 client hop is encrypted and responses are still cached, on-premises and across Regions. Where the
 network segment between clients and proxies is secure and cleartext on it is acceptable, a DNS zone
-that resolves S3's hostnames to the proxies is a simpler alternative: clients need no proxy setting
+that resolves S3's hostnames to the proxies is a simpler alternative. Clients then need no proxy setting
 and connect on port 80 (see accepted risk 5).
 
 **4. Plaintext and unvalidated-TLS upstream transports are opt-in development features.** The default
 upstream is verified TLS on port 443, with the certificate checked against the host the request
-named; for a bucket whose name contains a dot, addressed virtual-hosted, it is checked against the S3
+named. For a bucket whose name contains a dot, addressed virtual-hosted, it is checked against the S3
 endpoint name without the bucket (see [connection pooling](docs/CONNECTION_POOLING.md)). The overrides that waive that exist for local development
 and testing on a secure network segment, and the proxy logs a warning at startup naming each one.
 
@@ -102,12 +105,6 @@ users share the same cached responses; there is no per-user isolation. Condition
 the same rule: `cache.evaluate_conditions_from_cache` defaults to `true`, so within the TTL a request
 whose `If-Match` names the cached ETag is answered from cache.
 
-In 3.0.1, and possibly earlier releases, an entry stayed fresh for `get_ttl` from when consolidation
-recorded it rather than from when it was fetched. That is up to one `consolidation_interval` (`5s` by
-default) longer, and up to 5 minutes longer after a consolidation backlog or a restart. With page
-widening on, a page that consolidation had not yet recorded could also be served past `get_ttl`.
-3.0.2 counts `get_ttl` from the fetch on both paths.
-
 This is the model of any shared cache, including a CDN edge cache or a shared copy of downloaded
 files on an NFS export. The proxy does not weaken S3's security. It requires you to control access to
 the cache.
@@ -131,11 +128,11 @@ workloads or across tenants.
 The proxy stores object data as the client received it, compressed where the content compresses and
 byte-for-byte where it does not, and adds no encryption of its own. Object keys, sizes, and access patterns are visible in cache metadata.
 
-**Mitigations.** Encrypt the storage the cache runs on, at the layer that storage provides:
-file-system encryption at rest for a shared file system (Amazon FSx, Amazon EFS), volume encryption
-for a block volume (Amazon EBS), or host-level disk encryption for a local disk (dm-crypt, usually
-with LUKS), which encrypts the block device under the file system. The proxy caches data the
-requesting client was already authorized to read.
+**Mitigations.** Encrypt the storage the cache runs on, at the layer that storage provides. Use
+file-system encryption at rest for a shared file system (Amazon FSx, Amazon EFS) and volume
+encryption for a block volume (Amazon EBS). For a local disk, use host-level disk encryption
+(dm-crypt, usually with LUKS), which encrypts the block device under the file system. The proxy
+caches data the requesting client was already authorized to read.
 
 ### 4. A presigned URL's cached object outlives the URL's expiry
 
@@ -154,10 +151,10 @@ which sends every GET and HEAD to S3 for revalidation
 
 Requests to the HTTP listener and the forward proxy are not encrypted. From a client on the proxy's
 own host they stay on loopback. Across a network, SigV4 authenticates a request but provides no
-confidentiality, so an observer on that network segment captures the bucket and object
-key, the `Authorization` header including the caller's access key ID, and object payloads in both
+confidentiality. An observer on that network segment captures the bucket and object key, the
+`Authorization` header including the caller's access key ID, and object payloads in both
 directions. The secret access key is never transmitted and cannot be recovered from a captured
-request, but a captured request can be replayed against S3 until its timestamp ages out, and a
+request. A captured request can still be replayed against S3 until its timestamp ages out, and a
 captured presigned URL can be replayed for its remaining validity.
 
 The documented examples use `--endpoint-url http://s3.<region>.amazonaws.com` because the proxy can
@@ -188,9 +185,9 @@ balancer health check, a remote metrics scraper and the dashboard work without f
 
 The health endpoint reports status. The metrics endpoint and the dashboard expose cache statistics,
 bucket names and system information, and the dashboard adds a log viewer. None of them offers write
-operations or credentials. Each answers a request whatever its `Host` header names, so a web page
-open in a browser that can reach the listener, on the proxy host or through an SSH tunnel's local
-port, can read it by DNS rebinding, including when the listener is on loopback.
+operations or credentials. Each answers a request whatever its `Host` header names. A web page in a
+browser that can reach the listener, on the proxy host or through an SSH tunnel's local port, can
+therefore read it by DNS rebinding, even on loopback.
 
 **Mitigations.** Set `bind_address: "127.0.0.1"` on any listener no other host needs, and use an SSH
 tunnel for occasional remote access. Restrict any port left on `0.0.0.0` to its known sources with a
@@ -200,9 +197,9 @@ the proxy host. See [Dashboard](docs/DASHBOARD.md) § Security Considerations.
 ### 7. Two upstream transports for the same host share cache entries
 
 Cache entries are bound to the origin that populated them, identified by hostname. The identity does
-not include the port. If you configure two transports for the same host on different ports, for
-example TLS with certificate validation on one port and without it on another, both are treated as
-one origin and share cached data. Data fetched over the connection without certificate validation can
+not include the port. If you configure two transports for the same host on different ports, both
+are treated as one origin and share cached data. One example is TLS with certificate validation on
+one port and without it on another. Data fetched over the connection without certificate validation can
 then be served to a request that used the validated port.
 
 Relatedly, AWS GovCloud endpoints share the `amazonaws.com` suffix with the standard partition while
@@ -210,12 +207,12 @@ having a separate bucket namespace, so a bucket name present in both partitions 
 one origin.
 
 Only Amazon S3 endpoints share an AWS partition's identity. A request whose `Host` is under an AWS
-partition domain but is not an S3 endpoint whose cache key names the bucket it serves, such as an API
-Gateway or load balancer hostname, is forwarded uncached and never claims a bucket, so it cannot read
-or write another bucket's cached entries. In forward-proxy mode the cache key comes from the request
-target while S3 routes on the `Host` header, so a request whose `Host` header names a different host
-from its request target, or that carries more than one `Host` header, is refused with `400` rather
-than forwarded.
+partition domain is forwarded uncached unless that `Host` is an S3 endpoint whose cache key names
+the bucket it serves. Such a request, for example to an API Gateway or load balancer hostname, never
+claims a bucket, so it cannot read or write another bucket's cached entries. In forward-proxy mode
+the cache key comes from the request target while S3 routes on the `Host` header. A request whose
+`Host` header names a different host from its request target, or that carries more than one `Host`
+header, is therefore refused with `400` rather than forwarded.
 
 **Mitigations.** Both cases require you to configure the proxy against two origins that share a
 hostname or suffix. Use a separate proxy per origin where the distinction matters. Note that
@@ -251,22 +248,21 @@ Restrict which clients can reach the proxy, as for risk 1. See
 
 A cache that serves the wrong bytes gives a client data that does not belong to the object version
 or byte range its response headers name. This section describes how that could happen, what guards
-against it, what the guards do not cover, which releases were affected, and what to do.
+against it, what the guards do not cover, and what to do.
 
 ### How a client could receive the wrong bytes
 
 The proxy stores each cached range as a file on the cache volume, at a path that names the object
 and the range but not the object version. The object's ETag and headers are recorded in its cached
-metadata. When an object is overwritten in place by a client that does not go through the proxies,
-two versions of one key exist, and a range file of one version can end up listed under the other
-version's ETag. A read then returns one version's bytes under the other version's headers.
+metadata. When a client that does not go through the proxies overwrites an object in place, two
+versions of one key exist. A range file of one version can end up listed under the other version's
+ETag, and a read then returns one version's bytes under the other version's headers.
 
-Every known case needs an object overwritten in place outside the proxy, with two exceptions
-(see [Affected releases](#affected-releases)). One is an error reply that a 2.x release cached as
-object data. The other is a multipart upload that sent one part number twice at once with different
-bodies. Most
-cases also need concurrent fills of one range, a rolling upgrade, or a cache volume that a 2.x
-release wrote to. A deployment whose objects are each written once is exposed to none of the others.
+Every known case needs an object overwritten in place outside the proxy, with two exceptions. One
+is an error reply cached as object data. The other is a multipart upload that sends one part number
+twice at once with different bodies. Most cases also need concurrent fills of one range, proxies of
+two releases on one cache volume, or ranges cached with no file identity. A deployment whose objects
+are each written once is exposed to none of the others.
 
 ### What guards against it
 
@@ -278,14 +274,13 @@ release wrote to. A deployment whose objects are each written once is exposed to
   each other have the same identity.
 - **No identity, no serve.** A range whose cached metadata or pending journal entry records no file
   identity is refused and fetched from S3 again, counted in
-  `atomic_metadata.unverified_ranges_refused`. Every range a 2.x release cached is such a range.
-  Consolidation discards journal entries that list a range but record no file identity, instead of
-  listing them. It deletes
-  the range file the entry wrote if the file is already 10 minutes old when the entry is discarded
-  and no cached metadata or other pending entry names it, counted in
-  `atomic_metadata.retired_fill_files_unlinked`. A younger file is left to
-  [orphan recovery](docs/SHARED_STORAGE.md#orphan-recovery). A fill whose file identity cannot be
-  read is not cached.
+  `atomic_metadata.unverified_ranges_refused`. A fill whose file identity cannot be read is not
+  cached.
+- **Journal entries with no identity.** Consolidation discards a journal entry that lists a range
+  but records no file identity, instead of listing it. It deletes the range file the entry wrote if
+  the file is already 10 minutes old when the entry is discarded and no cached metadata or other
+  pending entry names it, counted in `atomic_metadata.retired_fill_files_unlinked`. A younger file is
+  left to [orphan recovery](docs/SHARED_STORAGE.md#orphan-recovery).
 - **One temporary file per fill.** Each fill writes its own temporary file, created only if no file
   of that name exists. Under the key's metadata lock, the fill publishes that file only if it is
   still the file the fill wrote.
@@ -298,22 +293,22 @@ release wrote to. A deployment whose objects are each written once is exposed to
   file already at its path in place if that file was modified in the last 10 minutes, and discards
   its own copy. The client is still answered from S3. A file that recent may come from another
   fill, of the same version or another, that consolidation has not yet listed, and replacing it
-  could leave this fill's bytes listed under that fill's ETag. The fill replaces a file that is at
-  least 10 minutes old, or that was last modified before the object's write-order file (`.wtok`)
-  was last written ([Directory hierarchy](docs/CACHE_INTERNALS.md#directory-hierarchy) says what
-  writes it). The age compares the file's
-  modification time, set by the file server, with the proxy's clock.
+  could leave this fill's bytes listed under that fill's ETag.
+- **Replacing a range file.** Such a fill replaces a file that is at least 10 minutes old, or that
+  was last modified before the object's write-order file (`.wtok`) was last written
+  ([Directory hierarchy](docs/CACHE_INTERNALS.md#directory-hierarchy) says what writes it). The age
+  compares the file's modification time, set by the file server, with the proxy's clock.
 - **The RAM cache.** A range copied into the RAM cache is served only while the cache volume's
   metadata still lists a range covering it, under the same ETag.
 - **Part layouts.** A part's layout is recorded only when the part's ETag matches the cached
-  object's, under the key's metadata lock, and is marked as checked. A layout without the mark,
-  which every release before 3.0.1 wrote, is discarded on its first read and each of its parts is
-  fetched from S3 once. Each discard logs one `info` line, `Cleared a part layout recorded before
-  3.0.1`, and no counter records it.
+  object's, under the key's metadata lock, and is marked as checked. A layout or part entry without
+  the mark is discarded when a read by part number first finds it, and each part it named is
+  fetched from S3 once. Each discard logs one `info` line beginning `Cleared a part layout`, and no
+  counter records it.
 - **Staged parts.** CompleteMultipartUpload checks that each part file it moves into place is the
   file the part's record was written for, and caches nothing for the upload when one is not. S3
-  still completes the upload. A part staged by a release before 3.0.2 records nothing to check
-  against and is not checked.
+  still completes the upload. A part record staged before an upgrade can name no file to check
+  against, and is then not checked.
 - **Error replies.** A range with no file identity whose bytes are an S3 XML error reply is refused
   whatever `cache.trust_unverified_ranges` is set to. Cached metadata with neither an ETag nor a
   `Last-Modified`, such as metadata built from an error reply, is never served. When it lists a
@@ -323,19 +318,13 @@ release wrote to. A deployment whose objects are each written once is exposed to
 
 - **`cache.trust_unverified_ranges: true` where objects are overwritten in place outside the
   proxy.** Ranges and pending journal entries with no file identity are then served and consolidated
-  unchecked, as 3.0.0 did, including another version's bytes and non-XML error bodies that a 2.x
-  release cached. A part layout entry recorded before 3.0.7 is still cleared the first time that
-  part is read by part number. No time limit ends such a serve: while the cached metadata names
-  the version S3 holds now, every revalidation gets `304` and renews the entry.
-- **A 2.x proxy on the same cache volume.** A 2.x proxy compares no versions when it fills,
-  consolidates or reads, so it keeps creating and serving listings of another version's bytes. It
-  also locks different files from 3.x proxies, so their metadata writes are not ordered against each
-  other. 3.0.1 proxies refuse the ranges it caches, so the fleet keeps fetching them from S3 until
-  it stops.
-- **A 3.0.0 proxy on the same cache volume.** A 3.0.0 proxy keeps the 3.0.0 behavior listed under
-  [Affected releases](#affected-releases). In particular, for an object with no cached metadata it
-  can replace a range file that a 3.0.1 proxy has just written, so that case stays open until every
-  proxy runs 3.0.1.
+  unchecked, including another version's bytes and cached error bodies other than S3 XML error
+  replies. A part entry without its mark is still discarded the first time its part is read by part
+  number. No time limit ends such a serve: while the cached metadata names the version S3 holds now,
+  every revalidation gets `304` and renews the entry.
+- **Proxies of releases that [Upgrading](docs/UPGRADING.md) does not support together on one cache
+  volume.** Each proxy applies only the guards of its own release, so a case this release closes
+  stays open while such a proxy writes to the cache volume.
 - **Origins that send no ETag.** The version checks compare ETags, so they cannot tell apart two
   versions of an object that an S3-compatible origin served without an ETag. Amazon S3 always sends
   one.
@@ -353,7 +342,8 @@ checksum, which the proxy reads after a frame's last block.
 - A buffered response decodes the whole file before sending anything, so it never sends damaged
   bytes.
 - A streamed response that runs to the end of a cached range holds its last chunk until the checksum
-  has been read, and ends short if the check fails, so the client receives an incomplete response.
+  has been read. If the check fails, the response ends short, so the client receives an incomplete
+  response.
 - A streamed response that ends before the end of its cached range can complete with damaged bytes,
   because the checksum comes after its last byte. A small range read from a large cached range is
   the common case.
@@ -364,66 +354,20 @@ count that keeps rising means the cache volume is returning damaged bytes; check
 
 ### Affected releases
 
-The guards above close each case in 3.0.1, or in 3.0.2 where the case says so, except as described
-under [What the guards do not cover](#what-the-guards-do-not-cover) and
-[Damaged range files](#damaged-range-files).
-
-- **Concurrent fills sharing one temporary file**: 3.0.0, between fills in one proxy, for example
-  concurrent `?partNumber=` GETs of one part. Public 1.6.7 to 2.8.4 shared one temporary file
-  between every proxy on the cache volume.
-- **A fill replacing a range file that another proxy had just written, for an object with no cached
-  metadata**: 3.0.0.
-- **Part layouts recorded across versions**: public 1.6.7 to 3.0.0, including public 2.8.1 and
-  public 2.8.2. Before 3.0.0 the other version's part bytes could be served as well. From public
-  2.2.0 to 2.8.4, a conditional `?partNumber=` GET was also answered from the cache without S3
-  evaluating its condition.
-- **One part number uploaded twice at once with different bodies**: public 3.0.0 and 3.0.1; earlier
-  releases were not examined. When the two bodies had the same compressed length and their part
-  files recorded modification times within 1 ms of each other, CompleteMultipartUpload could
-  publish one body's bytes under the other body's record. On ext4 with 10 ms timestamp ticks,
-  writes up to one tick apart can record identical times. Where S3 kept the recorded body, every later revalidation passed.
-  No known transfer manager sends one part number twice at once. 3.0.2 closes it.
-- **Journal entries with no file identity consolidated over another version's file**: 3.0.0.
-  Every 2.x release writes such entries, so the case could arise during a rolling upgrade from 2.x
-  or until the entries 2.x left on the cache volume were consolidated. 3.0.0 also writes one when
-  it cannot read the identity of a range file it has just written.
-- **Ranges and pending journal entries with no file identity served unchecked**: 3.0.0. Public 1.6.7
-  to 2.8.4 compared no versions when filling, consolidating or reading, so after an overwrite
-  outside the proxy a single proxy could cache another version's bytes under the cached ETag and
-  serve them.
-- **RAM copies served after the cache volume's copy was corrected**: 3.0.0, for up to
-  `cache.metadata_cache.refresh_interval` or, on page-widened reads, until `get_ttl` passed. Public
-  1.6.7 to 2.8.4 compared no versions in the RAM cache at all, which 3.0.0 fixed.
-- **A whole-object RAM copy answering another object's range**: public 1.6.7 to 3.0.0, with the
-  RAM cache enabled. A client that uploaded an LZ4 frame as `{key}:range:{start}:{end}` and read it
-  back through one proxy made that proxy answer those bytes of object `{key}` with the frame's
-  decoded content. Public 1.6.7 to 2.8.4 kept the entry until RAM eviction. 3.0.0 checked it against
-  the object's ETag within `cache.ram_cache_verification_interval`, so only an upload of the exact
-  bytes of an LZ4 `{key}` lasted until eviction. From 3.0.1 the `s3-proxy` binary keeps only
-  ranges in the RAM cache. Code that called the `s3_proxy` library crate's whole-object methods
-  could still store a whole object there through 3.0.1, and 3.0.2 removes those methods.
-- **A `304` renewing a wrong entry**: every public release from 1.6.7 to 3.0.0. Such an entry lasted
-  until eviction, a write through the proxy or another overwrite. Before 3.0.0 the default `get_ttl`
-  was about 10 years, so a wrong entry was rarely revalidated.
-- **Error replies cached as object data**: public 1.9.7 to 2.8.4 could cache an error reply to a
-  refetch, such as an S3 `403` after a range file was evicted, as range data and serve it as object
-  bytes. Where eviction had removed the object's whole cached metadata, a client that sent GET
-  without a HEAD first could receive the reply as the entire object, with status `200` and type
-  `application/xml`. 3.0.0 refused S3 XML error replies left on the cache volume and served other
-  error bodies, such as an intermediary's HTML error page.
-- **Damaged range files streamed as complete responses**: public 1.8.2 to 3.0.0.
+`CHANGELOG.md` lists each fixed case with the releases it affected, and `changelog-pre-v3.md` holds
+the notes of the 1.x and 2.x releases it names. [Upgrading](docs/UPGRADING.md) describes how to
+move a fleet to this release.
 
 ### What to do
 
-- Upgrade a fleet from 2.x in one pass: stop every proxy on the cache volume, replace the binary on
-  each, then start them. Upgrade from 3.0.0 the same way where objects are overwritten in place. See
-  [Upgrading to 3.0.1](docs/UPGRADING.md#upgrading-to-301).
+- Upgrade a fleet as [Upgrading](docs/UPGRADING.md) describes for each release between the one you
+  run and this one, including the upgrades that need every proxy on a cache volume replaced in one
+  pass.
 - Leave `cache.trust_unverified_ranges` at `false` unless every object is written once and never
   overwritten in place outside the proxy.
-- After upgrading a cache volume that a 2.x release wrote to, watch
-  `atomic_metadata.unverified_ranges_refused`. It rises while the ranges 2.x cached are fetched
-  again, then stays flat. A count that keeps rising most likely means a 2.x proxy is still writing
-  to the cache volume.
+- After an upgrade, watch `atomic_metadata.unverified_ranges_refused`. It rises while ranges cached
+  with no file identity are fetched again, then stays flat. A count that keeps rising most likely
+  means a 2.8 proxy is still writing to the cache volume.
 - Keep each proxy's clock within 10 minutes of the cache volume's file server, for example with NTP.
 - Watch `atomic_metadata.range_file_corruption_detected` for damaged storage.
 
@@ -444,22 +388,12 @@ cargo audit
 
 The pin is the release this review ran. When you update it, move it to a newer release you have tested.
 
-Advisories that are deferred rather than fixed are listed in `.cargo/audit.toml`, each with its
-reasoning inline. That file is the authoritative list, so read it as part of your review rather than
-taking the entries below as the current set; the policy is that every entry names why it is deferred
-and what would resolve it, and that entries are removed once they no longer apply rather than left as
-permanent waivers. One entry is present as this document was last reviewed:
-
-- `RUSTSEC-2026-0097` (`rand` 0.8): reached only through a development dependency used by
-  property-test macros, never linked into the release binary.
-
-It is an `unsound` advisory rather than a vulnerability, so `cargo audit` exits zero whether or not
-it is ignored; removing the entry changes what the command prints but not whether it passes. At this
-release the command reports no vulnerabilities and three warnings, which likewise do not fail it.
-They are `unsafe-libyaml` (RUSTSEC-2024-0449, unmaintained), reached through the YAML configuration
-parser, `pin-utils` (RUSTSEC-2026-0441, unmaintained), reached through `hyper` and `futures-util`,
-and a yanked `chacha20` release, reached through the DNS resolver. None is a vulnerability
-advisory.
+Advisories that are deferred rather than fixed are listed in `.cargo/audit.toml`, each with the
+reason it is deferred and what would resolve it. Read that file as part of your review, because it is
+the authoritative list. An entry is removed when its reason stops applying. `cargo audit` fails on a
+vulnerability advisory that the file does not ignore. It reports an unmaintained, unsound or yanked
+crate as a warning and still passes, so ignoring such an advisory changes what the command prints
+but not whether it passes.
 
 **Lints, promoted to errors.** This is a release gate, so it should be clean.
 
@@ -497,7 +431,8 @@ grep rust-version Cargo.toml
 
 ## Dependencies and supply chain
 
-- `Cargo.lock` is committed and shipped, so release builds are reproducible.
+- `Cargo.lock` is committed and shipped, so a build from this source uses the dependency versions
+  the release was built with.
 - `rust-toolchain.toml` pins the build toolchain. It is bumped deliberately, with the full check
   suite re-run under the new version.
 - `Cargo.toml` declares the minimum supported Rust version, which is lower than the build pin.
@@ -564,8 +499,8 @@ silence on a file is not evidence that the file was reviewed.
 | Credentials in logs (CWE-532) | Mitigated: presigned URL credentials are masked at the application log writer, in every line at every level, and the dashboard's log viewer masks them again | `mask_presigned_params` and the masking log writer in `src/logging.rs`; `read_log_file` in `src/dashboard.rs` | [`logging.log_level`](docs/CONFIGURATION.md#logging-configuration) | Run at `info`: masking covers presigned URL parameters, and `debug` and `trace` lines carry object keys and other request detail |
 | The log retention sweep follows symbolic links (CWE-59) | Accepted: anyone who can create entries in the log directories is already trusted | Not checked: the log directories are trusted | [Logging configuration](docs/CONFIGURATION.md#logging-configuration) | Give write access to the log directories only to the people who run the proxy, and keep them off the cache volume |
 | The bandwidth fairness class comes from the client's `User-Agent` (CWE-807) | Accepted: QoS divides bandwidth fairly and is not access control ([Fairness classes](docs/BANDWIDTH_QOS.md#fairness-classes-caller-or-bucket)) | `resolve_fairness_key` in `src/bandwidth_limiter.rs` | [`download_bandwidth.caller_id`](docs/CONFIGURATION.md#download-bandwidth-qos-configuration) | Leave caller keying off, its default, where clients cannot be trusted to name themselves |
-| Proxies of different releases on one cache volume (no single CWE) | Supported only as [Upgrading](docs/UPGRADING.md) describes for each release; [Cache integrity](#cache-integrity) lists the affected releases and what to do | See [Who the proxy trusts](#who-the-proxy-trusts) | None | Follow the upgrade and rollback steps for your release |
-| A race between fills, listings or a publish can serve one object version's bytes under another's headers (CWE-367, CWE-345) | Guarded: [Cache integrity](#cache-integrity) lists the guards, what they do not cover and the affected releases | The guards that section names | [`cache.trust_unverified_ranges`](docs/CONFIGURATION.md) | Leave `cache.trust_unverified_ranges` at `false` unless objects are never overwritten in place outside the proxy, and follow [What to do](#what-to-do) |
+| Proxies of different releases on one cache volume (no single CWE) | Supported only as [Upgrading](docs/UPGRADING.md) describes for each release; [What the guards do not cover](#what-the-guards-do-not-cover) says what mixing them leaves open | See [Who the proxy trusts](#who-the-proxy-trusts) | None | Follow the upgrade and rollback steps for your release |
+| A race between fills, listings or a publish can serve one object version's bytes under another's headers (CWE-367, CWE-345) | Guarded: [Cache integrity](#cache-integrity) lists the guards and what they do not cover | The guards that section names | [`cache.trust_unverified_ranges`](docs/CONFIGURATION.md) | Leave `cache.trust_unverified_ranges` at `false` unless objects are never overwritten in place outside the proxy, and follow [What to do](#what-to-do) |
 | Uploads are cached without the proxy checking everything S3 checks, and multipart part ETags are MD5 (CWE-20, CWE-328) | By design: the origin's success response decides whether an upload is cached ([Trust and integrity model](docs/ARCHITECTURE.md#trust-and-integrity-model)) | `SignedPutHandler` commits a cached upload only after a success response | [`cache.write_cache_enabled`](docs/CONFIGURATION.md#write-cache-basic-settings) | Request a SHA-256 checksum on multipart uploads where you need protection against a writer who controls the content |
 | `unsafe` blocks (Semgrep `unsafe` rules) | Accepted: the `unsafe` inventory under [What you can verify yourself](#what-you-can-verify-yourself) | The `grep` commands in that section list each block | None | Read each block |
 | Findings in test code: a credential-like string, an assertion that prints a fixture credential (CodeQL's cleartext logging), a generic key rule matching a test string, or a temporary directory (CWE-312, CWE-359, CWE-377, CWE-532, CWE-798) | Not shipped: compiled only when tests or examples are built, never into the release binary | `#[cfg(test)]` modules, `tests/` and `examples/`. A finding in a `src/` file is test code when its line lies inside a `#[cfg(test)]` module; `grep -n 'cfg(test)'` on the file locates each one. Every file under `src/cache/moved_fill_tests/` is test code, because `src/cache.rs` declares that module `#[cfg(test)]` | None | Nothing |
@@ -640,11 +575,11 @@ The unit runs as root by default, because binding ports 80 and 443 requires it. 
 uses the forward-proxy port or a load balancer that owns 80 and 443, the unit file documents the
 change to an unprivileged user with `AmbientCapabilities=CAP_NET_BIND_SERVICE`. Adjust
 `ReadWritePaths` to match your configured cache and log directories, and keep `StateDirectory` if
-you leave `logging.local_state_dir` at its default; `ProtectSystem=strict` makes
+you leave `logging.local_state_dir` at its default. `ProtectSystem=strict` makes
 everything else read-only, and a missing path fails at write time rather than at startup.
 
 **Upstream DNS.** By default the proxy resolves origin hostnames through the Google and Cloudflare
-public resolvers over unencrypted DNS and never reads `/etc/hosts`; `connection_pool.dns_servers`
+public resolvers over unencrypted DNS, and never reads `/etc/hosts`. Setting `connection_pool.dns_servers`
 replaces them for every upstream lookup: the connection pool, the HTTPS passthrough on port 443,
 CONNECT tunnels through the TLS proxy listener, and destination-policy lookups on the HTTP forwarding
 path. The proxy never reads `/etc/hosts` because an on-host
@@ -668,14 +603,12 @@ level. Restrict the log directories to the people who operate the proxy, because
 sweep acts on whatever they hold. The dashboard's log viewer shows the application log to anyone who
 can reach the dashboard, so restrict it the same way.
 
-**Cache size.** Cache capacity is limited by bytes only. A `cache.shared_storage.max_cached_objects`
-key in a configuration file is accepted and ignored, with a warning at startup. On a file system that
-limits its number of files, size that limit for the number of objects you expect to cache.
+**Cache size.** Cache capacity is limited by bytes only. On a file system that limits its number of
+files, size that limit for the number of objects you expect to cache.
 
 **Upgrades.** Upgrading replaces the binary and restarts the proxy; existing configuration keeps
-working. Before upgrading a fleet, read [Upgrading to 3.0.2](docs/UPGRADING.md#upgrading-to-302) and
-the section for each release you skip, including
-[Upgrading to 3.0.0](docs/UPGRADING.md#upgrading-to-300) when upgrading from 2.x.
+working. Before upgrading a fleet, read the section of [Upgrading](docs/UPGRADING.md) for the
+release you are installing and for each release you skip.
 
 ## Listening surface
 
@@ -712,14 +645,27 @@ connections per client at a load balancer, a firewall, or the host as well.
 
 ## Where verification happens
 
-**This repository ships no continuous-integration configuration.** There is no workflow file, no
-pipeline definition, and no status badge, so nothing here builds, lints, or tests the code on its own.
+The GitHub repository, `aws-samples/sample-s3-hybrid-cache`, runs two kinds of automation. GitHub
+code scanning runs CodeQL on the Rust code and the GitHub Actions workflow on every push to `main`
+and once a week. The release workflow, `.github/workflows/release-binaries.yml`, runs when a version
+tag is pushed. It builds `s3-proxy` for Linux on x86_64 and aarch64 with the toolchain that
+`rust-toolchain.toml` pins, and records a build-provenance attestation for each binary. It then
+publishes the binaries with a `SHA256SUMS` file. Neither runs the test suite, `cargo clippy` or
+`cargo fmt`.
+
+To check a release binary you downloaded:
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS   # the checksums the release published
+gh attestation verify <binary> --repo aws-samples/sample-s3-hybrid-cache   # the repository and commit it was built from
+```
 
 Tests are run before each release, in two places. The full unit and integration suite runs under
 `cargo test --release`, which you can run yourself and which is the same suite that gates a release.
 The maintainers also run an end-to-end suite, which is not included in this repository, against a
 live fleet and real S3, covering the caching, conditional-request, multipart,
-compression, range, and write-through paths.
+compression, range, and write-cache paths.
 
-Apart from that end-to-end suite, `cargo test --release` and the checks in "What you can verify
-yourself" above are the whole release gate.
+Besides the two suites, each release must pass the checks in
+[What you can verify yourself](#what-you-can-verify-yourself) and automated security reviews of the
+code, including the CodeQL results, and of the shipped documents.
