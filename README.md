@@ -12,7 +12,7 @@ Users with hybrid or on-premises workloads find Amazon S3 slow or costly to use 
 
 The same limits apply in the other direction, when compute runs in AWS and the data stays in an on-premises S3-compatible store. Every read crosses a Direct Connect or VPN link of fixed capacity, and each instance that reads a dataset pulls it across separately.
 
-This is particularly acute in healthcare, life sciences, quantitative trading, and autonomous driving, where large data volumes require frequent access with low latency and high throughput. Existing caching solutions don't support transparent authentication or shared storage, forcing users to either:
+This is particularly acute in healthcare, life sciences, quantitative trading, and autonomous driving, where large data volumes require frequent access with low latency and high throughput. Existing caching solutions don't support both transparent authentication and shared storage, forcing users to either:
 - Accept repeated DTO costs when multiple users access the same data
 - Configure caches with their own credentials, breaking IAM policies and S3 access controls
 - Run multiple independent caches that each pull the same data from S3
