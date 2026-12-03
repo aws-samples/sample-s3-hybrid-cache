@@ -235,6 +235,12 @@ file is a cache miss. [Error handling](ERROR_HANDLING.md) says how each error ca
 detected, which ones delete or repair files, and which leave them for a retry. The counters are
 `corruption_metadata_total`, `corruption_missing_range_total` and `disk_full_events_total`.
 
+### Write cache capacity reservation
+
+A PutObject reserves write-cache capacity with `CacheManager::try_reserve_write_cache` before it
+caches the body. The call returns a `WriteReservation` that releases the bytes when dropped, so a
+cancelled or panicking upload cannot leak capacity.
+
 ### Multipart upload handling
 
 While an upload is in progress, its parts are cached under `mpus_in_progress/{hash(uploadId)}/`
@@ -358,49 +364,18 @@ range rather than for the sum of all of them.
 
 ## Known limitations
 
-### Write cache
-
-The write cache is enabled by default (`cache.write_cache_enabled`). An object PUT through the
-proxy is cached on its way to S3, so it can be read from cache as soon as the upload succeeds.
-
-- **Capacity accounting is atomic.** A reservation goes through `try_reserve_write_cache()`,
-  which returns an RAII `WriteReservation` that is released on drop, so a cancelled or panicking
-  upload cannot leak capacity. Multipart uploads reserve against the declared content length on
-  the same path.
-- **The transition from write cache to read cache** runs before the freshness check, so the first
-  GET of a write-cached object honors `get_ttl`, including `get_ttl: 0`, which revalidates
-  against S3.
-- **Conflicts are checked at completion.** On any per-part ETag mismatch at
-  `CompleteMultipartUpload`, caching is skipped and the in-progress directory is removed, so the
-  cache never keeps an object it cannot show matches S3; see
-  [Multipart upload caching](MULTIPART_UPLOAD.md).
-
 ### Versioned requests
 
-A request with a `versionId` query parameter bypasses the cache and always goes to S3.
+A GET or HEAD with a `versionId` query parameter bypasses the cache and goes to S3; see
+[Versioned request handling](CACHING.md#versioned-request-handling).
 
 ### Part number requests
 
-A GET with `partNumber` (for example `GET /bucket/object?partNumber=5`) is cached when S3's
-response carries a `Content-Range` header; the part is stored as a range. An UploadPart (a PUT
-with `uploadId` and `partNumber`) is cached during the upload when the write cache is enabled and
-has capacity, and the parts become the object's ranges on `CompleteMultipartUpload`, readable at
-once.
-
-Part requests that are not cached:
-
-- Upload verification requests (`partNumber` with `uploadId`).
-- UploadPart requests beyond the write cache's capacity.
-- Responses without the S3 headers above.
-
-HEAD responses carry no multipart metadata (`x-amz-mp-parts-count`). For an object that was not
-write-cached, the first part request therefore goes to S3, which supplies the metadata, and later
-part requests can be served from cache:
-
-```bash
-aws s3api get-object --bucket my-bucket --key large-file.bin --part-number 1 part1.bin  # Miss: forwarded to S3, metadata cached
-aws s3api get-object --bucket my-bucket --key large-file.bin --part-number 1 part1-copy.bin  # Hit: served from the cached range
-```
+The proxy learns a part's byte range only from S3's response to a request for that part, or from
+a multipart upload completed through the proxy (the `part_ranges` map in the object's metadata).
+Until then, a GET for that part number goes to S3, even when a full-object GET has already cached
+every byte of the object. Later requests for the part can be served from the cache; see
+[Part number cache](CACHE_READ_PATHS.md#part-number-cache).
 
 ### TTL expiry in the RAM cache
 

@@ -5,7 +5,8 @@ figures and a quick start, see the [project README](../README.md).
 
 ## Start here
 
-Two decisions come first, and [Getting started](GETTING_STARTED.md) covers both:
+Decide how the proxy runs and how client traffic reaches it before anything else.
+[Getting started](GETTING_STARTED.md) covers both choices.
 
 1. **How the proxy runs.** Standard mode on ports 80 and 443, `proxy_only` mode on an
    unprivileged port with no `sudo`, or [in a container](DOCKER.md). The TLS proxy listener
@@ -21,46 +22,18 @@ Two decisions come first, and [Getting started](GETTING_STARTED.md) covers both:
 After that, the [configuration reference](CONFIGURATION.md) lists every field, and the
 [example configurations](examples/) include three loadable profiles.
 
-## I want to…
-
-| Goal | Go to |
-|---|---|
-| Install and run it for the first time | [Getting started](GETTING_STARTED.md) |
-| Run it in Docker or Kubernetes | [Docker deployment](DOCKER.md) |
-| Deploy a fleet on AWS, and size it | [AWS deployment](AWS_DEPLOYMENT.md) |
-| Look up what a configuration field does | [Configuration reference](CONFIGURATION.md) |
-| Upgrade an existing deployment | [Upgrading](UPGRADING.md) |
-| See what changed in a release | [Changelog](../CHANGELOG.md) |
-| Encrypt the client-to-proxy hop | [HTTP_PROXY with the TLS proxy listener](GETTING_STARTED.md#option-a-http_proxy-with-the-tls-proxy-listener-recommended) |
-| Put a load balancer in front of a fleet | [Layer 4 load balancer](GETTING_STARTED.md#option-b-layer-4-load-balancer) |
-| Review the security model before deploying | [Security](../SECURITY.md) |
-| Cache a MinIO, RustFS or other S3-compatible store | [Upstream transport overrides](CONFIGURATION.md#upstream-transport-overrides) |
-| Use S3 interface VPC endpoints (PrivateLink) | [S3 PrivateLink](GETTING_STARTED.md#s3-privatelink-interface-vpc-endpoints) |
-| Change caching behavior for some keys only | [Cache rules](CONFIGURATION.md#cache-rules) and the [worked examples](examples/) |
-| Know when the proxy can return data that differs from S3 | [Cache freshness](CACHE_FRESHNESS.md#when-the-proxy-can-return-data-that-differs-from-s3) |
-| Understand why a request missed the cache | [Caching](CACHING.md), then [cache freshness](CACHE_FRESHNESS.md) |
-| Look up a `/metrics` field | [Metrics reference](METRICS_REFERENCE.md) |
-| Interpret a metric, or infer cache savings | [Per-bucket metrics](METRICS.md) |
-| Export metrics to CloudWatch or Prometheus | [OTLP metrics](OTLP_METRICS.md) |
-| Watch it running in a browser | [Dashboard](DASHBOARD.md) |
-| Diagnose an error or recover a corrupt cache | [Error handling](ERROR_HANDLING.md) |
-| Tune throughput or latency | [Cache hit performance tuning](CONFIGURATION.md#cache-hit-performance-tuning) and [connection pooling](CONNECTION_POOLING.md) |
-| Cap origin download bandwidth or share it fairly | [Bandwidth QoS](BANDWIDTH_QOS.md) |
-| Cut upstream tail latency | [Hedged requests](HEDGING.md) |
-| Run a fleet of proxies on one cache volume | [Shared storage](SHARED_STORAGE.md) |
-| Route concurrent readers of the same bytes to one proxy | [Request-aware routing](REQUEST_AWARE_ROUTING.md) |
-| Cache on each proxy's local NVMe instead of a cache volume | [Local NVMe cache fleets](LOCAL_NVME_CACHE.md) |
-| Parse the access log | [Access log format](ACCESS_LOG_FORMAT.md) |
-| Build, test, or contribute | [Developer guide](DEVELOPER.md) |
-
 ## Deployment and operations
 
 - [Getting started](GETTING_STARTED.md): installation, deployment modes, client routing, the
-  TLS proxy listener and its certificate, load-balancer patterns, PrivateLink, access points,
-  Multi-Region Access Points, and fronting a plaintext or non-standard origin.
-- [Docker deployment](DOCKER.md): the container image, compose, the privilege model, and the
-  container-specific traps: bind-mount ownership, loopback binds, capabilities and distroless
-  health checks.
+  [TLS proxy listener](GETTING_STARTED.md#option-a-http_proxy-with-the-tls-proxy-listener-recommended)
+  and its certificate,
+  [load-balancer patterns](GETTING_STARTED.md#option-b-layer-4-load-balancer),
+  [PrivateLink](GETTING_STARTED.md#s3-privatelink-interface-vpc-endpoints), access points,
+  Multi-Region Access Points, and
+  [fronting a plaintext or non-standard origin](GETTING_STARTED.md#fronting-a-plaintext-or-non-standard-store-upstream_overrides).
+- [Docker deployment](DOCKER.md): the container image, compose, Kubernetes, the privilege model,
+  and the container-specific traps: bind-mount ownership, loopback binds, capabilities and
+  distroless health checks.
 - [AWS deployment](AWS_DEPLOYMENT.md): the reference architecture, instance and cache volume
   sizing, and NLB configuration for cross-Region and non-AWS origins.
 - [Upgrading](UPGRADING.md): the upgrade contract, per-release manual steps and default
@@ -84,7 +57,10 @@ After that, the [configuration reference](CONFIGURATION.md) lists every field, a
 ## Configuration
 
 - [Configuration reference](CONFIGURATION.md): every field, with its type, default, valid
-  range and validation.
+  range and validation. It also covers [cache rules](CONFIGURATION.md#cache-rules) for
+  per-key behavior, [upstream transport overrides](CONFIGURATION.md#upstream-transport-overrides)
+  for MinIO, RustFS and other S3-compatible origins, and
+  [cache-hit performance tuning](CONFIGURATION.md#cache-hit-performance-tuning).
 - [Annotated example configuration](../config/config.example.yaml): a `config.yaml` covering
   every option.
 - [Example configurations and cache rules](examples/): three loadable configuration profiles
@@ -100,10 +76,11 @@ After that, the [configuration reference](CONFIGURATION.md) lists every field, a
 - [Security](../SECURITY.md): the security model the proxy assumes, the risks it leaves with
   you, and the checks you can run yourself.
 - [Caching](CACHING.md): start here for the cache. It covers what is cached, what bypasses the
-  cache, and per-key rules. Four pages go deeper:
+  cache, and per-key rules. The pages below it go into more detail.
   - [Cache internals](CACHE_INTERNALS.md): on-disk and in-memory layout, sharding, cache-key
     derivation, access tracking, and the journal and size-tracking internals
-  - [Cache freshness](CACHE_FRESHNESS.md): TTLs, revalidation and conditional requests
+  - [Cache freshness](CACHE_FRESHNESS.md): TTLs, revalidation, conditional requests, and
+    [when the proxy can return data that differs from S3](CACHE_FRESHNESS.md#when-the-proxy-can-return-data-that-differs-from-s3)
   - [Cache read paths](CACHE_READ_PATHS.md): how a read is served:
     [range merging](CACHE_READ_PATHS.md#intelligent-range-merging),
     [page-aligned range caching](CACHE_READ_PATHS.md#page-aligned-range-caching),

@@ -63,9 +63,7 @@ Hybrid Cache for Amazon S3 provides a caching layer that serves repeat reads loc
 
 **Designed for On-Premises Deployments**
 - Run a fleet of proxies on one cache volume, such as an NFS export, for high availability
-- Scale out by adding proxies; they coordinate through the cache volume
-- No single point of failure: any proxy can serve cached content
-- Stateless proxies: proxies never talk to each other, and all coordination goes through the cache volume, so any proxy can be replaced
+- Scale out by adding proxies, with no single point of failure. Proxies never talk to each other and coordinate only through the cache volume, so any proxy can be replaced
 - Journal-based metadata updates: each proxy writes cache updates to its own journal file, and a background consolidator merges them atomically, so proxies do not race on the cache volume
 - Flexible cache storage: a single proxy with local disk may suit a hypervisor platform that provides high availability. A fleet uses any NFS-compatible file system: a dedicated NAS appliance, a file server VM, or file services built into a hypervisor platform
 
@@ -126,13 +124,11 @@ aws s3 cp s3://your-bucket/key ./local \
   --region us-east-1
 ```
 
-`HTTP_PROXY` selects the proxy connection. `--endpoint-url http://s3.<region>.amazonaws.com` selects a cacheable HTTP S3 endpoint; otherwise, the AWS CLI defaults to HTTPS and sends a CONNECT tunnel that the proxy cannot cache. The S3 hostname remains the request's signed `Host` value, so do not use the proxy hostname as the endpoint URL. SigV4 authenticates the HTTP request, but does not encrypt the client-to-proxy hop. That is acceptable here because this quick start runs the proxy on `127.0.0.1`, where traffic never leaves the host. Once the proxy is on a different host, use the TLS proxy listener (`HTTP_PROXY=https://<proxy-host>:3129`). See [What a cleartext hop exposes](docs/ARCHITECTURE.md#what-a-cleartext-hop-exposes).
+`HTTP_PROXY` selects the proxy connection. `--endpoint-url http://s3.<region>.amazonaws.com` selects a cacheable HTTP S3 endpoint; otherwise, the AWS CLI defaults to HTTPS and sends a CONNECT tunnel that the proxy cannot cache. The S3 hostname remains the request's signed `Host` value, so do not use the proxy hostname as the endpoint URL. SigV4 authenticates the HTTP request, but does not encrypt the client-to-proxy hop. That is acceptable here because this quick start runs the proxy on `127.0.0.1`, where traffic never leaves the host. Once the proxy is on a different host, use the TLS proxy listener (`HTTP_PROXY=https://<proxy-host>:3129`), so the client hop is encrypted and responses are still cached. See [What a cleartext hop exposes](docs/ARCHITECTURE.md#what-a-cleartext-hop-exposes). [Configure client routing](docs/GETTING_STARTED.md#3-configure-client-routing) covers every routing option.
 
 **Tip**: Set `AWS_ENDPOINT_URL_S3=http://s3.<region>.amazonaws.com` to avoid passing `--endpoint-url` on every S3 command for buckets in that Region.
 
 **On EC2 (or any host with IPs you don't want proxied)**, also set `NO_PROXY=169.254.169.254` so IMDS credential retrieval bypasses the proxy. Add other hosts to `NO_PROXY` as needed.
-
-**Beyond one host**: for clients on other hosts, enable the TLS proxy listener and set `HTTP_PROXY=https://<proxy-host>:3129`, so the client hop is encrypted and responses are still cached. Where the network segment between clients and proxies is secure and cleartext on it is acceptable, a DNS zone that resolves S3's hostnames to the proxies is a simpler alternative. [Configure client routing](docs/GETTING_STARTED.md#3-configure-client-routing) covers every option.
 
 **Deployment**: the prebuilt release binary, or `target/release/s3-proxy` from a build, is a single portable binary for the same architecture and Linux, with glibc 2.34 or newer for the release binary or at least the build host's for your own build ([Binary portability](docs/GETTING_STARTED.md#binary-portability)). Upgrading replaces the binary and restarts the proxy; existing configuration keeps working. Before upgrading a fleet to 3.0.0, read [Upgrading to 3.0.0](docs/UPGRADING.md#upgrading-to-300). A fleet on a release older than 2.8 first upgrades to a 2.8 release.
 
