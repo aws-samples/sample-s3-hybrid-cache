@@ -1103,7 +1103,6 @@ pub(crate) async fn forward_signed_request_streaming_verbatim_buffered(
 /// [`forward_signed_request_with_body`] for CompleteMultipartUpload's cache handler, which
 /// parses the result: a `2xx` is passed through, its result going to the work the handler
 /// registers with [`after_result`], and every other response is buffered.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward_completion_with_body(
     method: hyper::Method,
     uri: hyper::Uri,
@@ -1850,7 +1849,6 @@ impl ChunkedDecoder {
 /// # Returns
 ///
 /// Returns the S3 response on success
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward_signed_request_with_body(
     method: hyper::Method,
     uri: hyper::Uri,
@@ -1986,7 +1984,6 @@ fn header_block_advertises_chunked_transfer_encoding(header_block: &[u8]) -> boo
 /// It returns once the final response head has arrived, with the connection and every
 /// byte read so far ([`UpstreamHead`]), for the caller to buffer the rest or pass it
 /// through.
-#[allow(clippy::too_many_arguments)]
 async fn forward_and_await_head<B>(
     method: &hyper::Method,
     uri: &hyper::Uri,
@@ -2170,7 +2167,6 @@ where
 
 /// [`forward_and_await_head`], with the response read to its end under the completeness
 /// rules of [`has_complete_response_from_pos`] and buffered.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward_signed_request_streaming_buffered<B>(
     method: &hyper::Method,
     uri: &hyper::Uri,
@@ -2687,7 +2683,6 @@ async fn read_response_rest<S: AsyncRead + Unpin>(
 /// to CompleteMultipartUpload, CopyObject or UploadPartCopy ([`response_passes_through`])
 /// is passed through, its XML prolog as it arrives and its result document once the
 /// result's cache work has run ([`ResultHold`]); every other response is buffered.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward_signed_request_streaming<B>(
     method: &hyper::Method,
     uri: &hyper::Uri,

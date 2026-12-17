@@ -178,13 +178,25 @@ fn every_past_release_example_config_parses() {
 /// exits with the cache-directory error. Command-line overrides apply before validation, so the
 /// validated config is the file's own apart from `cache.cache_dir`.
 fn startup_verdict(config: &Path, blocked_cache_dir: &Path, home: &Path) -> Result<(), String> {
+    startup_verdict_with(config, blocked_cache_dir, home, &[], &[])
+}
+/// [`startup_verdict`] with extra command-line arguments and environment variables.
+fn startup_verdict_with(
+    config: &Path,
+    blocked_cache_dir: &Path,
+    home: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Result<(), String> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_s3-proxy"))
         .arg("-c")
         .arg(config)
         .arg("--cache-dir")
         .arg(blocked_cache_dir)
+        .args(args)
         .env_clear()
         .env("HOME", home)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -214,6 +226,35 @@ fn startup_verdict(config: &Path, blocked_cache_dir: &Path, home: &Path) -> Resu
     }
 }
 
+/// A minimal config (cache directory and log directories only) passes startup validation, and
+/// so does 3.0.8's example config, which sets every field of the removed RAM range cache, when
+/// the removed `--ram-cache-enabled` flag and `RAM_CACHE_ENABLED` variable are also given.
+#[test]
+fn a_minimal_config_and_a_3_0_8_config_with_the_removed_ram_switches_pass_startup_validation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let blocker = dir.path().join("not-a-directory");
+    std::fs::write(&blocker, b"").expect("create the blocking file");
+    let blocked_cache_dir = blocker.join("cache");
+    let minimal = dir.path().join("minimal.yaml");
+    std::fs::write(&minimal, MINIMAL_CONFIG).expect("write the minimal config");
+    assert_eq!(
+        startup_verdict(&minimal, &blocked_cache_dir, dir.path()),
+        Ok(()),
+        "a minimal config must pass startup validation"
+    );
+    let v308 = manifest_dir().join("tests/fixtures/config-corpus/3.0.8-version-bump.yaml");
+    assert_eq!(
+        startup_verdict_with(
+            &v308,
+            &blocked_cache_dir,
+            dir.path(),
+            &["--ram-cache-enabled"],
+            &[("RAM_CACHE_ENABLED", "true")],
+        ),
+        Ok(()),
+        "3.0.8's config with the removed flag and variable must pass startup validation"
+    );
+}
 #[test]
 fn every_past_release_example_config_passes_startup_validation() {
     let files = corpus_files();
@@ -490,6 +531,10 @@ fn every_documented_config_key_exists() {
 /// when one gains a key, this list gains it too, or an old config naming it fails the corpus walk
 /// below by name.
 const NAMED_REMOVED_KEYS: &[&str] = &[
+    "cache.ram_cache_enabled",
+    "cache.max_ram_cache_size",
+    "cache.ram_cache_shard_count",
+    "cache.ram_cache_verification_interval",
     "cache.ram_cache_flush_threshold",
     "cache.ram_cache_flush_on_eviction",
     "cache.metadata_cache.stale_handle_max_retries",

@@ -45,11 +45,7 @@ fn setup(cache_dir: &Path) -> Arc<CacheManager> {
     for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
         std::fs::create_dir_all(cache_dir.join(sub)).unwrap();
     }
-    Arc::new(CacheManager::new_with_defaults(
-        cache_dir.to_path_buf(),
-        false,
-        0,
-    ))
+    Arc::new(CacheManager::new_with_defaults(cache_dir.to_path_buf()))
 }
 
 fn object_metadata(etag: &str) -> ObjectMetadata {

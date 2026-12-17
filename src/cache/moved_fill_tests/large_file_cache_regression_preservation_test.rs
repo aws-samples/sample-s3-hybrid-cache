@@ -131,7 +131,7 @@ fn prop_store_range_produces_valid_bin_file() {
         rt.block_on(async {
             let temp_dir = tempfile::TempDir::new().unwrap();
             let mut cache_manager =
-                DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+                DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
             cache_manager.initialize().await.unwrap();
 
             let cache_key = "test-bucket/preservation-store-range";
@@ -173,7 +173,7 @@ fn prop_store_range_produces_valid_bin_file() {
             };
 
             // Decompress and verify content matches original
-            let compression_handler = crate::compression::CompressionHandler::new(0, true);
+            let compression_handler = crate::compression::CompressionHandler::new(true);
             let decompressed = match compression_handler
                 .decompress_with_algorithm(&compressed_data, CompressionAlgorithm::Lz4)
             {
@@ -218,7 +218,7 @@ fn prop_store_range_leaves_zero_tmp_files() {
         rt.block_on(async {
             let temp_dir = tempfile::TempDir::new().unwrap();
             let mut cache_manager =
-                DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+                DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
             cache_manager.initialize().await.unwrap();
 
             let cache_key = "test-bucket/preservation-tmp-cleanup";
@@ -287,7 +287,7 @@ fn prop_single_task_incremental_equivalent_to_store_range() {
             // --- Incremental write (single task, no contention) ---
             let incr_dir = tempfile::TempDir::new().unwrap();
             let incr_cache =
-                DiskCacheManager::new(incr_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+                DiskCacheManager::new(incr_dir.path().to_path_buf(), true, false, 1_048_576);
             incr_cache.initialize().await.unwrap();
 
             let cache_key = "test-bucket/preservation-equivalence";
@@ -336,7 +336,7 @@ fn prop_single_task_incremental_equivalent_to_store_range() {
             // --- Single-shot store_range ---
             let shot_dir = tempfile::TempDir::new().unwrap();
             let mut shot_cache =
-                DiskCacheManager::new(shot_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+                DiskCacheManager::new(shot_dir.path().to_path_buf(), true, false, 1_048_576);
             shot_cache.initialize().await.unwrap();
 
             if let Err(e) = shot_cache
@@ -378,7 +378,7 @@ fn prop_single_task_incremental_equivalent_to_store_range() {
                 }
             };
 
-            let compression_handler = crate::compression::CompressionHandler::new(0, true);
+            let compression_handler = crate::compression::CompressionHandler::new(true);
 
             let incr_decompressed = match compression_handler
                 .decompress_with_algorithm(&incr_compressed, CompressionAlgorithm::Lz4)

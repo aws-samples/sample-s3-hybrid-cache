@@ -21,7 +21,7 @@ use tempfile::TempDir;
 async fn test_corrupted_metadata_handling() {
     let temp_dir = TempDir::new().unwrap();
     let cache_manager =
-        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
     cache_manager.initialize().await.unwrap();
 
     let cache_key = "test-bucket/test-object";
@@ -52,7 +52,7 @@ async fn test_corrupted_metadata_handling() {
 async fn test_empty_metadata_handling() {
     let temp_dir = TempDir::new().unwrap();
     let cache_manager =
-        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
     cache_manager.initialize().await.unwrap();
 
     let cache_key = "test-bucket/test-object";
@@ -78,7 +78,7 @@ async fn test_empty_metadata_handling() {
 async fn test_missing_range_file_handling() {
     let temp_dir = TempDir::new().unwrap();
     let cache_manager =
-        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
     cache_manager.initialize().await.unwrap();
 
     let cache_key = "test-bucket/test-object";
@@ -139,7 +139,7 @@ async fn test_missing_range_file_handling() {
 async fn test_disk_space_exhaustion_handling() {
     let temp_dir = TempDir::new().unwrap();
     let mut cache_manager =
-        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
     cache_manager.initialize().await.unwrap();
 
     let cache_key = "test-bucket/test-object";
@@ -172,7 +172,10 @@ async fn test_disk_space_exhaustion_handling() {
         .await;
 
     // Restore permissions for cleanup
-    #[allow(clippy::permissions_set_readonly_false)]
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "test cleanup: restores write access so the temporary directory can be deleted"
+    )]
     {
         let mut perms = std::fs::metadata(&ranges_dir).unwrap().permissions();
         perms.set_readonly(false);
@@ -187,7 +190,7 @@ async fn test_disk_space_exhaustion_handling() {
 async fn test_error_recovery_no_crash() {
     let temp_dir = TempDir::new().unwrap();
     let cache_manager =
-        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
     cache_manager.initialize().await.unwrap();
 
     // Create multiple corrupted metadata files
@@ -222,7 +225,7 @@ async fn test_error_recovery_no_crash() {
 async fn an_etag_mismatch_invalidation_leaves_only_the_new_versions_ranges() {
     let temp_dir = TempDir::new().unwrap();
     let mut cache_manager =
-        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
     cache_manager.initialize().await.unwrap();
 
     let cache_key = "test-bucket/test-object";

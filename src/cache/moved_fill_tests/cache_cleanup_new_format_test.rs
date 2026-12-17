@@ -91,7 +91,7 @@ async fn create_test_cache_manager(cache_dir: std::path::PathBuf) -> Arc<CacheMa
     // so could not interleave with the test on a current-thread runtime.
     seed_validation_metadata(&cache_dir);
 
-    let cache_manager = Arc::new(CacheManager::new_with_defaults(cache_dir, false, 0));
+    let cache_manager = Arc::new(CacheManager::new_with_defaults(cache_dir));
 
     // Must call create_configured_disk_cache_manager() to set up the JournalConsolidator
     let _disk_cache = cache_manager.create_configured_disk_cache_manager();

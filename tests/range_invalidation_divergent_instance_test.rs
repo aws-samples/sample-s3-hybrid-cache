@@ -179,7 +179,7 @@ async fn instance(
 ) -> (DiskCacheManager, Arc<Mutex<HybridMetadataWriter>>) {
     // Compression off, so `compressed_size` equals the body length and nothing here depends on
     // a compression ratio.
-    let mut manager = DiskCacheManager::new(cache_dir.to_path_buf(), false, 1024, false, 1_048_576);
+    let mut manager = DiskCacheManager::new(cache_dir.to_path_buf(), false, false, 1_048_576);
     manager.initialize().await.expect("disk cache init");
 
     let journal_manager = Arc::new(JournalManager::new(

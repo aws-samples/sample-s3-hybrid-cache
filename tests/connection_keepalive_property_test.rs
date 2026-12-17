@@ -18,11 +18,13 @@ struct ConnectionPool {
 
 #[derive(Debug, Clone)]
 struct ConnectionMetadata {
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "the mock mirrors a real connection's fields; the properties never read this one"
+    )]
     id: String,
     ip: IpAddr,
     endpoint: String,
-    #[allow(dead_code)]
     created_at: SystemTime,
     last_used: SystemTime,
     request_count: u64,

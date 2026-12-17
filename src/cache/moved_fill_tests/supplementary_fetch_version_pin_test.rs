@@ -231,10 +231,8 @@ impl crate::S3ClientApi for VersionedS3 {
 
 fn test_config() -> Arc<Config> {
     let mut config = Config::default();
-    // One request takes one path: no coalescing layer, no RAM tier in front of
-    // the disk lookup.
+    // One request takes one path: no coalescing layer in front of the disk lookup.
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     // Skip the range path's early full-object shortcut so the range lookup and
     // the revalidation branch run.
     config.cache.full_object_check_threshold = 512;
@@ -245,8 +243,6 @@ async fn make_infra(config: &Arc<Config>) -> (TempDir, Arc<CacheManager>, Arc<Ra
     let temp_dir = TempDir::new().expect("tempdir");
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         temp_dir.path().to_path_buf(),
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -267,7 +263,6 @@ async fn make_infra(config: &Arc<Config>) -> (TempDir, Arc<CacheManager>, Arc<Ra
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     ));
     let disk_cache_manager = Arc::new(tokio::sync::RwLock::new(
@@ -410,7 +405,6 @@ struct Served {
     body: Vec<u8>,
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn range_get(
     cache_key: &str,
     range: &str,
@@ -1311,14 +1305,11 @@ async fn widened_straddle_over_two_pending_adds_of_one_version_is_a_hit() {
         );
     }
 }
-///RAM interplay. A read of page 0 alone in the shared-`.bin` state must not
-/// put a RAM page whose label names another version than its bytes, and a later
+/// A read of page 0 alone in the shared-`.bin` state serves one version, and a later
 /// straddle that knows version 1 must still serve one version.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shared_bin_page_is_never_promoted_to_ram_under_another_versions_label() {
-    let mut config = (*test_config()).clone();
-    config.cache.ram_cache_enabled = true;
-    let config = Arc::new(config);
+async fn shared_bin_page_then_a_straddle_serves_one_version() {
+    let config = test_config();
     let (_t, cache_manager, range_handler) = make_infra(&config).await;
     let key = "bucket/pin-shared-bin-ram.bin";
     shared_bin_state(key, &cache_manager).await;
@@ -1336,29 +1327,6 @@ async fn shared_bin_page_is_never_promoted_to_ram_under_another_versions_label()
     )
     .await;
     assert_one_version_etag_optional(&first, "shared .bin, page 0 alone");
-    // Promotion may finish after the response; give it a bounded moment.
-    for _ in 0..20 {
-        if cache_manager
-            .get_range_from_ram_cache_hit(key, 0, PAGE_SIZE - 1, Duration::from_secs(3600))
-            .is_some()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    if let Some(hit) =
-        cache_manager.get_range_from_ram_cache_hit(key, 0, PAGE_SIZE - 1, Duration::from_secs(3600))
-    {
-        let bytes_version =
-            body_version(&hit.data).unwrap_or_else(|mix| panic!("MIXED RAM PAGE: {}", mix));
-        assert_eq!(
-            unquote(&hit.etag),
-            unquote(bytes_version),
-            "RAM PAGE LABELLED WITH ANOTHER VERSION: label={} bytes={}",
-            hit.etag,
-            bytes_version
-        );
-    }
     let second = range_get(
         key,
         &format!("bytes={}-{}", PAGE_SIZE - 6, PAGE_SIZE + 5),

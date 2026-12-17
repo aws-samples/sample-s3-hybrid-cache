@@ -62,11 +62,7 @@ fn setup(cache_dir: &std::path::Path) -> CacheManager {
         std::fs::create_dir_all(cache_dir.join(sub)).unwrap();
     }
 
-    let manager = CacheManager::new_with_defaults(
-        cache_dir.to_path_buf(),
-        false, // ram_cache_enabled — irrelevant here, and off keeps the test cheap
-        0,
-    );
+    let manager = CacheManager::new_with_defaults(cache_dir.to_path_buf());
 
     // Wires the journal consolidator into the manager as a side effect.
     let _ = manager.create_configured_disk_cache_manager();

@@ -1,6 +1,6 @@
 [package]
 name = "s3-proxy"
-version = "3.0.8"
+version = "3.1.0"
 edition = "2021"
 # MSRV. `time` and `hickory-{resolver,proto,net}` declare rust-version = "1.88", so the floor
 # cannot go below 1.88 whatever this crate does. 1.89 is retained rather than lowered to 1.88:
@@ -12,6 +12,20 @@ rust-version = "1.89"
 # opt-level-3 test crates, each with the whole library, dominates the time of a full test run.
 autotests = false
 
+# Lint levels for every target of the package: lib, binary, tests and examples.
+[lints.clippy]
+# `warn`, not `deny`: the gate's `cargo clippy --all-targets --all-features -- -D warnings` and CI's
+# `cargo clippy -- -D warnings` make every warning an error, so `warn` is fatal wherever it is checked,
+# and a plain `cargo clippy` still lists every site in one run.
+# Every `#[allow]` and `#[expect]` says why the lint is wrong at its site. Prefer `#[expect]`: rustc
+# reports one that no longer fires (`unfulfilled_lint_expectations`), so a stale suppression fails.
+allow_attributes_without_reason = "warn"
+# Module files are `foo.rs` beside `foo/`, never `foo/mod.rs`.
+mod_module_files = "warn"
+# Allowed for the whole package. The 118 functions it fired on take 8 to 25 arguments with no natural
+# break, so a raised threshold would still need per-site allows (50 at 10, 13 at 15), and a parameter
+# struct per function would only rename the arguments at each call site.
+too_many_arguments = "allow"
 [dependencies]
 # Async runtime and HTTP server
 tokio = { version = "1.0", features = ["full"] }
@@ -154,9 +168,6 @@ path = "examples/presigned_url_demo.rs"
 [[example]]
 name = "resolve_settings_bench"
 path = "examples/resolve_settings_bench.rs"
-[[example]]
-name = "ram_cache_shard_contention_bench"
-path = "examples/ram_cache_shard_contention_bench.rs"
 
 # ─── Profile tuning: reduce peak linker memory during test builds ───
 # The lib-test binary links the entire crate + heavy deps (tokio-full, hyper-full,
@@ -193,18 +204,31 @@ codegen-units = 16
 # `autotests = false` turns off cargo's automatic one-target-per-tests/*.rs rule, which made every
 # test run compile and link 255 opt-level-3 crates that each link the whole library.
 # Each `group_*` target compiles many tests/*.rs files as modules of one binary; the files do not
-# move and their contents are unchanged. The targets listed after the groups keep their own
-# process because their verdict depends on state shared by the whole process (a #[global_allocator],
-# a global tracing subscriber, a process-global counter or a process-wide _for_tests seam) or on a
-# timing budget, so a second file in the same binary could perturb them. The comment above each
-# gives the reason.
+# move and their contents are unchanged. Both `cargo test --release` and `cargo nextest run --release`
+# run every target. `cargo test` runs one binary at a time and a binary's tests as threads of one
+# process; nextest (.config/nextest.toml, the runner the gate uses) runs each test in a process of its
+# own, several at once. The targets after the groups keep their own binary for one of these reasons,
+# given in the comment above each:
+#   - a #[global_allocator] (one per binary);
+#   - process-global state (statics, counters, a tracing subscriber, `*_for_tests` seams) that
+#     another file's tests disturb when `cargo test` runs them in one process; nextest alone would
+#     not need the target;
+#   - a timing budget: the verdict compares a wall time or a rate, or waits on a bounded fixture.
+#     Under `cargo test` its own binary runs with no other binary beside it; under nextest the
+#     `timing` test group runs each of its tests with no other test beside it;
+#   - a process model of its own, or a manual command that names the target.
 #
 # A new tests/*.rs file is NOT picked up automatically. Register it in one of two ways: add a
-# `#[path = "<file>.rs"]` / `mod <stem>;` pair to the tests/group_*.rs for its subject, or, if it
-# holds process-global state, give it a [[test]] entry below with the reason as a comment.
+# `#[path = "<file>.rs"]` / `mod <stem>;` pair to the tests/group_*.rs for its subject, or, if one of
+# the reasons above applies, give it a [[test]] entry below with the reason as a comment (and, for a
+# timing budget, add it to the `timing` group's filter in .config/nextest.toml).
 [[test]]
 name = "group_config"
 path = "tests/group_config.rs"
+
+[[test]]
+name = "group_coordination"
+path = "tests/group_coordination.rs"
 
 [[test]]
 name = "group_eviction"
@@ -231,10 +255,6 @@ name = "group_other"
 path = "tests/group_other.rs"
 
 [[test]]
-name = "group_ramtier"
-path = "tests/group_ramtier.rs"
-
-[[test]]
 name = "group_readpath"
 path = "tests/group_readpath.rs"
 
@@ -247,27 +267,19 @@ name = "group_write"
 path = "tests/group_write.rs"
 
 # Isolated targets: one binary each, reason per line.
-# buffered_serve_memory_bound_test: #[global_allocator] at :97 (one per binary) and process-global buffered_serve_*_total() counters
+# buffered_serve_memory_bound_test: #[global_allocator] at :97 (one per binary), measuring the heap a buffered serve holds
 [[test]]
 name = "buffered_serve_memory_bound_test"
 path = "tests/buffered_serve_memory_bound_test.rs"
 
-# cache_logging_test: installs a global tracing subscriber (a test writer, for the rig's log output); it asserts on the range handler's results, not on captured log lines
-[[test]]
-name = "cache_logging_test"
-path = "tests/cache_logging_test.rs"
 
-# cache_lookup_diagnostic_test: installs a global tracing subscriber
-[[test]]
-name = "cache_lookup_diagnostic_test"
-path = "tests/cache_lookup_diagnostic_test.rs"
 
-# connection_keepalive_benchmark: asserts a requests-per-second comparison between two connection modes; the group's parallelism is that measurement's noise floor
+# connection_keepalive_benchmark: timing (nextest `timing` group): asserts a requests-per-second comparison between two connection modes, so concurrent tests are that measurement's noise floor
 [[test]]
 name = "connection_keepalive_benchmark"
 path = "tests/connection_keepalive_benchmark.rs"
 
-# consolidation_cycle_cost_scaling_test: its own doc comment at :23 requires --test-threads=1 because both tests drive process-global st_size pass state
+# consolidation_cycle_cost_scaling_test: its doc comment's manual measurement command (`cargo test --test consolidation_cycle_cost_scaling_test -- --ignored`) names this target; the process-global st_size pass state its tests share needs no binary of its own under nextest
 [[test]]
 name = "consolidation_cycle_cost_scaling_test"
 path = "tests/consolidation_cycle_cost_scaling_test.rs"
@@ -282,183 +294,192 @@ path = "tests/consolidation_journal_read_memory_test.rs"
 name = "consolidation_journal_offset_index_cost_test"
 path = "tests/consolidation_journal_offset_index_cost_test.rs"
 
-# write_invalidation_journal_cost_test: the process-wide /proc/self/io rchar counter, measuring the journal bytes one write invalidation reads, and an ignored wall-time test
+# write_invalidation_journal_cost_test: its doc comment's manual measurement command (`cargo test --test write_invalidation_journal_cost_test -- --ignored`) names this target; the process-wide /proc/self/io rchar counter it reads needs no binary of its own under nextest
 [[test]]
 name = "write_invalidation_journal_cost_test"
 path = "tests/write_invalidation_journal_cost_test.rs"
 
-# eviction_activity_set_traversal_test: FAILED 2/3 grouped and passed 3/3 filtered to its own tests in the same binary: asserts a journal-set read count against a ceiling of 2, and the group's neighbours push it to 3
-[[test]]
-name = "eviction_activity_set_traversal_test"
-path = "tests/eviction_activity_set_traversal_test.rs"
 
-# eviction_lock_performance_test: FAILED grouped: asserts a stale-lock-check duration budget, which the group's intra-binary parallelism overruns
+# eviction_lock_performance_test: timing (nextest `timing` group): asserts a stale-lock-check duration budget, which concurrent load overran when it was grouped
 [[test]]
 name = "eviction_lock_performance_test"
 path = "tests/eviction_lock_performance_test.rs"
 
-# hedged_fetch_wiring_test: hedged_fetch::get_global_metrics() process-global singleton; first init enables hedging for the whole process; negative assertions
-[[test]]
-name = "hedged_fetch_wiring_test"
-path = "tests/hedged_fetch_wiring_test.rs"
 
 # hit_stream_memory_test: #[global_allocator] (one per binary) measuring the live heap of stalled cache hits
 [[test]]
 name = "hit_stream_memory_test"
 path = "tests/hit_stream_memory_test.rs"
 
-# hit_stream_throughput_test: cache-hit MB/s and CPU per GB for streamed-hit arms (chunk size, disk queue depth) on process-global seams; a second test in the binary would perturb the timing
+# hit_stream_throughput_test: timing (nextest `timing` group): cache-hit MB/s and CPU per GB for streamed-hit arms (chunk size, disk queue depth); concurrent tests perturb the rate
 [[test]]
 name = "hit_stream_throughput_test"
 path = "tests/hit_stream_throughput_test.rs"
 
-# invalidate_meta_slot_lock_test: mutates the same process-global slot acquire wait budget (set_slot_acquire_wait_budget)
-[[test]]
-name = "invalidate_meta_slot_lock_test"
-path = "tests/invalidate_meta_slot_lock_test.rs"
 
-# maintenance_passes_off_cycle_test: FAILED grouped, passes alone: times the first consolidation cycle, which is the same process-global st_size fold cadence
+# maintenance_passes_off_cycle_test: timing (nextest `timing` group): times the first consolidation cycle against the st_size fold's tail; it FAILED grouped and passes alone
 [[test]]
 name = "maintenance_passes_off_cycle_test"
 path = "tests/maintenance_passes_off_cycle_test.rs"
 
-# metadata_lock_metrics_test: reads the same process-global metadata_lock_* counters
-[[test]]
-name = "metadata_lock_metrics_test"
-path = "tests/metadata_lock_metrics_test.rs"
 
-# multipart_write_cache_signed_range_race_e2e: installs a global tracing subscriber and sets process-wide _for_tests seams
-[[test]]
-name = "multipart_write_cache_signed_range_race_e2e"
-path = "tests/multipart_write_cache_signed_range_race_e2e.rs"
 
-# origin_marker_test: origin_identity module-level bypass counters, asserted by equality
-[[test]]
-name = "origin_marker_test"
-path = "tests/origin_marker_test.rs"
-# logging_request_level_test: LoggerManager::initialize installs the process-global tracing
-# subscriber, and the checks read the application-log file it writes, so the process is its own.
-[[test]]
-name = "logging_request_level_test"
-path = "tests/logging_request_level_test.rs"
 
 # pending_journal_lookup_cost_test: #[global_allocator] (one per binary) measuring one journal lookup's peak heap
 [[test]]
 name = "pending_journal_lookup_cost_test"
 path = "tests/pending_journal_lookup_cost_test.rs"
 
-# pending_journal_lookup_throughput_test: compares journal-lookup rates; a second test in the binary would perturb the timing
+# pending_journal_lookup_throughput_test: timing (nextest `timing` group): compares journal-lookup rates; concurrent tests perturb the timing
 [[test]]
 name = "pending_journal_lookup_throughput_test"
 path = "tests/pending_journal_lookup_throughput_test.rs"
 
-# permit_lifetime_integration_test: reads the process-global monotonic permits_held_peak() high-water mark (its own doc comment at :632)
-[[test]]
-name = "permit_lifetime_integration_test"
-path = "tests/permit_lifetime_integration_test.rs"
 
-# put_pre_body_awaits_bounded_test: the origin-marker claim it stalls is first-write-per-bucket-per-process
+# put_pre_body_awaits_bounded_test: timing (nextest `timing` group): asserts each pre-body await returns within its bound plus a margin, a wall-time budget concurrent load can overrun
 [[test]]
 name = "put_pre_body_awaits_bounded_test"
 path = "tests/put_pre_body_awaits_bounded_test.rs"
 
-# ram_verify_ioerror_logging_test: installs a global tracing subscriber
-[[test]]
-name = "ram_verify_ioerror_logging_test"
-path = "tests/ram_verify_ioerror_logging_test.rs"
 
-# revalidated_hit_throughput_test: compares revalidated-hit rates; a second test in the binary would perturb the timing
+# revalidated_hit_throughput_test: timing (nextest `timing` group): compares revalidated-hit rates; concurrent tests perturb the timing
 [[test]]
 name = "revalidated_hit_throughput_test"
 path = "tests/revalidated_hit_throughput_test.rs"
 
-# slot_lock_guard_conversion_test: reads metadata_lock_*_total() globals and sets the process-global slot acquire wait budget
-[[test]]
-name = "slot_lock_guard_conversion_test"
-path = "tests/slot_lock_guard_conversion_test.rs"
 
-# st_size_fold_cold_volume_start_test: FAILED grouped, passes alone: the st_size fold cadence is process-global (st_size_fold.rs LAST_FOLD_COMPLETED_SECS), so a neighbour's fold makes the volume look fresh
-[[test]]
-name = "st_size_fold_cold_volume_start_test"
-path = "tests/st_size_fold_cold_volume_start_test.rs"
 
-# st_size_fold_enumeration_failure_retry_test: FAILED grouped, passes alone: same process-global st_size fold cadence
-[[test]]
-name = "st_size_fold_enumeration_failure_retry_test"
-path = "tests/st_size_fold_enumeration_failure_retry_test.rs"
 
-# st_size_fold_restart_cadence_test: FAILED grouped, passes alone: same process-global st_size fold cadence
-[[test]]
-name = "st_size_fold_restart_cadence_test"
-path = "tests/st_size_fold_restart_cadence_test.rs"
 
-# st_size_fold_seed_jitter_test: FAILED grouped, passes alone: same process-global st_size fold cadence
-[[test]]
-name = "st_size_fold_seed_jitter_test"
-path = "tests/st_size_fold_seed_jitter_test.rs"
 
-# st_size_fold_test: calls run_st_size_fold directly, which writes the same process-global cadence statics the six above read
-[[test]]
-name = "st_size_fold_test"
-path = "tests/st_size_fold_test.rs"
 
-# st_size_fold_wiring_test: FAILED grouped, passes alone: same process-global st_size fold cadence, reached through a consolidation cycle
-[[test]]
-name = "st_size_fold_wiring_test"
-path = "tests/st_size_fold_wiring_test.rs"
 
-# write_through_headers_and_multipart_test: FAILED grouped, passes alone: await_meta's bounded fixture wait is overrun by the group's wider intra-binary parallelism
+# write_through_headers_and_multipart_test: timing (nextest `timing` group): FAILED grouped, passes alone: await_meta's bounded fixture wait is overrun by the group's wider intra-binary parallelism
 [[test]]
 name = "write_through_headers_and_multipart_test"
 path = "tests/write_through_headers_and_multipart_test.rs"
 
-# multipart_http_proxy_test: bounded fixture waits against a real HttpProxy, the shape of write_through_headers_and_multipart_test above (not measured grouped)
+# multipart_http_proxy_test: timing (nextest `timing` group): bounded fixture waits against a real HttpProxy, the shape of write_through_headers_and_multipart_test above (not measured grouped)
 [[test]]
 name = "multipart_http_proxy_test"
 path = "tests/multipart_http_proxy_test.rs"
-# volume_stall_breaker_test: sets the process-global volume-stall statics (set_probe_fails_for_tests)
+# two_proxies_one_volume_slot_lock_test: timing (nextest `timing` group): its queued acquisition's
+# refusal rests on a bounded wait
+[[test]]
+name = "two_proxies_one_volume_slot_lock_test"
+path = "tests/two_proxies_one_volume_slot_lock_test.rs"
+# metadata_lock_retry_schedule_test: timing (nextest `timing` group): it sets the process-wide
+# slot-lock wait budget, reads process-wide lock counters, and its verdicts rest on wall time
+[[test]]
+name = "metadata_lock_retry_schedule_test"
+path = "tests/metadata_lock_retry_schedule_test.rs"
+
+# volume_stall_breaker_test: timing (nextest `timing` group): wall-time stall and recovery windows; two of its runs failed on wall time while another lane was building (2026-11-10)
 [[test]]
 name = "volume_stall_breaker_test"
 path = "tests/volume_stall_breaker_test.rs"
 
-# abandoned_stamp_retry_test: set_write_stamp_retry_bounds_for_tests sets process-wide retry bounds
+# get_miss_commit_backlog_test: process-global state (it holds every slot of the process-wide GET-miss commit backlog, which would skip other files' fills) and timing (nextest `timing` group): its no-fill verdict rests on a bounded wait
 [[test]]
-name = "abandoned_stamp_retry_test"
-path = "tests/abandoned_stamp_retry_test.rs"
-
-# abandoned_stamp_peer_test: set_write_stamp_retry_bounds_for_tests sets process-wide retry bounds
+name = "get_miss_commit_backlog_test"
+path = "tests/get_miss_commit_backlog_test.rs"
+# get_miss_commit_backlog_size_test: process-global state (HttpProxy::new sizes the process-wide GET-miss commit backlog once, so another file's proxy in the same process would size it first)
 [[test]]
-name = "abandoned_stamp_peer_test"
-path = "tests/abandoned_stamp_peer_test.rs"
-# wrong_bytes_serve_path_test: three negative assertions whose verdict is "no .meta appeared within a bounded wait", which the group's wider intra-binary parallelism can push a store past, turning a live defect green
+name = "get_miss_commit_backlog_size_test"
+path = "tests/get_miss_commit_backlog_size_test.rs"
+# ranged_get_miss_commit_backlog_test: process-global state (it holds every slot of the process-wide GET-miss commit backlog, which would skip other files' fills) and timing (nextest `timing` group): its commit-waiting and no-fill verdicts rest on bounded waits
 [[test]]
-name = "wrong_bytes_serve_path_test"
-path = "tests/wrong_bytes_serve_path_test.rs"
-# offset_shifted_range_entry_test: each test's fixture precondition is a bounded wait on a .meta appearing (or, for the journal arm, on one NOT appearing), which the group's wider intra-binary parallelism can push a fold past, turning a live defect green
+name = "ranged_get_miss_commit_backlog_test"
+path = "tests/ranged_get_miss_commit_backlog_test.rs"
+# buffered_fill_backlog_test: process-global state (it holds all but two slots of the process-wide GET-miss commit backlog and reads the process-wide skip counter) and timing (nextest `timing` group): it waits, bounded, for the slotted stores to reach the slot wait and to finish
 [[test]]
-name = "offset_shifted_range_entry_test"
-path = "tests/offset_shifted_range_entry_test.rs"
-# download_coordination_bug_condition_property_test: prop_case_b_expired_cache_stampede and prop_expired_flight_single_authoritative failed in grouped gates under load (on several runs) and pass alone (3 of 3 runs); the group's wider intra-binary parallelism is the difference. Whether the second authoritative round-trip is a product race under load is open
+name = "buffered_fill_backlog_test"
+path = "tests/buffered_fill_backlog_test.rs"
+# buffered_fill_content_range_test: process-global state (it waits for every slot of the process-wide GET-miss commit backlog to be free before reading the cache) and timing (nextest `timing` group): that wait is bounded
 [[test]]
-name = "download_coordination_bug_condition_property_test"
-path = "tests/download_coordination_bug_condition_property_test.rs"
-# part_layout_trust_unverified_test: sets cache.trust_unverified_ranges, process-global (as trust_unverified_ranges_test below)
-[[test]]
-name = "part_layout_trust_unverified_test"
-path = "tests/part_layout_trust_unverified_test.rs"
-# unservable_mark_trust_test: sets cache.trust_unverified_ranges, process-global (as trust_unverified_ranges_test below)
-[[test]]
-name = "unservable_mark_trust_test"
-path = "tests/unservable_mark_trust_test.rs"
-# get_heal_counter_test: asserts exact deltas on cache.metadata_heal_overwrite_total, a process-global counter other tests' heals move
+name = "buffered_fill_content_range_test"
+path = "tests/buffered_fill_content_range_test.rs"
+# get_heal_counter_test: process-global state: it asserts an exact delta on the process-wide `cache.metadata_heal_overwrite_total`, which another file's fill in group_readpath raised beside it under plain `cargo test` (2 heals read for 1)
 [[test]]
 name = "get_heal_counter_test"
 path = "tests/get_heal_counter_test.rs"
+# inflight_ceiling_coverage_test: timing (nextest `timing` group): it samples the in-flight ledger over about 1.5 s while a client stalls mid-body, and waits, bounded, for fills to be listed and reservations to end
+[[test]]
+name = "inflight_ceiling_coverage_test"
+path = "tests/inflight_ceiling_coverage_test.rs"
+# inflight_fallback_and_permit_test: timing (nextest `timing` group): it samples the request semaphore over about 1.5 s while a client stalls mid-body, and waits, bounded, for fills to be listed and permits and reservations to end
+[[test]]
+name = "inflight_fallback_and_permit_test"
+path = "tests/inflight_fallback_and_permit_test.rs"
+# dashboard_integration_test: timing (nextest `timing` group): test_dashboard_performance_impact asserts a wall-time ratio under 1.5; it read 1.58 beside other tests in group_metrics (2026-12-09)
+[[test]]
+name = "dashboard_integration_test"
+path = "tests/dashboard_integration_test.rs"
+# metadata_cache_unpolled_holder_test: timing (nextest `timing` group): a hit and a consolidator apply must each finish within a bounded wait while worker tasks keep the metadata cache busy
+[[test]]
+name = "metadata_cache_unpolled_holder_test"
+path = "tests/metadata_cache_unpolled_holder_test.rs"
+
+# wrong_bytes_serve_path_test: timing (nextest `timing` group): three negative assertions whose verdict is "no .meta appeared within a bounded wait", which the group's wider intra-binary parallelism can push a store past, turning a live defect green
+# write_cache_graduation_precheck_test: timing (nextest `timing` group): its first test waits out metadata_cache.refresh_interval before it asserts a graduation, and its .meta-open counts rest on a 200 ms settle after the GET
+[[test]]
+name = "write_cache_graduation_precheck_test"
+path = "tests/write_cache_graduation_precheck_test.rs"
+[[test]]
+name = "wrong_bytes_serve_path_test"
+path = "tests/wrong_bytes_serve_path_test.rs"
+# offset_shifted_range_entry_test: timing (nextest `timing` group): each test's fixture precondition is a bounded wait on a .meta appearing (or, for the journal arm, on one NOT appearing), which the group's wider intra-binary parallelism can push a fold past, turning a live defect green
+[[test]]
+name = "offset_shifted_range_entry_test"
+path = "tests/offset_shifted_range_entry_test.rs"
+# download_coordination_bug_condition_property_test: timing (nextest `timing` group): prop_case_b_expired_cache_stampede and prop_expired_flight_single_authoritative failed in grouped gates under load (on several runs) and pass alone (3 of 3 runs); the group's wider intra-binary parallelism is the difference. Whether the second authoritative round-trip is a product race under load is open
+[[test]]
+name = "download_coordination_bug_condition_property_test"
+path = "tests/download_coordination_bug_condition_property_test.rs"
 # accounting_model_test: re-executes this test binary as one worker process per cache instance (instance identity is hostname:pid), so a worker must load only this file's entry point; its fixed seeds also run for minutes, which a group's wall time would absorb
 [[test]]
 name = "accounting_model_test"
 path = "tests/accounting_model_test.rs"
-# trust_unverified_ranges_test: sets cache.trust_unverified_ranges, a process-global read by every serve path and the consolidator, so it cannot share a process with tests that run under the default
+# Process-global state. Under `cargo test` each of these failed in a group, beside other files'
+# tests in the same process, and passes in a binary of its own; nextest's process per test would
+# pass it grouped. The state each one shares:
+# eviction_activity_set_traversal_test: asserts a journal-set read count against a ceiling of 2, and other files' evictions in the same process add to the count
 [[test]]
-name = "trust_unverified_ranges_test"
-path = "tests/trust_unverified_ranges_test.rs"
+name = "eviction_activity_set_traversal_test"
+path = "tests/eviction_activity_set_traversal_test.rs"
+# st_size_fold_cold_volume_start_test: the st_size fold cadence is process-global (st_size_fold.rs LAST_FOLD_COMPLETED_SECS), so another file's fold in the same process makes the volume look fresh
+[[test]]
+name = "st_size_fold_cold_volume_start_test"
+path = "tests/st_size_fold_cold_volume_start_test.rs"
+# st_size_fold_enumeration_failure_retry_test: the same process-global st_size fold cadence
+[[test]]
+name = "st_size_fold_enumeration_failure_retry_test"
+path = "tests/st_size_fold_enumeration_failure_retry_test.rs"
+# st_size_fold_restart_cadence_test: the same process-global st_size fold cadence
+[[test]]
+name = "st_size_fold_restart_cadence_test"
+path = "tests/st_size_fold_restart_cadence_test.rs"
+# st_size_fold_seed_jitter_test: the same process-global st_size fold cadence
+[[test]]
+name = "st_size_fold_seed_jitter_test"
+path = "tests/st_size_fold_seed_jitter_test.rs"
+# st_size_fold_wiring_test: the same process-global st_size fold cadence, reached through a consolidation cycle
+[[test]]
+name = "st_size_fold_wiring_test"
+path = "tests/st_size_fold_wiring_test.rs"
+# slot_lock_guard_conversion_test: reads the process-global metadata_lock_*_total() counters and sets the process-global slot acquire wait budget
+[[test]]
+name = "slot_lock_guard_conversion_test"
+path = "tests/slot_lock_guard_conversion_test.rs"
+# logging_request_level_test: LoggerManager::initialize installs the process-global tracing subscriber, and the checks read the application-log file it writes
+[[test]]
+name = "logging_request_level_test"
+path = "tests/logging_request_level_test.rs"
+# multipart_write_cache_signed_range_race_e2e: installs a global tracing subscriber and sets process-wide _for_tests seams
+[[test]]
+name = "multipart_write_cache_signed_range_race_e2e"
+path = "tests/multipart_write_cache_signed_range_race_e2e.rs"
+# abandoned_stamp_retry_test: set_write_stamp_retry_bounds_for_tests sets process-wide write-stamp retry bounds that other files' tests in the same process share
+[[test]]
+name = "abandoned_stamp_retry_test"
+path = "tests/abandoned_stamp_retry_test.rs"

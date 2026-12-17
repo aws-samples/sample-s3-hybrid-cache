@@ -322,6 +322,31 @@ mod tests {
         text
     }
 
+    /// A 2.8 proxy's `TtlRefresh` line, beside a pending `Add` of another extent, leaves the
+    /// evidence determinate.
+    ///
+    /// RED SIDE: without `JournalOperation::TtlRefresh` the line is unparseable and the leaf
+    /// reads `Indeterminate`.
+    #[test]
+    fn a_2_8_ttl_refresh_line_leaves_the_evidence_determinate() {
+        let temp = TempDir::new().unwrap();
+        let dir = journals(&temp);
+        let mut text = line(KEY, 100, 199, JournalOperation::Add);
+        // As a 2.8 proxy's cache-hit buffer writes it.
+        text.push_str(r#"{"timestamp":{"secs_since_epoch":1764000000,"nanos_since_epoch":0},"instance_id":"proxy-2-8:4242","cache_key":"test-bucket/scn1/object","range_spec":{"start":0,"end":99,"file_path":"","compression_algorithm":"Lz4","compressed_size":0,"uncompressed_size":0,"created_at":{"secs_since_epoch":1764000000,"nanos_since_epoch":0},"last_accessed":{"secs_since_epoch":1764000000,"nanos_since_epoch":0},"access_count":0,"staged":null},"operation":"TtlRefresh","range_file_path":"","metadata_version":0,"new_ttl_secs":7200}"#);
+        text.push('\n');
+        std::fs::write(dir.join("proxy-2-8:4242.journal"), text).unwrap();
+        assert_eq!(
+            journal_evidence(temp.path(), KEY, 0, 99),
+            JournalEvidence::ConfirmedAbsent,
+            "A 2.8 TtlRefresh LINE MADE THE ORPHAN EVIDENCE INDETERMINATE"
+        );
+        assert_eq!(
+            journal_evidence(temp.path(), KEY, 100, 199),
+            JournalEvidence::JournalPresent,
+            "the pending Add beside it is still evidence"
+        );
+    }
     #[test]
     fn journal_present_when_an_add_is_pending() {
         let temp = TempDir::new().unwrap();

@@ -5,8 +5,7 @@
       "pattern": "analytics-lake/parquet/**",
       "page_widening": true,
       "page_size": 1048576,
-      "get_ttl": "7d",
-      "ram_cache_eligible": true
+      "get_ttl": "7d"
     },
     {
       "pattern": "analytics-lake/**",

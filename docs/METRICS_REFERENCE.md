@@ -136,22 +136,6 @@ requests, so this does not track the quantity `max_concurrent_requests` bounds.
 
 **Use `request_metrics.permits_held`** for in-flight requests.
 
-### `cache.ram_cache_hit_rate_percent` is a percentage from `0` to `100`
-
-It is computed only from RAM cache hit and miss counts, matching its sibling
-`cache.cache_hit_rate_percent`. A dashboard that multiplies it by 100 reads 100 times too high;
-if yours was built against a fractional value, see [Upgrading to 3.0.0](UPGRADING.md#upgrading-to-300).
-
-To derive the same rate independently:
-
-```text
-ram_hit_rate = cache.ram_cache_hits / (cache.ram_cache_hits + cache.ram_cache_misses)
-```
-
-A lookup that finds the key counts as a hit even when the caller then rejects the entry as a
-stale version, so this is a consultation-success rate rather than a serve rate. See
-[RAM cache](#ram-tier).
-
 ### `connection_pool.success_rate_percent` is a hardcoded placeholder
 
 `success_rate_percent` always reads `1.0`. Nothing measures it. Do not alert on it:
@@ -179,25 +163,16 @@ Every `average_*` and `*_duration_ms` field is a scalar mean. The one histogram 
 is `write_cache.staged_fold_shard_duration_secs`, which publishes fixed class counts and a sum,
 not percentiles. Some source comments call other fields histograms; they are means.
 
-### No HEAD-scoped RAM hit rate exists
-
-`cache.ram_cache_hit_rate_percent` covers every request shape together, and there is no
-HEAD-specific equivalent. For the metadata path, which is what a HEAD reads, use
-`cache.metadata_cache_head_hits` and `cache.metadata_cache_head_misses`: they count HEADs only.
-`cache.metadata_cache_hits` counts metadata lookups from every request type.
-
-### Two counters cover RAM admissions a cache rule declines
-
-A RAM admission declined because `ram_cache_eligible` is `false` for the key is counted in
-`cache.ram_cache_eligibility_skips_total`, except on the page-widening path. There it is counted
-in `page_cache.ram_page_promotion_skipped`, which also counts pages over the RAM budget, pages of an object with no known ETag or length, and every page when `cache.ram_cache_enabled` is `false`. Read both
-before concluding that a rule caused a low RAM hit rate on a prefix; see [RAM cache](#ram-tier).
+### HEAD hit rate
+For the metadata path, which is what a HEAD reads, use `cache.metadata_cache_head_hits` and
+`cache.metadata_cache_head_misses`: they count HEADs only. `cache.metadata_cache_hits` counts
+metadata lookups from every request type.
 
 ---
 
 ## `cache`
 
-Nullable. Sizes, hit counters, and error counters for the disk cache and the RAM cache.
+Nullable. Sizes, hit counters, and error counters for the disk cache and the metadata cache.
 
 ### Sizes and rates
 
@@ -208,7 +183,6 @@ Nullable. Sizes, hit counters, and error counters for the disk cache and the RAM
 | `read_cache_size` | gauge | Non-staged bytes among the published ranges: objects that have been read at least once | fleet-wide when proxies share the cache volume |
 | `read_cache_size_inverted_secs` | gauge | Seconds the staged figure has exceeded `total_cache_size` without a break; `0` when it has not, `1` in an excess's first second. While it is non-zero and at most about 87,300 s, `read_cache_size` is held at its last consistent value (see the note below the table); past that the proxy logs a WARN and reports `read_cache_size` as `0`, and this keeps counting. The excess after a same-key re-PUT or staged DELETE usually ends within one `consolidation_interval`, when the removing proxy records the removal, and otherwise at the next fold pass over the written shard. An alarm on this gauge with a threshold of 1,800 s (six passes of the 300 s staged fold) catches a real accounting inversion the proxy is still holding. It can also fire on a designed excess in a shard the fold has not revisited yet. Kept in the proxy's memory, so it restarts at `0` when the proxy restarts. Always `0` at `write_cache.staged_authority_epoch` `0`, where an inversion logs a WARN at once. Also reads `0` on any read where the fold's figure is unreadable and the proxy falls back to its running counter; the next readable fold figure resumes the full age, so an alarm that needs consecutive datapoints restarts its count at that dip | **this proxy only** |
 | `write_cache_size` | gauge | Staged bytes: written through the cache and not yet read, plus the bytes of multipart parts currently in flight | fleet-wide when proxies share the cache volume |
-| `ram_cache_size` | gauge | Current RAM range-cache bytes, counting promoted copies of bytes that are also on disk | **this proxy only** |
 | `in_progress_part_bytes` | gauge (nullable) | **`null` means UNREADABLE**: the `mpus_in_progress/` traversal failed, or an individual `part{N}.json` record could not be read or parsed. Neither is the same observation as "no upload is in flight", and neither may be read as `0`, because under-reporting this figure delays reclaiming space. A directory that does not exist is a genuine `0`. It is also `null` until the first background collection after startup completes. Otherwise: **compressed on-disk bytes** occupied by multipart-upload parts staged under `mpus_in_progress/` and not yet completed. Summed from each `part{N}.json` record's `compressed_size`, which is the length of the part file as it sits on the volume, not the uncompressed object bytes the part contributes. Background-derived: the collector walks `mpus_in_progress/` once per `metrics.collection_interval` and a request serves that walk's figure, so read it with `in_progress_part_bytes_age_secs` | fleet-wide |
 | `in_progress_part_bytes_age_secs` | gauge (nullable) | Seconds since the walk of `mpus_in_progress/` that produced `in_progress_part_bytes` began, at the moment of the response. In the steady state it stays below one `metrics.collection_interval` plus one collection's duration; a larger figure means the collector has stalled. `null` exactly when `in_progress_part_bytes` is | **this proxy only** |
 | `in_progress_part_bytes_drift_bytes` | gauge (nullable, signed) | How far the per-proxy published in-progress figures stood from the truth at the last collection: the figure a reader would have composed at the instant this collection's walk began, minus that walk's own figure. Zero or positive in health, because a composed figure counts a removal its base walk has not seen yet. **Negative means some proxy's counter has missed an update**, and every reader on this proxy falls back to walking `mpus_in_progress/` until the next collection replaces the verdict, which costs volume I/O rather than accuracy. `null` while either term is unreadable, and until this proxy has made two walks | **this proxy only** |
@@ -248,9 +222,11 @@ The size fold is the maintenance pass that re-grounds the per-shard byte aggrega
 |---|---|---|---|
 | `st_size_fold_last_duration_secs` | gauge | Seconds the last completed pass this proxy ran took. `0` before one completes, and also `0` for a pass that finished inside a second: whole seconds only, so a zero is not evidence that nothing ran. A proxy whose peers always fold first never runs a pass of its own and reads `0` indefinitely; read `st_size_fold_oldest_shard_scan_age_secs` for the volume | **this proxy only** |
 | `st_size_folds_declined_overlap_total` | counter | Scheduling ticks declined because a pass was already running. **Non-zero is not an error**: it is the never-overlap rule working, and it says the interval is shorter than this volume can sustain | **this proxy only** |
+| `shard_state_reaped_total` | counter | Records under `metadata/_shard_state/` this proxy's size fold deleted for shards with no cached data left: each such shard's checkpoint, its ledger-repair and orphan-rotation records, their claims, its tail partition, and its eviction claim once that claim's lease has lapsed ([Metadata cleanup](EVICTION.md#metadata-cleanup)). It rises after a bucket's data is removed | **this proxy only** |
+| `empty_shard_dirs_removed_total` | counter | Directories under `ranges/` and `metadata/` this proxy's size fold removed: leaf directories empty for at least an hour, and shard directories left empty | **this proxy only** |
 | `st_size_fold_oldest_shard_scan_age_secs` | gauge (nullable) | `max` over shards of `now − ` the shard's own scan timestamp, seconds: the age of the stalest shard contributing to the aggregate. **`null` means UNREADABLE or INCOMPLETE**, never zero: a shard's record could not be read, no shard has been folded yet, or at least one shard has no scan timestamp. A maximum over a subset of shards is indistinguishable from a fresher cache | fleet-wide |
 | `shard_sum_bytes` | gauge (nullable) | The sum of the per-shard byte aggregates the size fold installs, bytes: the shard documents' own total, published beside the accounted cache size so the two can be compared. It counts every range file under the shards, orphans included, so it can exceed the accounted size by the orphan bytes. It omits legacy flat range files at the `ranges/` root, which belong to no shard. **`null` means UNREADABLE or INCOMPLETE**, never zero and never a partial sum: no shard document exists, one could not be read, or at least one has no byte aggregate yet. Taken from the latest background collection. No decision reads it in this release | fleet-wide |
-| `shard_sum_drift_bytes` | gauge (nullable, signed) | `shard_sum_bytes` minus the accounted range-file size, bytes. That size is the persisted range-file total (`size_tracking/size_state.json` `total_size`), which is not published on its own. It equals `total_cache_size` at epoch `0`; at epoch `1` `total_cache_size` also includes the fold's in-progress part term, which no shard document counts, so the drift subtracts the persisted total rather than `total_cache_size` and an upload in progress does not move it. Positive means the shard documents hold more than the accounted size. Expected near zero once every shard has been folded, plus the orphan bytes. It reads low by the legacy flat range-file bytes at the `ranges/` root, if any, when the accounted size includes them. A scrape subtracts the live accounted size from the latest collection's sum, so between collections it also moves with the size. `null` exactly when `shard_sum_bytes` is. No decision reads it in this release | fleet-wide |
+| `shard_sum_drift_bytes` | gauge (nullable, signed) | `shard_sum_bytes` minus the accounted range-file size, bytes. That size is the persisted range-file total (`size_tracking/size_state.json` `total_size`), which is not published on its own. It equals `total_cache_size` at epoch `0`; at epoch `1` `total_cache_size` also includes the fold's in-progress part term, which no shard document counts, so the drift subtracts the persisted total rather than `total_cache_size` and an upload in progress does not move it. Positive means the shard documents hold more than the accounted size. Expected near zero once every shard has been folded, plus the bytes of orphaned range files the accounted size does not count. Between folds it also moves by the fills and removals since each shard's last fold. It reads low by the legacy flat range-file bytes at the `ranges/` root, if any, when the accounted size includes them. A scrape subtracts the live accounted size from the latest collection's sum, so between collections it also moves with the size. `null` exactly when `shard_sum_bytes` is. No decision reads it in this release | fleet-wide |
 
 > **Read the decline counter first when the aggregate looks stale.** This pass's
 > characteristic failure is silent: a tick that finds a pass already running is a normal
@@ -264,7 +240,7 @@ The size fold is the maintenance pass that re-grounds the per-shard byte aggrega
 > an aggregate is only as fresh as its stalest component, and a mean hides exactly the shard
 > that is not being visited.
 >
-> The two counters are per-proxy, so a zero on one proxy says nothing about the fleet. The
+> The duration and the counters are per-proxy, so a zero on one proxy says nothing about the fleet. The
 > age comes from the cache volume and reads the same on every proxy that can read it.
 
 ### The last fleet-wide eviction pass (`cache.eviction_last_result`)
@@ -339,9 +315,7 @@ process's activity.
 > moves from `write_cache_size` to `read_cache_size` when it is first read, with no change
 > to the total.
 >
-> `ram_cache_size` is outside that sum. It counts promoted copies of bytes that are also on
-> disk and is per-proxy: sum it across proxies for fleet RAM residency, but never add
-> it to the disk figures. The three disk figures are the same on every proxy because the proxies
+> The three disk figures are the same on every proxy because the proxies
 > share one cache volume. When each proxy has its own local `cache_dir`, they are per-proxy too,
 > so the fleet total is their sum; see [What to alarm on](LOCAL_NVME_CACHE.md#what-to-alarm-on).
 >
@@ -396,7 +370,7 @@ Every field here is per-proxy except the two backlog fields; see their rows.
 | `eviction_active_micros_total` | counter, microseconds | Summed active duration of those passes, and the shed rate's denominator. Idle time between passes is excluded deliberately. See the note below | **this proxy only** |
 | `eviction_shed_bytes_per_sec` | derived (nullable) | `eviction_shed_bytes_total ÷ eviction_active_micros_total`. **`null` means no pass has completed in this process**, which is not zero: zero is a real reading, a pass that ran and freed nothing | **this proxy only** |
 | `eviction_shed_ranges_per_sec` | derived (nullable) | The same quotient in ranges per second. `null` on the same condition | **this proxy only** |
-| `admission_bytes_total` | counter | Accounted-payload bytes admitted to the cache by this process: one range's `compressed_size` for each range that entered the accounted total. It counts every path that credits the total: a read-through store, an incremental range commit, a PUT stored in the write cache, and multipart completion. It excludes deduplicated writes (another writer already holds those bytes on this volume), writes of a range that already existed on the cache volume, and RAM cache promotions. It also excludes multipart parts staged under `mpus_in_progress/`, which are `in_progress_part_bytes` | **this proxy only** |
+| `admission_bytes_total` | counter | Accounted-payload bytes admitted to the cache by this process: one range's `compressed_size` for each range that entered the accounted total. It counts every path that credits the total: a read-through store, an incremental range commit, a PUT stored in the write cache, and multipart completion. It excludes deduplicated writes (another writer already holds those bytes on this volume), and writes of a range that already existed on the cache volume. It also excludes multipart parts staged under `mpus_in_progress/`, which are `in_progress_part_bytes` | **this proxy only** |
 | `admission_ranges_total` | counter | Ranges admitted, same population. Ranges, not entries | **this proxy only** |
 | `admission_bytes_per_sec` | derived (nullable) | `admission_bytes_total ÷ uptime_seconds`. Wall-clock, unlike the shed rate. See the note below. `null` only inside the first second of process life | **this proxy only** |
 | `admission_ranges_per_sec` | derived (nullable) | The same quotient in ranges per second | **this proxy only** |
@@ -546,7 +520,6 @@ A nested object, per-proxy, reset on restart.
 | Field | Kind | Meaning |
 |---|---|---|
 | `cache_hit_rate_percent` | derived | `cache_hits / (cache_hits + cache_misses) * 100`. `0.0` when no lookups |
-| `ram_cache_hit_rate_percent` | derived | RAM cache hit rate, `0` to `100`. `0.0` when the RAM cache is disabled. See the note above on its scale |
 | `total_requests` | derived | `cache_hits + cache_misses`. Lookups, not HTTP requests |
 | `cache_hits` | counter | Cache lookups served from cache |
 | `cache_misses` | counter | Cache lookups that had to fetch |
@@ -612,6 +585,19 @@ naming the cache key. Read it beside `tee_backpressure_wait_ms_total_put`: risin
 abandonments mean the volume is slow but keeping up, and abandonments mean it stalled. Its
 counterpart for a cache setup that did not finish is `write_cache.setup_abandoned_total_put`.
 
+`get_miss_commit_backlog_full_total` (counter, per-proxy) counts streamed GET misses,
+whole-object or ranged, served from S3 without caching because every slot of the GET-miss
+commit backlog was held. The backlog has 600 slots, or `server.max_concurrent_requests` if that
+is lower. Each
+such miss's cache write holds one slot from the start of its response until its commit
+finishes. A rising count means misses arrive faster than the cache volume commits them; the
+next GET of each such key is a miss again. See [Max concurrent requests](CONFIGURATION.md#max-concurrent-requests).
+
+`buffered_fill_backlog_full_total` (counter, per-proxy) counts ranges fetched into memory and
+served from S3 without caching because every slot of the same backlog was held: a partly cached
+range's missing parts, page widening's fetch of a suffix whose object size is unknown, and a
+re-fetch of a missing range file. Each such range's background store holds one slot until it
+finishes. The response is unchanged; the next GET fetches the range from S3 again.
 `cache_bypasses_by_reason` is a map of reason string to count. The reasons include `sse-c`,
 `no-cache directive`, `no-store directive` and `read_cache_disabled`, the reasons for a HEAD on a
 metadata or list operation, and these:
@@ -655,20 +641,23 @@ entry classified for free.
 
 ### Stale file handles on metadata reads
 
-Two counters, both per-proxy, both covering `.meta` reads only: not range-file reads and
-not metadata writes.
+Two counters, both per-proxy, covering the `.meta` reads that retry a stale file handle: the
+disk cache's range lookup and its re-reads after a failed read or parse. Other `.meta` reads,
+range-file reads and metadata writes do not count.
 
 | Field | Kind | Meaning |
 |---|---|---|
 | `metadata_read_stale_handles_total` | counter | Stale file handle errors (`ESTALE`) observed while reading a `.meta`, once per observation. A read whose first two attempts fail this way and whose third succeeds adds `2` |
 | `metadata_read_stale_handle_misses_total` | counter | `.meta` reads abandoned because of a stale file handle and treated as a cache miss, so the object was fetched from S3. Once per read: a `stat` that fails this way, or a read still failing after three retries |
 
-**Both should read zero on a healthy volume.** A stale handle means the NFS client held a handle
-to a `.meta` the server no longer recognizes, typically because another proxy replaced the file
-between this proxy's open and its read. Occasional ones are absorbed by retrying, at up to
-300 ms of blocking time each. The misses are the subset that retrying did not absorb, and each is
-an S3 request the cache would otherwise have served. A sustained rate points at the cache volume
-or its mount options rather than at the proxy.
+A stale handle means the NFS client held a handle to a `.meta` the server no longer recognizes,
+typically because another proxy replaced the file between this proxy's open and its read.
+Occasional stale handles are expected on a cache volume where proxies replace `.meta` files. The
+counters record what two retrying reads see: the range lookup, and the second read a GET makes when
+its first read of a cached entry fails. Each retries with backoff, at up to 300 ms of blocking
+time, and the misses are the stale handles that retrying did not absorb. Other reads of a `.meta`
+try once. A read that still fails, retried or not, sends the request to S3. A sustained rate of
+either counter points at the cache volume or its mount options rather than at the proxy.
 
 ### Origin marker bypasses
 
@@ -689,9 +678,8 @@ entries. The binding does not cover every case; see
 
 Every acknowledged PUT, CompleteMultipartUpload and DELETE writes the key's write-order file under
 the key's metadata lock before it responds, so that an older write's background store cannot
-publish over it. That write fails when the cache volume refuses the lock, when removing the key
-from this proxy's RAM cache fails, or when the write does not finish within the write's cache
-budget. The proxy then records the key in its local pending-stamp log (`logging.local_state_dir`)
+publish over it. That write fails when the cache volume refuses the lock or when the write
+does not finish within the write's cache budget. The proxy then records the key in its local pending-stamp log (`logging.local_state_dir`)
 before it responds, and retries the write in the background until it lands, including after a
 restart. Until it lands, the object the write replaced or deleted can
 still be served, and this proxy declines to store the key's older writes and GET or HEAD responses.
@@ -722,26 +710,6 @@ Counters: `cache_part_hits`, `cache_part_misses`, `cache_part_stores`,
 ### Write cache
 
 `incomplete_uploads_evicted` (counter).
-
-### RAM tier
-
-`ram_cache_hits`, `ram_cache_misses`, `ram_cache_evictions` (counters);
-`ram_cache_max_size` (config).
-`ram_cache_eligibility_skips_total` (counter) counts RAM admissions this proxy declined because
-the key's resolved `ram_cache_eligible` was `false`: a disk-hit promotion or a streamed
-disk-serve promotion. Page-widening promotions are counted
-separately, by `page_cache.ram_page_promotion_skipped`. The RAM lookup itself is not gated on
-eligibility, so a closed gate still records misses and produces a low `ram_cache_hit_rate_percent`.
-A rising skip count tells that case apart from a RAM cache that admits entries and still misses.
-`ram_cache_entries` (gauge) is the number of entries resident in this proxy's RAM cache now,
-summed across shards, one per cached extent. Divide
-`ram_cache_size` by it for the mean entry size. Invalidation removes entries without moving
-`ram_cache_evictions`; this gauge falls when it does.
-
-`ram_cache_hits` counts lookups that found the key in a shard, not bytes served. The etag
-comparison that can reject the entry as a stale version runs in the caller, after this counter
-has already moved, so a rejected entry is indistinguishable here from one that was served.
-Read the derived `ram_cache_hit_rate_percent` as a consultation-success rate on that basis.
 
 ### Metadata cache tier
 
@@ -782,8 +750,8 @@ Nullable. **`success_rate_percent` is a hardcoded placeholder** (see above).
 |---|---|---|
 | `dns_refresh_count` | counter | DNS refresh cycles |
 | `ip_addresses` | gauge | Flat list of every resolved upstream IP across all endpoints. Endpoint attribution is lost and duplicates are possible |
-| `connections_created` | counter map | New upstream connections, keyed by host |
-| `connections_reused` | counter map | Keep-alive reuses, keyed by host |
+| `connections_created` | counter map | New upstream connections, keyed by host name in lower case without a trailing dot |
+| `connections_reused` | counter map | Keep-alive reuses, keyed like `connections_created` |
 | `idle_timeout_closures` | counter | **Always zero.** Idle reaping happens inside hyper's connection pool, which tells the proxy nothing when it drops an idle connection, so there is no point at which this could be counted |
 | `max_lifetime_closures` | counter | Connections retired for reaching `connection_pool.max_lifetime`. Retirement takes the connection out of the pool at checkout; a request already running on it is unaffected |
 | `error_closures` | counter | Closed on error |
@@ -838,11 +806,14 @@ client address, or host, so the payload stays bounded under a high-cardinality w
 ### Attributing a shed
 
 `rejected_requests` counts every shed cause together. There is no dedicated counter for
-concurrency sheds, so derive it:
+concurrency sheds. With `server.max_inflight_buffer_bytes` unset every shed is a concurrency
+shed; with it set, derive a lower bound:
 
 ```text
-concurrency_sheds = request_metrics.rejected_requests - inflight_memory.rejected_total
+concurrency_sheds >= request_metrics.rejected_requests - inflight_memory.rejected_total
 ```
+
+It is a lower bound because `rejected_total` also counts refusals that shed no request.
 
 Size `max_concurrent_requests` from measured `permits_held_peak` under representative
 load, not from request rate. See
@@ -880,17 +851,17 @@ Always present, including when disabled: `ceiling_bytes: 0` means the ledger is 
 | `reserved_bytes` | gauge | Bytes currently claimed by buffering paths. Can exceed `ceiling_bytes` while S3's answers to writes already sent are held, because those are counted but never refused |
 | `ceiling_bytes` | config | `server.max_inflight_buffer_bytes`. **`0` = disabled** |
 | `peak_reserved_bytes` | high-water | Maximum `reserved_bytes` since start |
-| `rejected_total` | counter | Sheds attributable to this ledger only. Always `<= request_metrics.rejected_requests` |
+| `rejected_total` | counter | Reservations this ledger refused. Most are requests shed with `503 SlowDown`, which `request_metrics.rejected_requests` also counts. A refusal that sheds no request counts only here, such as a GET miss's cache copy that stops at the ceiling (`aborted_accumulations_total`) |
 | `aborted_accumulations_total` | counter | Unknown-size accumulations aborted mid-stream at the ceiling |
 | `granted_total` | counter | Grants since start: each admitted reservation and each successful growth of one. Take a delta of this, not a sample of `reserved_bytes`, to see whether a path reserved at all: a reservation shorter than the sampling interval still moves it. Every signed write moves it, because the write's response is counted. To tell a buffered request body from that, compare the `granted_bytes_total` delta with the body size. `0` while disabled |
 | `granted_bytes_total` | counter | Bytes granted by those grants |
-| `ram_cache_max_bytes` | config | `cache.max_ram_cache_size`, echoed so the two memory budgets read side by side |
+| `page_widening_served_unwidened_total` | counter | `page_widening` reads whose Page the ceiling could not hold, each served as the client sent it, without widening. `0` while disabled |
 
 `ceiling_bytes: 0` cannot distinguish "configured off" from "not wired in": both produce
 zero.
 
 **`reserved_bytes` is not a resident-memory figure**, and it does not cover the streaming
-or RAM-hit paths. [What `reserved_bytes` covers](METRICS.md#what-reserved_bytes-covers-and-what-it-does-not)
+paths. [What `reserved_bytes` covers](METRICS.md#what-reserved_bytes-covers-and-what-it-does-not)
 has the sizing guidance; read it before setting a ceiling from this number.
 
 ### Buffered serves and the 8 MiB materialization bound
@@ -1012,7 +983,7 @@ write cache.
 | `inflight_bytes` | gauge | This proxy's current in-flight write-reservation total. **Per-proxy, not shared**: do not sum across the fleet expecting a global figure |
 | `over_bound` | derived (bool) | `resident_bytes > staging_bound_bytes`, exposed explicitly so the condition needs no arithmetic to detect |
 | `staged_entries` | gauge | Live count of staged entries: written to the write cache and not yet graduated. **Approximate and best-effort**: a live gauge maintained by each proxy, not a scan result. Incremented on every write-cache commit. Decremented when an entry leaves the write cache by any of four routes: graduation (first read, once the object's `Last-Modified` is known), a re-PUT superseding the previous entry, eviction, or invalidation (expiry or explicit) |
-| `graduations_total` | counter | Entries that left the write cache by being read, which also requires the object's `Last-Modified` to be known: an entry read while it is still unknown stays staged until a revalidation learns it. **Per-proxy.** Read it alongside `staged_entries`: a flat gauge on its own cannot distinguish an idle proxy from a broken graduation path, and graduation is how the write cache is meant to drain. Together with `staging_evictions_total` it accounts for the two ways an entry leaves: graduation keeps the bytes on disk (they move to the read cache, so `resident_bytes` falls while `cache.total_cache_size` does not), and eviction reclaims them. Not the accounting authority: the authoritative decrement is applied to the size counter under the consolidation lock, so two proxies reading the same key at once can both count here while only one decrement lands |
+| `graduations_total` | counter | Entries that left the write cache by being read, which also requires the object's `Last-Modified` to be known: an entry read while it is still unknown stays staged until a revalidation learns it. **Per-proxy.** Read it alongside `staged_entries`: a flat gauge on its own cannot distinguish an idle proxy from a broken graduation path, and graduation is how the write cache is meant to drain. Together with `staging_evictions_total` it accounts for the two ways an entry leaves: graduation keeps the bytes on disk (they move to the read cache, so `resident_bytes` falls while `cache.total_cache_size` does not), and eviction reclaims them. Not the accounting authority: the size counter's decrement is taken by the proxy that graduated the entry, under the object's metadata lock |
 | `staging_evictions_total` | counter | Objects evicted from the write cache. Separate from `cache.evictions`, which counts read-cache eviction only |
 | `staging_eviction_bytes_total` | counter | Compressed bytes freed by write-cache eviction |
 | `ledger_entries` | gauge (nullable) | Write-ledger length: records across every ledger file under `metadata/_write_ledger/`, which holds one file per cache shard per proxy (`{bucket}/{XX}/{instance}.ledger`). **`null` means UNREADABLE, not zero**: a directory listing or file read that failed. `0` is the healthy drained value, so alarm on `null` separately from `0`. Counts the same population as `staged_entries` by a different route: that one is a per-proxy in-memory gauge, and this is a count of records on the cache volume. A **persistent** gap between them is the signal that appends are being lost or compaction is not keeping up. A transient gap is normal. Compaction visits the ledger a shard at a time and starts a full pass every 5 minutes. On a ledger too large for one pass (10 seconds by default), it resumes once a minute until the pass completes. That cadence is fleet-wide: the proxies share one rotation, so the fleet runs one pass per interval, not one per proxy. Not the accounting authority; `resident_bytes` is, and a ledger figure must never be reported as a cache size |
@@ -1125,8 +1096,9 @@ value available.
 > directory listing per object), it is 5.60 M × proxies, and that is the figure to plan against
 > if you do not know which you have. Adding proxies is the remedy, and the capacity scales linearly with them.
 > **Shortening the repair interval is not**: it multiplies the per-pass ledger read while leaving
-> total `.meta` work unchanged. Staying on the event-sourced counter is safe: it over-states, so
-> eviction triggers early rather than late. It only wastes capacity.
+> total `.meta` work unchanged. Staying on the event-sourced counter is safe: every graduation,
+> removal and fill moves it once, and a full validation scan corrects what a stopped proxy left
+> unflushed.
 >
 > The 2,900 objects/s rate is for an EFS volume with the sweep keeping 64 reads outstanding. Other
 > storage types sustain different rates, so read `ledger_repair_projected_rotation_secs` rather than
@@ -1149,10 +1121,9 @@ value available.
 > invite reading a small value as agreement between two producers when one has been retired.
 > **Positive** means the fold sees *more* staged bytes than the event-sourced counter does.
 > **Negative** means that counter *over-states* relative to the fold, and the magnitude
-> is the over-statement. Negative is the expected sign on a fleet carrying real drift,
-> because that counter's known failure mode is lost debit events, which only ever inflate
-> it. A gap that is large and *positive* is the surprising direction and worth
-> investigating.
+> is the over-statement. The counter's remaining errors are the events a proxy had not
+> flushed when it stopped, in either direction, and a validation scan that counts a peer's
+> unflushed upload twice, which inflates it. A large gap of either sign is worth investigating.
 
 > **Age alone cannot tell an idle fleet from a stalled fold, which is why there are two
 > gauges.** A large `staged_authority_age_secs` with `staged_mutations_awaiting_fold` at
@@ -1257,9 +1228,8 @@ validation scan logs the write-cache drift it corrected, at WARN when non-zero, 
 consolidator's `Updated size state from validation:` line logs `baseline_write_cache_size`,
 `census_write_cache_size` and `write_cache_drift` on every validation update, full or rolling.
 Recurring non-zero drift means bytes are being credited or debited somewhere that is not
-paired. At `staged_authority_epoch` `1` graduation does not debit the event-maintained counter,
-so a full scan compares its census with the recomputed staged figure, and `write_cache_drift`
-names that figure. It reads `not_evaluable` when the figure could not be derived before the scan.
+paired. At `staged_authority_epoch` `1` a full scan compares its census with the recomputed staged
+figure, the one staging decisions read at that epoch, and `write_cache_drift` names that figure. It reads `not_evaluable` when the figure could not be derived before the scan.
 
 **Exported over OTLP.** These write-cache signals are exported under `write_cache.*`:
 
@@ -1352,9 +1322,7 @@ Always present. Page-aligned range caching, off unless a rule enables `page_wide
 | `amplification_ratio` | derived | `(bytes_requested + bytes_prefetched) / bytes_requested`. **`1.0` when nothing has been requested yet, not `0.0`.** `bytes_requested` is internal and not in the payload, so this cannot be recomputed |
 | `page_hits` | counter | Small reads served from an already-cached page with no S3 fetch |
 | `skipped_signed_range` | counter | Widening declined because the `Range` header was signed |
-| `fallbacks` | counter | Widened requests served by fetching the client's own range from S3 instead. That happens when the widened fetch fails or returns too little, when the pages cannot be shown to be one version of the object, or when the object's length is not known yet |
-| `ram_page_promotions` | counter | Pages promoted to RAM |
-| `ram_page_promotion_skipped` | counter | Pages not promoted to RAM. Causes: over the RAM budget, no known ETag, no known object length, `cache.ram_cache_enabled` is `false`, or `ram_cache_eligible` is `false` under a cache rule |
+| `fallbacks` | counter | Widened requests served by fetching the client's own range from S3 instead. That happens when the widened fetch fails or returns too little, when the pages cannot be shown to be one version of the object, when no stored headers are found for that version, or when the object's length is not known yet |
 
 `skipped_signed_range` climbing while `widened_requests` stays flat is the expected
 picture for AWS CLI and SDK traffic: those clients sign the `Range` header, and widening
@@ -1584,32 +1552,36 @@ started. Any non-zero value means a consolidation cycle on this proxy stalled wh
 ## `cache_hit_buffer`
 
 The write-behind that carries cache-hit metadata updates to this proxy's journal. Every
-cache hit that refreshes an object's TTL or bumps a range's access count goes into a RAM
-buffer, which a 5 s background task appends to `metadata/_journals/{instance}.journal`. The
+cache hit bumps a range's access count in a RAM buffer, which a background task appends to
+`metadata/_journals/{instance}.journal` every 30 s, at the proxy's own offset within the 30 s period, chosen when it starts. The
 consolidator then folds those lines into the shared `.meta`, so a hit's effect on the metadata
 is asynchronous.
 
-Nullable: `null` when no cache manager is attached, which is a different statement from five
+Nullable: `null` when no cache manager is attached, which is a different statement from four
 zeroes. A wired but idle buffer legitimately reports zeroes, so the `null` is what lets you
 tell a dead write-behind from a quiet one.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `pending_updates` | gauge | Distinct entries in the RAM buffer at collection time, each written as one journal line at the next flush. Repeated access updates to one stored range count once, and so do repeated TTL refreshes of one object. A value near 10,000 (the buffer cap) means it is filling between ticks and flushing inline on the request path |
+| `pending_updates` | gauge | Distinct entries in the RAM buffer at collection time, each written as one journal line at the next flush. Repeated access updates to one stored range count once. A value near 10,000 (the buffer cap) means it is filling between its 30 s flushes and waking the flush early |
 | `updates_recorded_total` | counter | Cache-hit updates accepted into the buffer since process start. Counts every update, including those coalesced into an existing entry |
 | `entries_flushed_total` | counter | Cache-hit updates successfully written to the journal since process start. A coalesced journal line counts every update folded into it, so this compares directly with `updates_recorded_total` |
 | `flush_errors_total` | counter | Cache-hit updates a flush failed to write since process start; a failed coalesced line counts every update folded into it |
-| `ram_records_dropped_total` | counter | RAM-cache hits whose access record was dropped since process start because the 4,096-record queue that feeds this buffer was full, or because the task that drains the queue had ended (`try_send` returned `Closed`). Each drop loses one access count for the stored ranges that hit read, so eviction treats them as slightly colder. Normally 0; climbing means RAM hits are arriving faster than the proxy records them, or the drain task has stopped |
+| `updates_dropped_total` | counter | Cache-hit updates dropped since process start because the buffer held 20,000 distinct entries and the update named a range not already buffered. Updates to a range already buffered still fold in |
 
 Read `entries_flushed_total` against `updates_recorded_total`: the difference is what is
 buffered or lost. Both count updates, while `pending_updates` counts distinct entries, so
 `pending_updates` can be lower than that difference. The counter advancing as `updates_recorded_total` climbs is the healthy
 state. `updates_recorded_total` climbing while `entries_flushed_total` is flat means the flush
-task is no longer running, and the buffer will reach its cap of 10,000 distinct entries and start flushing on
-the request path.
+task is no longer running; restart the proxy.
 
-`flush_errors_total` is the one to alert on. The lost updates carry the TTL refreshes and
-access counts that eviction ranks candidates by, so losing them skews eviction toward
+`updates_dropped_total` stays 0 unless the journal flush keeps failing or cannot keep up: the
+buffer then stops growing at 20,000 distinct entries and drops updates for ranges it does not
+hold. A dropped update changes eviction order and nothing a client is served; the proxy logs a
+warning at most once a minute while it drops.
+
+`flush_errors_total` is the one to alert on. The lost updates carry the access counts and
+access times that eviction ranks candidates by, so losing them skews eviction toward
 objects that are in fact hot. The flush returns success to its caller, so nothing else
 reports it. Non-zero means checking the cache volume's free space and permissions. Individual
 failures are also logged at `error` level with the journal path.
@@ -1650,8 +1622,9 @@ Every entry leaves by exactly one reason, so `recorded_total` minus the six `dro
 minus `entries` is zero. On a healthy proxy nearly every entry leaves as `dropped_folded_total` or
 `dropped_disk_meta_total` within one consolidation interval.
 
-A rising `dropped_age_total` means consolidation is taking longer than the age limit; read
-`consolidation.last_consolidation_timestamp`. A rising `dropped_cap_total` means more fills per
+A rising `dropped_age_total` means consolidation is taking longer than the age limit (read
+`consolidation.last_consolidation_timestamp`), or that the cache volume is mounted without
+`lookupcache=pos`, so this proxy cannot see the `.meta` a peer folded. A rising `dropped_cap_total` means more fills per
 interval than the tracker holds. Neither affects correctness: a dropped entry is a cache miss until
 the `.meta` appears, which is the behavior without the tracker. `hits_total` flat while
 `recorded_total` climbs is expected when re-reads land on other proxies, and when a client's
@@ -1667,8 +1640,9 @@ holds an `Add` for. It runs while every proxy active on the cache volume support
 Every field is per-proxy and counted since process start. The counters are live on every
 request. The two rotation gauges are read from the shared rotation checkpoints at the end of this
 proxy's last pass, so they describe every proxy's progress as this proxy last saw it.
-Orphan bytes were never in the accounted cache size, so `bytes_reclaimed` does not reduce
-`cache.total_cache_size`. It counts space returned to the volume outside the accounted total.
+A range fill counts its file in the accounted cache size when it writes it, so the rotation
+subtracts each file it removes from `cache.total_cache_size`. `bytes_reclaimed` counts the same
+bytes.
 
 | Field | Kind | Meaning |
 |---|---|---|
@@ -1729,11 +1703,11 @@ coordination on the cache volume; see
   `metadata_lock_hold_time_ms_total` is a cumulative sum; divide it by
   `metadata_lock_acquisitions_successful` for a mean hold time.
 
-  `metadata_lock_wait_budget_expired_total` counts acquisitions that gave up because
-  `cache.shared_storage.lock_acquire_wait_budget` elapsed. It and
-  `cache.metadata_lock_retry_exhausted_total` are the same event on the two acquisition
-  paths (one bounded by elapsed time, the other by attempt count), and a deployment
-  normally produces both. Neither is a lock expiry: giving up never takes a lock a peer
+  `metadata_lock_wait_budget_expired_total` counts budgeted acquisitions that gave up
+  because `cache.shared_storage.lock_acquire_wait_budget` elapsed, waiting for the lock or
+  for their turn in this proxy's queue for it. `cache.metadata_lock_retry_exhausted_total`
+  counts retrying acquisitions whose `lock_max_retries` retries ran out. Both mean an acquisition
+  gave up on contention, and a deployment normally produces both. Neither is a lock expiry: giving up never takes a lock a peer
   still holds. A sustained non-zero reading here alongside a large hold time per
   acquisition means the budget is short relative to how long critical sections take on
   this volume.
@@ -1780,7 +1754,7 @@ coordination on the cache volume; see
   from the ones recorded when the range was cached. Usually another version of the object
   written to the same file, or a cache volume copied with a tool that does not keep file
   modification times, so it is counted here and not in `range_file_corruption_detected`. Checked when the file is opened,
-  for a read for a client and before copying a range to the RAM cache. Each one logs `is not
+  for a read for a client. Each one logs `is not
   the file its listing describes` at `warn` with the file name and both identities. The read
   sends nothing from that file: a read that has not sent its response is answered from S3, and
   a response already streaming earlier ranges from the cache ends early with a connection

@@ -426,9 +426,8 @@ impl Drop for Fixture {
 fn base_config(cache_dir: std::path::PathBuf) -> Config {
     let mut config = Config::default();
     config.cache.cache_dir = cache_dir;
-    // One request, one path: no fetcher/waiter layer, no RAM tier answering first.
+    // One request, one path: no fetcher/waiter layer answering first.
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.max_cache_size = 64 * 1024 * 1024;
     config
 }
@@ -475,8 +474,6 @@ async fn fixture_with(
     let config = Arc::new(config);
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         config.cache.cache_dir.clone(),
-        false,
-        0,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -497,7 +494,6 @@ async fn fixture_with(
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     ));
     let _configured = cache_manager.create_configured_disk_cache_manager();
@@ -505,7 +501,6 @@ async fn fixture_with(
     let disk_cache = Arc::new(tokio::sync::RwLock::new(DiskCacheManager::new(
         config.cache.cache_dir.clone(),
         false,
-        0,
         config.cache.write_cache_enabled,
         config.cache.compression_batch_size,
     )));
@@ -1342,8 +1337,6 @@ struct PendingFixture {
 fn shared_manager(config: &Config) -> Arc<CacheManager> {
     Arc::new(CacheManager::new_with_shared_storage(
         config.cache.cache_dir.clone(),
-        false,
-        0,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -1364,7 +1357,6 @@ fn shared_manager(config: &Config) -> Arc<CacheManager> {
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     ))
 }

@@ -8,6 +8,7 @@
 //! Ignored by default because it measures time; run it alone with
 //! `cargo test --release --test revalidated_hit_throughput_test -- --ignored --nocapture`.
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::collections::HashMap;

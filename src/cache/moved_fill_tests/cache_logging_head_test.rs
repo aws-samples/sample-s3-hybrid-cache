@@ -18,8 +18,6 @@ async fn test_head_cache_invalidation_logging() {
 
     let cache_manager = Arc::new(CacheManager::new_with_all_ttls(
         cache_dir,
-        false,
-        0,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
         true,

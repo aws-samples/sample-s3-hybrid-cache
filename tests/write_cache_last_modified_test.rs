@@ -24,6 +24,7 @@
 //! the point: this spec's trigger must fire even when EVERY existing freshness
 //! mechanism says the entry is fresh.
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::collections::HashMap;

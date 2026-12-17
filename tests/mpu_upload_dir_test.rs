@@ -169,10 +169,10 @@ async fn traversal_upload_ids_create_nothing_outside_their_digest_directory() {
         let sentinel = root.path().join("sentinel.txt");
         std::fs::write(&sentinel, b"must survive").unwrap();
 
-        let cache_manager = Arc::new(CacheManager::new(cache_dir.clone(), false, 0, 100, false));
+        let cache_manager = Arc::new(CacheManager::new(cache_dir.clone(), 100, false));
         let mut handler = SignedPutHandler::new(
             cache_dir.clone(),
-            CompressionHandler::new(1024, false),
+            CompressionHandler::new(false),
             0,
             u64::MAX,
             None,

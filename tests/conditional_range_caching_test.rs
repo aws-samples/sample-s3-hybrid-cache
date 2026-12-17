@@ -56,6 +56,7 @@
 //!
 //! **Validates: Requirements 1.1, 1.2, 1.3, 1.5, 1.13 (forward-and-cache leg)**
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::collections::HashMap;
@@ -114,7 +115,6 @@ fn zero_ttl_config() -> Arc<Config> {
     config.cache.head_ttl = Duration::from_secs(0);
     config.cache.download_coordination.enabled = true;
     config.cache.download_coordination.wait_timeout_secs = 10;
-    config.cache.ram_cache_enabled = false;
     Arc::new(config)
 }
 
@@ -130,8 +130,6 @@ async fn make_cache_infra(
 
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         cache_dir,
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -152,7 +150,6 @@ async fn make_cache_infra(
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     ));
 

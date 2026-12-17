@@ -11,7 +11,7 @@ Each `config-*.yaml` file is a complete configuration you can start the proxy wi
 |---|---|
 | `config-development.yaml` | Local cache, debug logging, unprivileged ports, loopback dashboard |
 | `config-production.yaml` | Standard ports, the TLS proxy listener (port 3129), a cache volume shared by the fleet, shared logs, OTLP export |
-| `config-high-performance.yaml` | A 1 TiB disk cache and a 10 GiB RAM cache, with less frequent dashboard refreshes |
+| `config-high-performance.yaml` | A 1 TiB disk cache, with less frequent dashboard refreshes |
 
 ```bash
 s3-proxy --config docs/examples/config-development.yaml
@@ -54,7 +54,7 @@ example.
 | File | Use case |
 |---|---|
 | `static-assets-rules.json` | A static assets bucket with a long TTL (7d) and compression enabled |
-| `frequently-updated-rules.json` | Frequently updated data with a short TTL (30s) and the RAM cache disabled |
+| `frequently-updated-rules.json` | Frequently updated data with a short TTL (30s) |
 | `zero-ttl-auth-rules.json` | An authentication bucket where every GET and HEAD revalidates with S3 (`get_ttl: "0s"`) |
 | `no-cache-prefix-rules.json` | A bucket whose `volatile/` prefix bypasses the read cache, with everything else cached for 1h |
 | `allowlist-pattern-rules.json` | A rule that enables caching for one bucket while the global `read_cache_enabled` is `false` |
@@ -67,8 +67,6 @@ specific rules above broad ones. Patterns are anchored to the whole cache key,
 `{bucket}/{object_key}`, so `my-bucket/temp` matches only that exact key and
 `my-bucket/temp/**` matches everything under the prefix.
 
-Two settings make a key ineligible for the RAM cache whatever `ram_cache_eligible` says:
-`get_ttl: "0s"`, because a RAM cache hit skips revalidation, and `read_cache_enabled: false`.
 
 ### Allowlist pattern
 

@@ -30,6 +30,7 @@
 //!
 //! **Validates: Requirements 2.1, 2.2, 2.3, 2.4, 2.5, 2.6, 2.7, 2.8, 2.9, 2.10**
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::collections::HashMap;
@@ -253,7 +254,6 @@ fn stampede_config(cache_dir: PathBuf, get_ttl_secs: u64) -> Arc<Config> {
     config.cache.head_ttl = Duration::from_secs(get_ttl_secs);
     config.cache.download_coordination.enabled = true;
     config.cache.download_coordination.wait_timeout_secs = 30;
-    config.cache.ram_cache_enabled = false;
     config.cache.max_cache_size = 512 * 1024 * 1024; // 512 MiB
     Arc::new(config)
 }
@@ -267,8 +267,6 @@ async fn make_stampede_cache(
 ) {
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         config.cache.cache_dir.clone(),
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -289,7 +287,6 @@ async fn make_stampede_cache(
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     ));
 
@@ -356,6 +353,7 @@ async fn upload_test_object(
         request_size: Some(body.len() as u64),
         operation_type: Some("PutObject".to_string()),
         allow_streaming: false,
+        body_reserved_by_caller: None,
     };
 
     let response = s3_client
@@ -386,6 +384,7 @@ async fn assert_bucket_exists(s3_client: &Arc<dyn S3ClientApi + Send + Sync>, si
         request_size: None,
         operation_type: Some("HeadBucket".to_string()),
         allow_streaming: false,
+        body_reserved_by_caller: None,
     };
 
     let response = s3_client
@@ -412,7 +411,6 @@ fn generate_test_data() -> Vec<u8> {
 }
 
 /// Pre-warm the cache by issuing a single GET through the coordination path.
-#[allow(clippy::too_many_arguments)]
 async fn pre_warm_cache(
     signer: &AwsSigner,
     cache_key: &str,

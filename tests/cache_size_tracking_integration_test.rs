@@ -24,8 +24,6 @@ use tempfile::TempDir;
 async fn create_test_cache_manager(cache_dir: std::path::PathBuf) -> Arc<CacheManager> {
     let cache_manager = Arc::new(CacheManager::new_with_all_ttls(
         cache_dir,
-        false, // RAM cache disabled for simplicity
-        0,
         s3_proxy::cache::CacheEvictionAlgorithm::TinyLFU,
         1024,
         true,

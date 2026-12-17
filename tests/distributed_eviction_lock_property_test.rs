@@ -59,7 +59,10 @@ impl Arbitrary for AtomicLockTestConfig {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "quickcheck generates the fields and prints them through Debug on a failing case; nothing else reads them"
+)]
 struct LockCompletenessConfig {
     timeout_seconds: u64,
     instance_suffix: u32,
@@ -105,7 +108,7 @@ fn prop_mutual_exclusion_during_eviction(config: MutualExclusionConfig) -> TestR
     let rt = Runtime::new().expect("Failed to create runtime");
     rt.block_on(async {
         let (_temp_dir, cache_dir) = create_test_cache_dir();
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         let concurrent_evictions = Arc::new(AtomicUsize::new(0));
         let max_concurrent_evictions = Arc::new(AtomicUsize::new(0));
@@ -167,7 +170,7 @@ fn prop_sequential_evictions_after_release(config: MutualExclusionConfig) -> Tes
     let rt = Runtime::new().expect("Failed to create runtime");
     rt.block_on(async {
         let (_temp_dir, cache_dir) = create_test_cache_dir();
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         let mut successful_evictions = 0;
         for _round in 0..num_rounds {
@@ -213,7 +216,7 @@ fn prop_lock_file_contains_all_required_fields(_config: LockCompletenessConfig) 
     let rt = Runtime::new().expect("Failed to create runtime");
     rt.block_on(async {
         let (_temp_dir, cache_dir) = create_test_cache_dir();
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         match cache_manager.try_acquire_global_eviction_lock().await {
             Ok(true) => {
@@ -253,7 +256,7 @@ fn prop_lock_file_fields_have_valid_values(_config: LockCompletenessConfig) -> T
     let rt = Runtime::new().expect("Failed to create runtime");
     rt.block_on(async {
         let (_temp_dir, cache_dir) = create_test_cache_dir();
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         match cache_manager.try_acquire_global_eviction_lock().await {
             Ok(true) => {
@@ -294,7 +297,7 @@ fn prop_process_id_matches_current(_config: LockCompletenessConfig) -> TestResul
     let rt = Runtime::new().expect("Failed to create runtime");
     rt.block_on(async {
         let (_temp_dir, cache_dir) = create_test_cache_dir();
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         match cache_manager.try_acquire_global_eviction_lock().await {
             Ok(true) => {
@@ -357,7 +360,7 @@ fn prop_atomic_lock_mutual_exclusion(config: AtomicLockTestConfig) -> TestResult
     let rt = Runtime::new().expect("Failed to create runtime");
     rt.block_on(async {
         let (_temp_dir, cache_dir) = create_test_cache_dir();
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         let total_cycles = config.num_instances.min(5);
         let attempts_per_cycle = config.attempts_per_instance.min(3);
@@ -407,7 +410,7 @@ fn prop_no_temp_file_leaks(config: AtomicLockTestConfig) -> TestResult {
     let rt = Runtime::new().expect("Failed to create runtime");
     rt.block_on(async {
         let (_temp_dir, cache_dir) = create_test_cache_dir();
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         let total_attempts = config.num_instances * config.attempts_per_instance;
         for _ in 0..total_attempts {
@@ -437,7 +440,7 @@ fn prop_sequential_acquisition_after_release(config: AtomicLockTestConfig) -> Te
     let rt = Runtime::new().expect("Failed to create runtime");
     rt.block_on(async {
         let (_temp_dir, cache_dir) = create_test_cache_dir();
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         for round in 0..num_rounds {
             let acquired = match cache_manager.try_acquire_global_eviction_lock().await {
@@ -507,8 +510,7 @@ fn prop_eviction_count_consistency(config: MutualExclusionConfig) -> TestResult 
             let eviction_duration_ms = config.eviction_duration_ms;
 
             join_set.spawn(async move {
-                let cache_manager =
-                    CacheManager::new_with_defaults(cache_dir.as_ref().clone(), false, 0);
+                let cache_manager = CacheManager::new_with_defaults(cache_dir.as_ref().clone());
 
                 match cache_manager.try_acquire_global_eviction_lock().await {
                     Ok(true) => {
@@ -560,7 +562,7 @@ mod unit_tests {
     #[tokio::test]
     async fn test_lock_file_is_valid_json() {
         let (_temp_dir, cache_dir) = create_test_cache_dir();
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         match cache_manager.try_acquire_global_eviction_lock().await {
             Ok(true) => {
@@ -582,7 +584,7 @@ mod unit_tests {
     #[tokio::test]
     async fn test_hostname_is_valid() {
         let (_temp_dir, cache_dir) = create_test_cache_dir();
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         match cache_manager.try_acquire_global_eviction_lock().await {
             Ok(true) => {
@@ -603,7 +605,7 @@ mod unit_tests {
     #[tokio::test]
     async fn test_instance_id_format() {
         let (_temp_dir, cache_dir) = create_test_cache_dir();
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         match cache_manager.try_acquire_global_eviction_lock().await {
             Ok(true) => {

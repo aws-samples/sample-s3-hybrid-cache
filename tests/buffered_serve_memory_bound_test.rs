@@ -8,7 +8,7 @@
 //! so a whole-extent load is visible as a peak close to the object size.
 //!
 //! Harness copied from `tests/inflight_ledger_integration_test.rs`: default
-//! config (disk-streaming threshold 1 MiB, ledger disabled), RAM tier off,
+//! config (disk-streaming threshold 1 MiB, ledger disabled),
 //! cache warmed by a full GET through `HttpProxy::handle_request`.
 //!
 //! The allocator counters are process-global, so every test that reads them
@@ -16,6 +16,7 @@
 //!
 //! Requirement coverage: R1.1, R1.3, R1.4 (single contained extent), R3.1.
 
+#[path = "common/common.rs"]
 mod common;
 #[path = "common/proxy_rig.rs"]
 mod proxy_rig;
@@ -153,7 +154,6 @@ fn test_config(cache_dir: std::path::PathBuf) -> Arc<Config> {
     let mut config = Config::default();
     config.cache.cache_dir = cache_dir;
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.bucket_settings_staleness_threshold = Duration::ZERO;
     config.cache.max_cache_size = 1024 * 1024 * 1024;
     config.cache.read_cache_enabled = true;
@@ -171,8 +171,6 @@ async fn make_cache_infra_with_compression(
 ) -> (Arc<CacheManager>, Arc<RangeHandler>) {
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         config.cache.cache_dir.clone(),
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -193,7 +191,6 @@ async fn make_cache_infra_with_compression(
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     ));
 
@@ -1287,28 +1284,8 @@ async fn seeded_infra(
     Arc<RangeHandler>,
     String,
 ) {
-    seeded_infra_ram(path, body, extents, false).await
-}
-
-async fn seeded_infra_ram(
-    path: &str,
-    body: &Bytes,
-    extents: &[(usize, usize)],
-    ram: bool,
-) -> (
-    TempDir,
-    Arc<Config>,
-    Arc<CacheManager>,
-    Arc<RangeHandler>,
-    String,
-) {
     let dir = TempDir::new().unwrap();
-    let mut cfg = (*test_config(dir.path().to_path_buf())).clone();
-    if ram {
-        cfg.cache.ram_cache_enabled = true;
-        cfg.cache.max_ram_cache_size = 256 * 1024 * 1024;
-    }
-    let config = Arc::new(cfg);
+    let config = test_config(dir.path().to_path_buf());
     let (cache_manager, range_handler) = make_cache_infra(&config).await;
     let cache_key = CacheManager::generate_cache_key(path, None);
     seed_through_proxy(&config, &cache_manager, &range_handler, path, body, extents).await;
@@ -1318,7 +1295,6 @@ async fn seeded_infra_ram(
 /// Drive one widened range GET through `handle_range_request` with page
 /// widening on at `page_size`, draining the body frame by frame against the
 /// expected bytes, and return (status, x-cache, byte-exact, peak delta).
-#[allow(clippy::too_many_arguments)] // test helper: one argument per request dimension
 async fn widened_measured(
     config: &Arc<Config>,
     cache_manager: &Arc<CacheManager>,
@@ -1428,8 +1404,8 @@ async fn l_widened_read_straddling_two_pages_holds_one_page() {
     );
     assert_eq!(status, StatusCode::PARTIAL_CONTENT);
     assert!(exact, "(l) byte-exact");
-    // Allowance is 3 x Page + 16 MiB. With the RAM tier off no promotion work runs, so the
-    // peak is one Page's disk load: the 2 MiB slice, the 16 MiB LZ4 decode output and the
+    // Allowance is 3 x Page + 16 MiB. No promotion work runs, so the peak is one Page's disk
+    // load: the 2 MiB slice, the 16 MiB LZ4 decode output and the
     // decoder's two 4 MiB block buffers, 27,283,887 bytes on 10 of 10 runs. The load
     // decodes from the file reader, so the 16 MiB compressed frame is no longer whole in memory
     // beside its output; reading it whole first peaked at 44,052,572 (and 3 of 3 runs
@@ -1443,69 +1419,6 @@ async fn l_widened_read_straddling_two_pages_holds_one_page() {
         "(l) straddling two 16 MiB Pages: peak heap growth {} bytes (allowance {})",
         delta,
         3 * PAGE_16 + 16 * MIB
-    );
-}
-
-// (l2) as (l) with the RAM tier ON, so both Pages are promoted. Page 1's
-// promotion must finish before Page 2 loads: a detached task holding Page 1
-// plus its compressed frame while Page 2 loads is the breach measured with
-// the RAM tier off.
-//
-// Each Page is promoted once, by `promote_page_to_ram`. The peak comes after the
-// last load and is three Pages plus the slice: Page 1's frame retained by the RAM
-// tier (16 MiB, cache state), Page 2 and its compressed frame in the detached
-// promotion (32 MiB, the frame becoming Page 2's cache state), and the 2 MiB
-// slice. That is 52,428,800 bytes; 52,444,824-52,444,832 on 10 of 10 runs.
-// The allowance is those three Pages plus 8 MiB: the 2 MiB slice and 6 MiB of
-// margin, about 6.3 MB above every reading. It fails the single-extent Page
-// promoted twice (the load's own disk-hit promotion re-reading the frame under
-// the Page's RAM key before `promote_page_to_ram` replaced it), which reads
-// 69,223,340 on 10 of 10 runs, and every breach above it. The
-// previous allowance, 4 Pages + 16 MiB (83,886,080), passed that defect.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn l2_widened_read_straddling_two_pages_ram_on_promotes_one_page_at_a_time() {
-    let _guard = ALLOC_LOCK.lock().await;
-    let body = incompressible_body(4 * PAGE_16);
-    let (_dir, config, cm, rh, key) = seeded_infra_ram(
-        "/mybucket/scn5-l2.dat",
-        &body,
-        &[(0, PAGE_16 - 1), (PAGE_16, 2 * PAGE_16 - 1)],
-        true,
-    )
-    .await;
-    let (start, end) = (PAGE_16 - MIB, PAGE_16 + MIB - 1);
-    let stub = stub_for(body.clone());
-    let (status, x, exact, delta) = widened_measured(
-        &config,
-        &cm,
-        &rh,
-        &key,
-        &body,
-        start,
-        end,
-        PAGE_16 as u64,
-        stub.clone(),
-    )
-    .await;
-    eprintln!(
-        "SCN5 (l2): peak delta {} bytes x-cache {:?} upstream requests {}",
-        delta,
-        x,
-        stub.captured().len()
-    );
-    assert_eq!(
-        stub.captured().len(),
-        0,
-        "(l2) both Pages must be served from cache"
-    );
-    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
-    assert!(exact, "(l2) byte-exact");
-    let allowance = 3 * PAGE_16 + 8 * MIB;
-    assert!(
-        delta < allowance,
-        "(l2) straddling two 16 MiB Pages, RAM on: peak heap growth {} bytes (allowance {})",
-        delta,
-        allowance
     );
 }
 
@@ -1587,67 +1500,6 @@ async fn o_deep_offset_slice_of_uncompressed_extent_is_exact() {
     );
     assert!(resp.matched, "(o) byte-exact, got {} bytes", resp.len);
     assert_bounded("(o) deep-offset slice", delta);
-}
-
-// (p) HEAD with a Range that is resident in the RAM range tier: the HEAD must
-// not decompress the RAM entry. RAM on; a 512 KiB compressible range of a
-// 64 MiB object (below the disk-streaming threshold, so the buffered path
-// promotes it) is promoted by repeat GETs, then HEADed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn p_head_on_ram_resident_range_loads_no_body() {
-    let _guard = ALLOC_LOCK.lock().await;
-    let body = compressible_body(LARGE_OBJECT_SIZE);
-    let path = "/mybucket/scn4-p.dat";
-    let ext_end = 512 * 1024 - 1;
-    let (_dir, config, cache_manager, range_handler, _key) =
-        seeded_infra_ram(path, &body, &[(0, ext_end)], true).await;
-    let stub = stub_for(body.clone());
-    let server = spawn_proxy_server(
-        Arc::clone(&config),
-        Arc::clone(&cache_manager),
-        range_handler,
-        stub.into_trait_object(),
-    )
-    .await;
-    let range = range_header(0, ext_end);
-    let cache_key = CacheManager::generate_cache_key(path, None);
-    // Miss fills the extent; repeat GETs until one is served from the RAM tier.
-    let mut in_ram = false;
-    let mut last_x = None;
-    for _ in 0..100 {
-        let r = proxy_request(server.addr, "GET", path, Some(&range)).await;
-        assert!(r.status.is_success());
-        last_x = r
-            .headers
-            .get("x-cache")
-            .map(|v| v.to_str().unwrap().to_string());
-        if cache_manager
-            .get_range_from_ram_cache_hit(&cache_key, 0, ext_end as u64, config.cache.get_ttl)
-            .is_some()
-        {
-            in_ram = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(
-        in_ram,
-        "(p) precondition: the range never reached the RAM tier (last x-cache {:?})",
-        last_x
-    );
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let baseline = reset_peak();
-    let resp = proxy_request(server.addr, "HEAD", path, Some(&range)).await;
-    let delta = peak_delta(baseline);
-    eprintln!("SCN4 (p): peak delta {} bytes", delta);
-    assert_hit_206(&resp, ext_end + 1, "(p) HEAD on a RAM-resident range");
-    assert!(resp.body.is_empty());
-    assert!(
-        delta < 256 * 1024,
-        "(p) HEAD on a RAM-resident range: peak heap growth {} bytes (allowance {})",
-        delta,
-        256 * 1024
-    );
 }
 
 // (q) R6.1 / R6.3: a buffered serve is counted in its size bucket and moves
@@ -1920,7 +1772,7 @@ async fn v_decoder_floor_measured_against_stream_peak() {
     let _guard = ALLOC_LOCK.lock().await;
     const SMALL: usize = 64 * 1024;
 
-    let handler = s3_proxy::compression::CompressionHandler::new(0, true);
+    let handler = s3_proxy::compression::CompressionHandler::new(true);
     let small_payload = incompressible_body(SMALL);
     let store_frame =
         s3_proxy::compression::CompressionHandler::encode_store_mode_frame(&small_payload)
@@ -1935,7 +1787,7 @@ async fn v_decoder_floor_measured_against_stream_peak() {
     old_store_frame[6] = (twox_hash::XxHash32::oneshot(0, &old_store_frame[4..6]) >> 8) as u8;
 
     // What the compressed writer declares for a range-sized write.
-    let mut enc = s3_proxy::compression::CompressionHandler::new(0, true);
+    let mut enc = s3_proxy::compression::CompressionHandler::new(true);
     let compressed = enc
         .compress_with_algorithm(
             &incompressible_body(4 * MIB),
@@ -2039,7 +1891,7 @@ async fn v_decoder_floor_measured_against_stream_peak() {
         let big_bd = (big[5] >> 4) & 0x07;
         drop(big);
 
-        let mut h = s3_proxy::compression::CompressionHandler::new(0, true);
+        let mut h = s3_proxy::compression::CompressionHandler::new(true);
         let t1 = std::time::Instant::now();
         let small = h
             .compress_with_algorithm(&body, s3_proxy::compression::CompressionAlgorithm::Lz4)

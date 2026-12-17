@@ -12,12 +12,14 @@
 //!   The sweep in `src/cache_types.rs` shows that is harmless at the default setting, where the
 //!   identity check refuses the extent anyway; with the override on, nothing else does.
 //!
-//! The override is process-global (`set_trust_unverified_ranges`), so this file has its own
-//! target. The replaced-listing test is `#[ignore]`d until the fix lands, so the branch gate
-//! stays green; it is red on 3.0.7's code. The key-loss test and the control test run, and
-//! pass on 3.0.7's code.
+//! The override is process-global (`set_trust_unverified_ranges`); the gate runs every test in
+//! its own process, so it reaches no other test. Each fold here is followed by the journal cleanup
+//! the production consolidation cycle runs in the same pass, so a folded `Add` does not stay in
+//! the journal and reach a lookup through the journal fallback.
+#[path = "common/common.rs"]
 mod common;
 
+use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -42,7 +44,6 @@ const TEST_BOUND: Duration = Duration::from_secs(90);
 fn config() -> Arc<Config> {
     let mut config = Config::default();
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.get_ttl = Duration::from_secs(3600);
     config.cache.trust_unverified_ranges = true;
     s3_proxy::disk_cache::set_trust_unverified_ranges(true);
@@ -197,16 +198,29 @@ async fn journal_an_identity_less_add(fixture: &Fixture, key: &str, file_path: &
     .expect("append the journal Add");
 }
 
+/// One fold of `key`, then the removal of the folded entries from the journal, as the production
+/// consolidation cycle does in the same pass (`consolidate_object` removes nothing itself).
 async fn consolidate(fixture: &Fixture, key: &str) {
-    let result = fixture
+    let consolidator = fixture
         .cache_manager
         .get_journal_consolidator()
         .await
-        .expect("journal consolidator must be configured")
+        .expect("journal consolidator must be configured");
+    let result = consolidator
         .consolidate_object(key)
         .await
         .expect("consolidation");
     assert!(result.success, "consolidation failed: {result:?}");
+    assert_eq!(
+        result.consolidated_entries.len(),
+        result.entries_processed,
+        "FIXTURE: the fold left a processed journal line out of its consolidated entries, so the \
+         cleanup below would leave it in the journal: {result:?}"
+    );
+    consolidator
+        .cleanup_consolidated_entries(&result.consolidated_entries, &HashMap::new())
+        .await
+        .expect("remove the folded entries from the journal");
     fixture.invalidate_metadata_cache(key).await;
 }
 
@@ -282,7 +296,6 @@ async fn control_an_unmarked_identity_less_listing_is_served_with_the_override_o
 /// the extent must miss. The `.bin` directory is read-only so the consolidator cannot unlink the
 /// file and unlist the extent, which would end the case for another reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "red until 3.0.8's unservable-mark fix; the fix unit removes this ignore"]
 async fn a_marked_listing_is_not_replaced_by_a_newer_identity_less_add() {
     tokio::time::timeout(TEST_BOUND, async {
         let fixture = Fixture::new(config()).await;
@@ -301,12 +314,17 @@ async fn a_marked_listing_is_not_replaced_by_a_newer_identity_less_add() {
         consolidate(&fixture, key).await;
         drop(denied);
         let marked = listing_is_marked(&fixture, key);
+        assert_eq!(
+            marked,
+            Some(true),
+            "THE FOLD REPLACED A LISTING MARKED unservable WITH A NEWER IDENTITY-LESS Add: \
+             listing still marked = {marked:?}"
+        );
         let served = servable_extents(&fixture, key, RangeLookupPurpose::FreshServe).await;
         assert!(
-            marked == Some(true) && served.is_empty(),
-            "A LISTING MARKED unservable WAS REPLACED BY A NEWER IDENTITY-LESS Add, AND ITS \
-             EXTENT IS SERVED WITH cache.trust_unverified_ranges ON: (listing still marked, \
-             extents a read serves) = ({marked:?}, {served:?})"
+            served.is_empty(),
+            "WITH cache.trust_unverified_ranges ON, A READ OF AN EXTENT LISTED unservable WAS \
+             SERVED: extents a read serves = {served:?}"
         );
     })
     .await

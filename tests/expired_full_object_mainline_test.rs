@@ -24,6 +24,7 @@
 //! the defect. The stub returns `304` only for the cached validator, so a
 //! served-from-cache result cannot be reached by a request that guessed.
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::time::Duration;

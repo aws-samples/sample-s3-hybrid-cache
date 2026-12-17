@@ -1,0 +1,5 @@
+cache/
+logs/
+state/
+# The repository root ignores config.yaml everywhere; this one is part of the environment.
+!config.yaml

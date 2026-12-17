@@ -13,6 +13,7 @@
 //! directory itself: no file anywhere in it may carry the unshardable key, and every
 //! request must still reach S3 and be served.
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::path::Path;

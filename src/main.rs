@@ -427,28 +427,18 @@ async fn async_main() -> Result<()> {
     // startup and warn (without reading/honouring the files) if any are present.
     // (Requirements 7.1, 7.4)
     s3_proxy::bucket_settings::warn_if_legacy_settings_present(&config.cache.cache_dir);
-    if config.cache.ram_cache_enabled {
-        info!(
-            "RAM cache: enabled, max_size={}MB",
-            config.cache.max_ram_cache_size / 1024 / 1024
-        );
-        // `ram_cache_flush_interval` governs no flush. Its two consumers are the
-        // cross-instance access-activity window (2x it) and the eviction activity
-        // oracle's refresh cadence (half it). Reporting it under a "flush" label
-        // alongside a field nothing read is how tuning a dead knob came to look
-        // like it had taken effect, so this line names the two real effects. The
-        // field's own name stays as it is: renaming a live config key to fix a log
-        // line would be a breaking change for a cosmetic gain.
-        info!(
-            "RAM access-activity window: {:?}; eviction activity oracle refresh: {:?} \
-             (from cache.ram_cache_flush_interval={:?})",
-            config.cache.ram_cache_flush_interval * 2,
-            config.cache.ram_cache_flush_interval / 2,
-            config.cache.ram_cache_flush_interval
-        );
-    } else {
-        info!("RAM cache: disabled");
-    }
+    // `ram_cache_flush_interval` governs no flush. Its two consumers are the cross-instance
+    // access-activity window (2x it) and the eviction activity oracle's refresh cadence (half
+    // it), so this line names the two real effects. The field's own name stays as it is:
+    // renaming a live config key to fix a log line would be a breaking change for a cosmetic
+    // gain.
+    info!(
+        "Eviction access-activity window: {:?}; activity oracle refresh: {:?} \
+         (from cache.ram_cache_flush_interval={:?})",
+        config.cache.ram_cache_flush_interval * 2,
+        config.cache.ram_cache_flush_interval / 2,
+        config.cache.ram_cache_flush_interval
+    );
 
     // Log write cache status
     if config.cache.write_cache_enabled {
@@ -619,49 +609,29 @@ async fn async_main() -> Result<()> {
         .await
         .set_request_semaphore(http_proxy.get_request_semaphore());
 
-    // Wire the in-flight buffered-byte ledger and RAM cache ceiling into metrics
-    // for observability (inflight_memory.*). Requirement: IMA 8.1-8.7
+    // Wire the in-flight buffered-byte ledger into metrics for observability
+    // (inflight_memory.*). Requirement: IMA 8.1-8.6
     {
         let mut mm = metrics_manager.write().await;
         mm.set_inflight_ledger(http_proxy.get_inflight_ledger());
-        mm.set_ram_cache_max_bytes(config.cache.max_ram_cache_size);
     }
 
     // Start background cache hit update buffer flush task (for journal-based cache-hit updates)
     let cache_hit_update_buffer = cache_manager_ref.get_cache_hit_update_buffer().await;
     if let Some(buffer) = cache_hit_update_buffer {
-        info!("Starting cache hit update buffer flush background task (interval: 5s)");
+        info!(
+            "Starting cache hit update buffer flush background task (every {}s, at this proxy's own offset within the interval, chosen when it starts from its instance_id, which changes at restart)",
+            buffer.flush_interval().as_secs()
+        );
         let mut cache_hit_shutdown = ShutdownSignal::new(shutdown_coordinator.subscribe());
         let _cache_hit_flush_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
-            loop {
-                tokio::select! {
-                    _ = interval.tick() => {
-                        // Flush buffered cache-hit updates to journal
-                        match buffer.flush().await {
-                            Ok(_) => {}
-                            Err(e) => {
-                                warn!("Cache hit update buffer flush failed: {}", e);
-                            }
-                        }
-                    }
-                    _ = cache_hit_shutdown.wait_for_shutdown() => {
-                        info!("Cache hit update buffer flush task received shutdown signal");
-                        // Final flush before stopping
-                        match buffer.flush().await {
-                            Ok(result) => {
-                                if result.entries_flushed > 0 {
-                                    info!("Cache hit update buffer final flush: {} entries", result.entries_flushed);
-                                }
-                            }
-                            Err(e) => {
-                                warn!("Cache hit update buffer final flush failed: {}", e);
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
+            buffer
+                .run_flush_task(std::time::SystemTime::now, async move {
+                    // Ok and Err both end the wait, as they ended the earlier select arm.
+                    let _ = cache_hit_shutdown.wait_for_shutdown().await;
+                    info!("Cache hit update buffer flush task received shutdown signal");
+                })
+                .await;
         });
     } else {
         debug!("Cache hit update buffer flush disabled (shared storage mode not enabled)");

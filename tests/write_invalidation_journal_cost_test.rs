@@ -143,13 +143,10 @@ fn grow_journal(cache_dir: &Path, bytes: u64) -> usize {
 fn manager(cache_dir: &Path) -> Arc<CacheManager> {
     let mut config = Config::default();
     config.cache.cache_dir = cache_dir.to_path_buf();
-    config.cache.ram_cache_enabled = false;
     config.cache.metadata_cache.enabled = false;
     let c = &config.cache;
     Arc::new(CacheManager::new_with_shared_storage(
         c.cache_dir.clone(),
-        false,
-        0,
         c.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -170,7 +167,6 @@ fn manager(cache_dir: &Path) -> Arc<CacheManager> {
         c.compression_batch_size,
         c.evaluate_conditions_from_cache,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     ))
 }

@@ -29,12 +29,15 @@ server:
   # A streamed cache hit whose client reads slowly holds about 3.9 MiB (measured): 512 KiB
   # chunks in a queue of four, plus hyper's write queue. A cache miss whose client reads
   # slowly holds about 46 KiB (measured); one whose cache write runs slower than S3
-  # holds up to about 46 MiB at the default compression_batch_size (measured). See
-  # Memory impact in docs/CONFIGURATION.md.
+  # holds up to about 46 MiB at the default compression_batch_size (measured). A streamed
+  # miss's cache write can outlive its response: it holds a GET-miss commit backlog slot, not a
+  # request permit, and the backlog has 600 slots, or max_concurrent_requests if lower.
+  # See Memory impact in docs/CONFIGURATION.md.
   # Proxy memory is about 200 MiB + max_concurrent_requests x 3.9 MiB if every request
   # is a streamed hit with a slow client: 980 MiB at 200, 2,150 MiB at 500, 4,100 MiB at
   # 1000 and 8,000 MiB at 2000. Paths that buffer a whole body or range are bounded
-  # separately, by max_inflight_buffer_bytes.
+  # separately, by max_inflight_buffer_bytes, apart from the background cache stores some
+  # of them start, which hold GET-miss commit backlog slots instead.
   # Starting points: 50-100 for fewer than 50 clients, 100-300 for 50-500 clients, and
   # 300-1000 or more above that. Confirm against permits_held_peak in /metrics.
   max_concurrent_requests: 1000
@@ -55,13 +58,16 @@ server:
   # answers to writes); the rest
   # are small non-GET/PUT request bodies such as a DeleteObjects POST. Uploads always
   # stream, and max_concurrent_requests bounds them instead.
+  # A buffered response counts until its last byte is sent, a page_widening read at the
+  # bucket rule's page_size.
   # A request whose buffered body would pass the ceiling gets HTTP 503 SlowDown with
-  # Retry-After, not 413, before any upstream connection opens. S3's answer to a write
+  # Retry-After, not 413, before any upstream connection opens, except a page_widening
+  # read, which is served without widening. S3's answer to a write
   # already sent is counted but never refused, so reserved_bytes can exceed the ceiling
   # while such answers are held.
-  # Start at about instance RAM / 4 - cache.max_ram_cache_size, then adjust against
+  # Start at about instance RAM / 8, then adjust against
   # inflight_memory.peak_reserved_bytes in /metrics under real traffic. On a 4 GiB
-  # c6in.large with the default 512 MiB RAM cache that is 536870912 (512 MiB).
+  # c6in.large that is 536870912 (512 MiB).
   # A value above 0 and below 1 MiB fails validation at startup.
   # max_inflight_buffer_bytes: 0
 
@@ -101,21 +107,7 @@ server:
 cache:
   cache_dir: "./tmp/cache"  # Local development; use an absolute path in production, e.g. "/mnt/cache"
   max_cache_size: 524288000  # 500 MiB; the default is 10 GiB (10737418240)
-  ram_cache_enabled: true  # Default: false
-  # RAM cache size in bytes (default: 512 MiB). With the default 8 shards each shard
-  # gets 64 MiB, the RAM cache's admission ceiling, so any entry up to 64 MiB fits.
-  max_ram_cache_size: 536870912  # 512 MiB
-  # Number of RAM cache shards, each with its own lock (default: 8; range 1-256).
-  # Each shard holds max_ram_cache_size divided by the effective shard count,
-  # min(ram_cache_shard_count, max(1, max_ram_cache_size / 67108864)), so a shard holds
-  # at least 64 MiB whenever the RAM cache does. An entry larger than a shard is not
-  # admitted to the RAM cache and is served from disk.
-  # Example: 256 MiB with 8 shards runs as 4 shards of 64 MiB.
-  # More shards (16 to 64) mean less lock contention when hundreds of concurrent
-  # requests hit distinct keys; raise max_ram_cache_size with them, or the clamp undoes
-  # the increase. Fewer shards (1 or 2) suit a cache dominated by a few large objects.
-  ram_cache_shard_count: 8
-  # Eviction algorithm for the RAM and disk caches. "tinylfu", the default and only
+  # Eviction algorithm for the disk cache. "tinylfu", the default and only
   # algorithm, ranks entries by decayed access frequency and recency together.
   eviction_algorithm: "tinylfu"
 
@@ -187,16 +179,6 @@ cache:
   # access to the object, and eviction refreshes its view of that activity every half
   # of this value.
   ram_cache_flush_interval: "10s"        # Default: 10s
-  # How long a RAM cache range hit is trusted before it is checked against the .meta
-  # file on the cache volume (default: 1s; range 0-60s, and a larger value falls back
-  # to 1s with a warning). Within the interval a hit is served from RAM, bytes and
-  # headers, without reading the cache volume. After it, the proxy reads the .meta once
-  # per key, shared by concurrent requests, and compares its ETag with the RAM entry's.
-  # This bounds how stale a RAM-served response can be relative to the rest of the
-  # fleet, inside the key's get_ttl. A key whose get_ttl is "0s" never takes a RAM range
-  # path. 0s checks every hit.
-  ram_cache_verification_interval: "1s"
-  
   # ============================================================================
   # Coordination on the cache volume
   # ============================================================================
@@ -206,11 +188,13 @@ cache:
   # ============================================================================
   shared_storage:
 
-    # How long acquiring a key's metadata lock waits before giving up (default: 5s;
-    # range 1-300s). It bounds the wait only, because metadata locks never expire. When
-    # it runs out, the request fails with a retryable contention error and has changed
-    # nothing; a lock that another proxy still holds is never taken over. Raise it to
-    # wait longer rather than fail under contention.
+    # How long a range fill, multipart upload, eviction or cleanup waits for a key's
+    # metadata lock before giving up (default: 5s; range 1-300s). It bounds the wait
+    # only, because metadata locks never expire. When it runs out, the operation gives
+    # up having changed nothing, and a lock that another proxy still holds is never
+    # taken over. What the client sees depends on the operation: a range fill is not
+    # cached and the response is unaffected. See docs/CONFIGURATION.md, "Metadata lock
+    # timing". Raise it to wait longer rather than give up under contention.
     lock_acquire_wait_budget: "5s"
 
     # The eviction lock lets one proxy at a time choose what to evict, so the fleet does
@@ -240,7 +224,10 @@ cache:
     # retried in the next cycle.
     consolidation_cycle_timeout: "30s"
 
-    # Number of times to retry acquiring a lock before giving up (default: 5; range 1-20).
+    # Number of times a PUT cached on write, a whole-object cache write or an
+    # invalidation retries a key's metadata lock before giving up (default: 5; range
+    # 1-20). The backoff starts at 100ms and doubles to at most 5s, so 5 retries take
+    # about 3.1s in all and 20 about 76s. lock_acquire_wait_budget does not apply here.
     lock_max_retries: 5
 
     # Has no effect: nothing reads it, though a value outside 1-168 hours still fails
@@ -408,7 +395,7 @@ cache:
 
   # Largest .meta file the proxy reads, in bytes (default: 4 MiB). A larger file is
   # treated as corrupt without being read. It covers range lookups, validation against
-  # HEAD, range invalidation and the RAM-hit recorder's extent read; other .meta reads,
+  # HEAD and range invalidation; other .meta reads,
   # including the lookup on a RAM metadata-cache miss, do not use it. A normal .meta file is about 2 KiB. Deprecated:
   # leave it unset. A value below 64 KiB (65536) is raised to 64 KiB with a startup
   # warning.

@@ -13,6 +13,7 @@
 //! expiration check reads). The assertion is the number of upstream requests and whether the
 //! first carried a validator.
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::collections::HashMap;

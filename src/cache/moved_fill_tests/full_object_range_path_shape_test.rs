@@ -65,11 +65,7 @@ fn setup(cache_dir: &Path) -> CacheManager {
     for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
         std::fs::create_dir_all(cache_dir.join(sub)).unwrap();
     }
-    let manager = CacheManager::new_with_defaults(
-        cache_dir.to_path_buf(),
-        false, // ram_cache_enabled: off, so the disk write is the only store
-        0,
-    );
+    let manager = CacheManager::new_with_defaults(cache_dir.to_path_buf());
     let _ = manager.create_configured_disk_cache_manager();
     manager
 }

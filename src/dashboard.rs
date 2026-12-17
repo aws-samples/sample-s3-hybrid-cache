@@ -1251,13 +1251,10 @@ function renderCacheStats(data) {
     const headDiskHitRate = headRamMisses > 0 ? (headDiskHits / headRamMisses * 100).toFixed(1) : '0.0';
 
     // GET flow metrics
-    const getRamHits = data.ram_cache?.hits || 0;
-    const getRamMisses = data.ram_cache?.misses || 0;
     const getDiskHits = data.disk_cache?.hits || 0;
     const getDiskMisses = data.disk_cache?.misses || 0;
-    const getTotal = data.overall?.get_total || (getRamHits + getDiskHits + getDiskMisses);
-    const getOverallHitRate = getTotal > 0 ? ((getRamHits + getDiskHits) / getTotal * 100).toFixed(1) : '0.0';
-    const getRamHitRate = (data.ram_cache?.hit_rate || 0).toFixed(1);
+    const getTotal = data.overall?.get_total || (getDiskHits + getDiskMisses);
+    const getOverallHitRate = getTotal > 0 ? (getDiskHits / getTotal * 100).toFixed(1) : '0.0';
     const getDiskTotal = getDiskHits + getDiskMisses;
     const getDiskHitRate = getDiskTotal > 0 ? (getDiskHits / getDiskTotal * 100).toFixed(1) : '0.0';
 
@@ -1285,18 +1282,9 @@ function renderCacheStats(data) {
                 ${staleRefreshesDisplay}
                 ${staleHandleDisplay}
             </div>
-            <div class="flow-card">
-                <h4>RAM Range Cache</h4>
-                ${stat('Hit Rate', getRamHitRate + '%', 'Percentage of GET range lookups served from RAM without disk I/O.')}
-                ${stat('Hits', formatNumber(getRamHits), 'GET requests served from RAM range cache.')}
-                ${stat('Misses', formatNumber(getRamMisses), 'GET requests not found in RAM (falls through to disk).')}
-                ${stat('Size', (data.ram_cache?.size_human || '0 B') + (data.ram_cache?.max_size_human ? ' / ' + data.ram_cache.max_size_human : ''), 'Current RAM range cache usage vs configured maximum.')}
-                ${stat('Evictions', formatNumber(data.ram_cache?.evictions || 0), 'Range entries evicted from RAM to make room for new data.')}
-            </div>
-
+            <div></div>
             <div class="flow-arrow">▼ miss</div>
-            <div class="flow-arrow">▼ miss</div>
-
+            <div></div>
             <div class="flow-card">
                 <h4>Disk Metadata</h4>
                 ${stat('Hit Rate', headDiskHitRate + '%', 'Percentage of disk metadata lookups that found unexpired .meta files.')}
@@ -1305,7 +1293,7 @@ function renderCacheStats(data) {
             <div class="flow-card">
                 <h4>Disk Range Cache</h4>
                 ${stat('Hit Rate', getDiskHitRate + '%', 'Percentage of disk range lookups that found cached data.')}
-                ${stat('Hits', formatNumber(getDiskHits), 'GET requests served from cached range data on disk.')}
+                ${stat('Hits', formatNumber(getDiskHits), 'GET requests served from cached range data on the cache volume; hot data is read from the page cache.')}
                 ${stat('Evictions', formatNumber(data.disk_cache?.evictions || 0), 'Cached ranges removed during eviction to free disk space.')}
             </div>
 
@@ -1316,7 +1304,7 @@ function renderCacheStats(data) {
                 ${stat('S3 Fetch', formatNumber(headS3Fetches), 'HEAD requests forwarded to S3 because no cached metadata was found on RAM or disk.')}
             </div>
             <div class="flow-card flow-card-s3">
-                ${stat('S3 Fetch', formatNumber(getDiskMisses), 'GET requests forwarded to S3 because no cached range data was found on RAM or disk.')}
+                ${stat('S3 Fetch', formatNumber(getDiskMisses), 'GET requests forwarded to S3 because no cached range data was found.')}
             </div>
         </div>
         
@@ -1706,7 +1694,6 @@ function appendSettingsRow(row, settings, rowKey) {
     if (s.read_cache_enabled != null) items.push('Read: ' + (s.read_cache_enabled ? 'On' : 'Off'));
     if (s.write_cache_enabled != null) items.push('Write: ' + (s.write_cache_enabled ? 'On' : 'Off'));
     if (s.compression_enabled != null) items.push('Compression: ' + (s.compression_enabled ? 'On' : 'Off'));
-    if (s.ram_cache_eligible != null) items.push('RAM: ' + (s.ram_cache_eligible ? 'On' : 'Off'));
     if (s.evaluate_conditions_from_cache != null) items.push('Local conditions: ' + (s.evaluate_conditions_from_cache ? 'On' : 'Off'));
     if (s.page_widening != null) items.push('Page widening: ' + (s.page_widening ? 'On' : 'Off'));
     if (s.page_size != null) items.push('Page size: ' + formatBytes(s.page_size));
@@ -1930,15 +1917,9 @@ impl ApiHandler {
             // the figures are behind an Option at all.
             let cache_sizes = cache_stats.sizes.unwrap_or_default();
             debug!(
-                "Cache size stats: read_cache_size={}, write_cache_size={}, ram_cache_size={}",
-                cache_sizes.read_cache_size,
-                cache_sizes.write_cache_size,
-                cache_stats.ram_cache_size
+                "Cache size stats: read_cache_size={}, write_cache_size={}",
+                cache_sizes.read_cache_size, cache_sizes.write_cache_size
             );
-
-            let ram_stats = cache_manager.ram_cache_stats().await;
-            debug!("RAM cache stats available: {}", ram_stats.is_some());
-
             // Get metadata cache stats
             let metadata_cache = cache_manager.get_metadata_cache();
             let metadata_stats = metadata_cache.metrics();
@@ -1947,29 +1928,8 @@ impl ApiHandler {
 
             // Calculate overall request count — computed after put_total is known (see below).
 
-            // Use RAM cache stats if available
-            let (ram_hit_rate, ram_hits, ram_misses, ram_evictions, ram_max_size) =
-                if let Some(ref ram_stats) = ram_stats {
-                    (
-                        ram_stats.hit_rate * 100.0,
-                        ram_stats.hit_count,
-                        ram_stats.miss_count,
-                        ram_stats.eviction_count,
-                        ram_stats.max_size,
-                    )
-                } else {
-                    // Fallback to the aggregate rate mirrored into cache_stats, which is
-                    // a 0.0-1.0 fraction and so needs scaling to a percentage here.
-                    (cache_stats.ram_cache_hit_rate * 100.0, 0, 0, 0, 0)
-                };
-
-            // Calculate disk cache statistics
-            // Disk hits = total GET hits minus RAM hits (requests served from disk, not RAM).
-            // Disk misses = total GET misses (every overall miss is also a disk miss).
-            // Note: ram_misses cannot be used for subtraction here because RAM misses
-            // include both "miss RAM, hit disk" and "miss RAM, miss disk" cases,
-            // making ram_misses >= get_misses and causing saturating_sub to yield 0.
-            let disk_only_get_hits = cache_stats.get_hits.saturating_sub(ram_hits);
+            // Disk cache statistics: every GET hit is served from the cache volume.
+            let disk_only_get_hits = cache_stats.get_hits;
             let disk_only_get_misses = cache_stats.get_misses;
 
             // Get uptime and PUT request count from metrics manager if available
@@ -2035,8 +1995,6 @@ impl ApiHandler {
                             page_hits: 0,
                             skipped_signed_range: 0,
                             fallbacks: 0,
-                            ram_page_promotions: 0,
-                            ram_page_promotion_skipped: 0,
                         },
                         crate::metrics::HedgingStats::default(),
                         // Not `Default::default()`: an all-zero staged tier would render as a healthy
@@ -2096,25 +2054,6 @@ impl ApiHandler {
                 timestamp: SystemTime::now(),
                 hostname: gethostname::gethostname().to_string_lossy().to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
-                ram_cache: CacheStats {
-                    hit_rate: ram_hit_rate,
-                    hits: ram_hits,
-                    misses: ram_misses,
-                    size_bytes: cache_stats.ram_cache_size,
-                    size_human: format_bytes(cache_stats.ram_cache_size),
-                    max_size_bytes: if ram_max_size > 0 {
-                        Some(ram_max_size)
-                    } else {
-                        None
-                    },
-                    max_size_human: if ram_max_size > 0 {
-                        Some(format_bytes(ram_max_size))
-                    } else {
-                        None
-                    },
-                    evictions: ram_evictions,
-                    cached_objects: None,
-                },
                 metadata_cache: MetadataCacheStats {
                     hit_rate: if metadata_stats.hits + metadata_stats.misses > 0 {
                         (metadata_stats.hits as f64
@@ -2403,7 +2342,6 @@ impl ApiHandler {
                     read_cache_enabled: r.read_cache_enabled,
                     write_cache_enabled: r.write_cache_enabled,
                     compression_enabled: r.compression_enabled,
-                    ram_cache_eligible: r.ram_cache_eligible,
                     evaluate_conditions_from_cache: r.evaluate_conditions_from_cache,
                     page_widening: r.page_widening,
                     page_size: r.page_size,
@@ -2831,7 +2769,6 @@ pub struct CacheStatsResponse {
     pub timestamp: SystemTime,
     pub hostname: String,
     pub version: String,
-    pub ram_cache: CacheStats,
     pub metadata_cache: MetadataCacheStats,
     pub disk_cache: CacheStats,       // Read cache (object cache)
     pub write_cache: WriteCacheStats, // Write cache (mpus_in_progress)
@@ -2906,7 +2843,7 @@ pub struct WriteCacheStats {
     pub evicted_uploads: u64, // Number of incomplete uploads evicted
 }
 
-/// Metadata cache statistics (RAM cache for NewCacheMetadata objects)
+/// Metadata cache statistics (the RAM metadata cache for NewCacheMetadata objects)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetadataCacheStats {
     pub hit_rate: f32,
@@ -3056,8 +2993,6 @@ struct RuleStatsEntry {
     pub write_cache_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compression_enabled: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ram_cache_eligible: Option<bool>,
     /// Whether this rule evaluates client conditional headers locally against
     /// cached metadata ("Mode B") instead of forwarding them to S3. Surfaced
     /// because it has an audit-relevant consequence: when on, S3 does not
@@ -3483,8 +3418,6 @@ mod tests {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
             temp_dir.path().to_path_buf(),
-            false,
-            0,
             1_000_000,
             crate::cache::CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -3505,7 +3438,6 @@ mod tests {
             1_048_576,
             false,
             std::time::Duration::from_secs(10),
-            4,
             std::time::Duration::from_secs(5),
         ));
         let _ = cache_manager.create_configured_disk_cache_manager();
@@ -3595,8 +3527,6 @@ mod tests {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
             temp_dir.path().to_path_buf(),
-            false,
-            0,
             1_000_000,
             crate::cache::CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -3617,7 +3547,6 @@ mod tests {
             1_048_576,
             false,
             std::time::Duration::from_secs(10),
-            4,
             std::time::Duration::from_secs(5),
         ));
         let _ = cache_manager.create_configured_disk_cache_manager();
@@ -3758,8 +3687,6 @@ mod tests {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
             temp_dir.path().to_path_buf(),
-            false,
-            0,
             1_000_000,
             crate::cache::CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -3780,7 +3707,6 @@ mod tests {
             1_048_576,
             false,
             std::time::Duration::from_secs(10),
-            4,
             std::time::Duration::from_secs(5),
         ));
         let _ = cache_manager.create_configured_disk_cache_manager();
@@ -3843,8 +3769,6 @@ mod tests {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
             temp_dir.path().to_path_buf(),
-            false,
-            0,
             1_000_000,
             crate::cache::CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -3865,7 +3789,6 @@ mod tests {
             1_048_576,
             false,
             std::time::Duration::from_secs(10),
-            4,
             std::time::Duration::from_secs(5),
         ));
         let _ = cache_manager.create_configured_disk_cache_manager();
@@ -3941,8 +3864,6 @@ mod tests {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
             temp_dir.path().to_path_buf(),
-            false,
-            0,
             1_000_000,
             crate::cache::CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -3963,7 +3884,6 @@ mod tests {
             1_048_576,
             false,
             std::time::Duration::from_secs(10),
-            4,
             std::time::Duration::from_secs(5),
         ));
         let log_dir = tempfile::TempDir::new().unwrap();

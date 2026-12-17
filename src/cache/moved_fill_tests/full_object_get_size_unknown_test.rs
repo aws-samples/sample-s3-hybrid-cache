@@ -23,8 +23,6 @@ fn create_test_cache_manager() -> (Arc<CacheManager>, TempDir) {
 
     let cache_manager = Arc::new(CacheManager::new_with_all_ttls(
         cache_dir.clone(),
-        false, // RAM cache disabled for these tests
-        0,
         crate::cache::CacheEvictionAlgorithm::TinyLFU,
         1024,                                 // compression threshold
         true,                                 // compression enabled

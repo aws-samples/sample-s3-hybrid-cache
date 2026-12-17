@@ -194,16 +194,6 @@ pub struct CompressionResult {
 /// Compression handler for multiple algorithms
 #[derive(Clone)]
 pub struct CompressionHandler {
-    // The handler's configured size threshold. Currently not read: the effective
-    // "compress if size >= threshold" decision lives in
-    // `CacheManager::effective_compression`, which owns its own threshold and
-    // passes an explicit `should_compress` bool into `compress_with_metadata`.
-    // Retained as part of the handler's configuration surface: a future
-    // multi-algorithm decision made inside the handler would consult it. Kept on
-    // the constructor signature to avoid churning every call site.
-    // Spec: compression-followup-fixes Requirement 4/5.
-    #[allow(dead_code)]
-    compression_threshold: usize,
     compression_enabled: bool,
     /// Shared across every clone so stats mutated on one clone (e.g. a fresh
     /// `DiskCacheManager`'s handler) are visible through any other clone
@@ -213,9 +203,8 @@ pub struct CompressionHandler {
 
 impl CompressionHandler {
     /// Create a new compression handler
-    pub fn new(compression_threshold: usize, compression_enabled: bool) -> Self {
+    pub fn new(compression_enabled: bool) -> Self {
         Self {
-            compression_threshold,
             compression_enabled,
             stats: Arc::new(CompressionStatsAtomic::default()),
         }
@@ -227,12 +216,10 @@ impl CompressionHandler {
     /// activity still counts toward the stats snapshot exposed via
     /// `CacheManager::get_compression_handler()`.
     pub(crate) fn new_with_shared_stats(
-        compression_threshold: usize,
         compression_enabled: bool,
         stats_source: &CompressionHandler,
     ) -> Self {
         Self {
-            compression_threshold,
             compression_enabled,
             stats: stats_source.stats.clone(),
         }
@@ -612,7 +599,7 @@ mod tests {
 
     #[test]
     fn test_compression_round_trip() {
-        let mut handler = CompressionHandler::new(10, true);
+        let mut handler = CompressionHandler::new(true);
         let original_data = b"This is some test data that should be compressed because it's longer than the threshold";
 
         let compressed = handler
@@ -630,7 +617,7 @@ mod tests {
 
         assert_ne!(framed.as_slice(), test_data.as_slice());
 
-        let handler = CompressionHandler::new(10, true);
+        let handler = CompressionHandler::new(true);
         let decompressed = handler.decompress_data(&framed).unwrap();
         assert_eq!(decompressed, test_data);
     }
@@ -638,7 +625,7 @@ mod tests {
     #[test]
     fn test_store_mode_empty_input() {
         let framed = CompressionHandler::encode_store_mode_frame(&[]).unwrap();
-        let handler = CompressionHandler::new(10, true);
+        let handler = CompressionHandler::new(true);
         let decompressed = handler.decompress_data(&framed).unwrap();
         assert_eq!(decompressed, Vec::<u8>::new());
     }
@@ -649,7 +636,7 @@ mod tests {
         // emit a spurious empty trailing block.
         let test_data = vec![b'Z'; STORE_MODE_MAX_BLOCK_SIZE];
         let framed = CompressionHandler::encode_store_mode_frame(&test_data).unwrap();
-        let handler = CompressionHandler::new(10, true);
+        let handler = CompressionHandler::new(true);
         let decompressed = handler.decompress_data(&framed).unwrap();
         assert_eq!(decompressed, test_data);
     }
@@ -659,7 +646,7 @@ mod tests {
         // One byte over the block size forces a second stored block.
         let test_data = vec![b'Y'; STORE_MODE_MAX_BLOCK_SIZE + 1];
         let framed = CompressionHandler::encode_store_mode_frame(&test_data).unwrap();
-        let handler = CompressionHandler::new(10, true);
+        let handler = CompressionHandler::new(true);
         let decompressed = handler.decompress_data(&framed).unwrap();
         assert_eq!(decompressed, test_data);
     }
@@ -674,7 +661,7 @@ mod tests {
         let corrupt_index = framed.len() - 6; // inside the payload, before the trailer
         framed[corrupt_index] ^= 0xFF;
 
-        let handler = CompressionHandler::new(10, true);
+        let handler = CompressionHandler::new(true);
         let result = handler.decompress_data(&framed);
         assert!(
             result.is_err(),
@@ -684,7 +671,7 @@ mod tests {
 
     #[test]
     fn test_mixed_compressed_and_store_mode_frames_concatenate() {
-        let mut handler = CompressionHandler::new(10, true);
+        let mut handler = CompressionHandler::new(true);
         let compressible = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".repeat(5);
         let compressed = handler
             .compress_with_algorithm(compressible.as_bytes(), CompressionAlgorithm::Lz4)
@@ -703,10 +690,10 @@ mod tests {
 
     #[test]
     fn test_small_data_passthrough() {
-        let handler = CompressionHandler::new(100, true);
+        let handler = CompressionHandler::new(true);
         let small_data = b"small";
 
-        // Small/below-threshold data is store-mode-framed (not raw passthrough).
+        // Small data is store-mode-framed (not raw passthrough).
         let framed = CompressionHandler::encode_store_mode_frame(small_data).unwrap();
         assert_ne!(framed, small_data);
         let decompressed = handler.decompress_data(&framed).unwrap();
@@ -715,7 +702,7 @@ mod tests {
 
     #[test]
     fn test_compression_statistics_live_across_clones() {
-        let mut handler = CompressionHandler::new(10, true);
+        let mut handler = CompressionHandler::new(true);
         let clone = handler.clone();
         let test_data = vec![b'A'; 100]; // Repeating data compresses well
 
@@ -738,7 +725,7 @@ mod tests {
 
     #[test]
     fn test_decompression_failure_increments_stats() {
-        let handler = CompressionHandler::new(10, true);
+        let handler = CompressionHandler::new(true);
         let mut corrupt_data = vec![0x04, 0x22, 0x4D, 0x18]; // LZ4 frame magic number
         corrupt_data.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x01, 0x02]);
 
@@ -849,8 +836,8 @@ mod tests {
 
     #[test]
     fn test_new_with_shared_stats() {
-        let mut source = CompressionHandler::new(10, true);
-        let shared = CompressionHandler::new_with_shared_stats(20, false, &source);
+        let mut source = CompressionHandler::new(true);
+        let shared = CompressionHandler::new_with_shared_stats(false, &source);
 
         assert!(!shared.is_compression_enabled());
 
@@ -866,7 +853,7 @@ mod tests {
 
     #[test]
     fn test_compress_with_metadata_compresses_when_should_compress_true() {
-        let mut handler = CompressionHandler::new(10, true);
+        let mut handler = CompressionHandler::new(true);
         let test_data = "This is some test data for compression with metadata. ".repeat(10);
         let test_bytes = test_data.as_bytes();
 
@@ -881,7 +868,7 @@ mod tests {
 
     #[test]
     fn test_compress_with_metadata_store_mode_when_should_compress_false() {
-        let mut handler = CompressionHandler::new(10, true);
+        let mut handler = CompressionHandler::new(true);
         let test_data = b"This is fake JPEG data that should not be compressed";
 
         let result = handler.compress_with_metadata(test_data, "image.jpg", false);
@@ -893,14 +880,14 @@ mod tests {
         assert_eq!(result.original_size, test_data.len() as u64);
         assert_ne!(result.data, test_data);
 
-        let handler2 = CompressionHandler::new(10, true);
+        let handler2 = CompressionHandler::new(true);
         let decompressed = handler2.decompress_data(&result.data).unwrap();
         assert_eq!(decompressed, test_data);
     }
 
     #[test]
     fn test_corrupted_frame_data_returns_error() {
-        let handler = CompressionHandler::new(10, true);
+        let handler = CompressionHandler::new(true);
 
         // Corrupt data that starts with LZ4 frame magic but has invalid content
         let mut corrupt_data = vec![0x04, 0x22, 0x4D, 0x18]; // LZ4 frame magic number
@@ -925,10 +912,10 @@ mod tests {
         // Decompression of corrupt data returns an error at the compression layer.
         // The cache layer (disk_cache.rs) handles auto-deletion of corrupt entries
         // and falls back to S3 on checksum failure.
-        let handler = CompressionHandler::new(10, true);
+        let handler = CompressionHandler::new(true);
 
         // Create valid frame data, then corrupt the content bytes
-        let mut compressor = CompressionHandler::new(10, true);
+        let mut compressor = CompressionHandler::new(true);
         let original = b"Some data to compress and then corrupt";
         let compressed_result = compressor
             .compress_with_algorithm(original, CompressionAlgorithm::Lz4)
@@ -949,10 +936,10 @@ mod tests {
 
     #[test]
     fn test_frame_uncompressed_blocks_round_trip() {
-        let handler = CompressionHandler::new(1000, true); // High threshold
-        let small_data = b"Below threshold data";
+        let handler = CompressionHandler::new(true);
+        let small_data = b"Small data";
 
-        // Data below threshold gets store-mode-framed.
+        // Small data is store-mode-framed.
         let framed = CompressionHandler::encode_store_mode_frame(small_data).unwrap();
 
         // Frame-wrapped data should be different from raw data
@@ -965,7 +952,7 @@ mod tests {
 
     #[test]
     fn test_algorithm_based_decompression() {
-        let mut handler = CompressionHandler::new(10, true);
+        let mut handler = CompressionHandler::new(true);
         let test_data = b"This is test data for algorithm-based decompression";
 
         // Compress with LZ4

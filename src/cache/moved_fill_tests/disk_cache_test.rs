@@ -7,7 +7,7 @@ use tempfile::TempDir;
 async fn test_disk_cache_basic_operations() {
     let temp_dir = TempDir::new().unwrap();
     let mut cache_manager =
-        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
     // Initialize
     cache_manager.initialize().await.unwrap();
@@ -66,7 +66,7 @@ async fn test_disk_cache_basic_operations() {
 async fn test_cache_key_sanitization() {
     let temp_dir = TempDir::new().unwrap();
     let cache_manager =
-        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
     let unsafe_key = "bucket/path:with*special?chars<>|";
     let safe_key = cache_manager.sanitize_cache_key(unsafe_key);
@@ -83,7 +83,7 @@ async fn test_cache_key_sanitization() {
 async fn test_cache_type_determination() {
     let temp_dir = TempDir::new().unwrap();
     let cache_manager =
-        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
     // Test basic cache types
     assert_eq!(
@@ -124,7 +124,7 @@ async fn test_atomic_write_operations_with_sharded_paths() {
 
     let temp_dir = TempDir::new().unwrap();
     let mut cache_manager =
-        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
     // Initialize cache
     cache_manager.initialize().await.unwrap();
@@ -361,7 +361,7 @@ async fn test_range_spec_file_path_is_relative() {
 
     let temp_dir = TempDir::new().unwrap();
     let mut cache_manager =
-        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
     // Initialize
     cache_manager.initialize().await.unwrap();

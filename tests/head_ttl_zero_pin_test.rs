@@ -57,6 +57,7 @@
 //! contacted, because that is the request on which S3 evaluates the caller's
 //! permission.
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::time::Duration;

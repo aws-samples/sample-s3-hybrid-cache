@@ -826,7 +826,6 @@ pub(crate) fn publish_startup_ready_record(
 /// seconds. In-process only: it decides whether a journal append refreshes the record
 /// ([`refresh_ready_record_after_journal_append`]), never whether a record is current, which the
 /// readers judge from `written_at` on the volume.
-#[allow(clippy::type_complexity)]
 static READY_PUBLISHED_AT: std::sync::Mutex<
     std::collections::BTreeMap<PathBuf, std::collections::BTreeMap<String, u64>>,
 > = std::sync::Mutex::new(std::collections::BTreeMap::new());

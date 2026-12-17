@@ -552,8 +552,8 @@ impl FillVisibilityTracker {
     }
 
     /// Count one response served from an entry's record: a live-TTL `Fresh` verdict issued from it
-    /// (`check_object_expiration`), or a Mode B or post-`304` serve made while [`Self::vouches`]
-    /// holds (`DiskCacheManager::refresh_object_ttl`, `CacheManager::refresh_cache_ttl`).
+    /// (`check_object_expiration`), or a post-`304` serve made while [`Self::vouches`] holds
+    /// (`DiskCacheManager::record_origin_validation`, `CacheManager::refresh_cache_ttl`).
     pub(crate) fn record_hit(&self) {
         self.hits.fetch_add(1, Ordering::Relaxed);
     }

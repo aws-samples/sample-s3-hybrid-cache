@@ -123,8 +123,7 @@ fn prop_comprehensive_cache_statistics(_seed: u8) -> TestResult {
                     let stats_result: Result<CacheStatsResponse, _> = serde_json::from_str(&body);
                     match stats_result {
                         Ok(stats) => {
-                            let valid = validate_cache_stats(&stats.ram_cache)
-                                && validate_cache_stats(&stats.disk_cache)
+                            let valid = validate_cache_stats(&stats.disk_cache)
                                 && validate_overall_stats(&stats.overall)
                                 && !stats.hostname.is_empty()
                                 && !stats.version.is_empty();

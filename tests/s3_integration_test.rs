@@ -38,8 +38,6 @@ fn create_test_config() -> Config {
         cache: CacheConfig {
             cache_dir: PathBuf::from("/tmp/s3_proxy_integration_test"),
             max_cache_size: 100 * 1024 * 1024, // 100MB
-            ram_cache_enabled: false,
-            max_ram_cache_size: 50 * 1024 * 1024, // 50MB
             eviction_algorithm: EvictionAlgorithm::TinyLFU,
             write_cache_enabled: true,
             write_cache_percent: 10.0,
@@ -53,7 +51,6 @@ fn create_test_config() -> Config {
             shared_storage: SharedStorageConfig::default(),
             range_merge_gap_threshold: 256 * 1024, // 256KB
             ram_cache_flush_interval: Duration::from_secs(60),
-            ram_cache_verification_interval: Duration::from_secs(1),
             incomplete_upload_ttl: Duration::from_secs(86400), // 1 day
             initialization: s3_proxy::config::InitializationConfig::default(),
             cache_bypass_headers_enabled: true,
@@ -68,7 +65,6 @@ fn create_test_config() -> Config {
             download_coordination: s3_proxy::config::DownloadCoordinationConfig::default(),
             evaluate_conditions_from_cache: false,
             trust_unverified_ranges: false,
-            ram_cache_shard_count: 64,
             max_complete_body_bytes: 10 * 1024 * 1024, // 10 MiB
             max_metadata_file_bytes: 4 * 1024 * 1024,  // 4 MiB
             metadata_io_concurrency: 32,
@@ -246,11 +242,7 @@ async fn test_http_proxy_with_caching() {
     );
 
     // Create cache manager for testing
-    let _cache_manager = CacheManager::new_with_defaults(
-        config.cache.cache_dir.clone(),
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
-    );
+    let _cache_manager = CacheManager::new_with_defaults(config.cache.cache_dir.clone());
 
     // Test cache key generation for S3 objects
     // Note: normalize_cache_key strips leading slashes

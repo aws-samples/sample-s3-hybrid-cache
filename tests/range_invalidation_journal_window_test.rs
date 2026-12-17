@@ -164,7 +164,7 @@ async fn seed() -> Fixture {
 
     // Compression off, so `compressed_size` equals the body length and the size arithmetic
     // below is exact rather than approximate.
-    let manager = DiskCacheManager::new(cache_dir.clone(), false, 1024, false, 1_048_576);
+    let manager = DiskCacheManager::new(cache_dir.clone(), false, false, 1_048_576);
     manager.initialize().await.expect("disk cache init");
 
     let journal_manager = Arc::new(JournalManager::new(

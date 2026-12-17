@@ -37,7 +37,7 @@ async fn test_head_cache_for_content_length() {
     std::fs::create_dir_all(cache_dir.join("metadata")).unwrap();
     std::fs::create_dir_all(cache_dir.join("ranges")).unwrap();
 
-    let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+    let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
     let cache_key = "s3.us-east-1.amazonaws.com:/test-bucket/test-object.bin";
 
@@ -113,7 +113,7 @@ async fn test_head_cache_hit_and_miss() {
     std::fs::create_dir_all(cache_dir.join("metadata")).unwrap();
     std::fs::create_dir_all(cache_dir.join("ranges")).unwrap();
 
-    let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+    let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
     let cache_key = "s3.us-east-1.amazonaws.com:/test-bucket/test-object.bin";
 

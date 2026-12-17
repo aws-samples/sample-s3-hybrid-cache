@@ -782,8 +782,8 @@ sudo nano /etc/hosts
 127.0.0.1 my-ap-123456789012.s3-accesspoint.us-east-1.amazonaws.com
 127.0.0.1 other-ap-123456789012.s3-accesspoint.eu-west-1.amazonaws.com
 
-# Multi-Region Access Points (MRAPs): {mrap_alias}.accesspoint.s3-global.amazonaws.com
-127.0.0.1 mfzwi23gnjvgw.accesspoint.s3-global.amazonaws.com
+# Multi-Region Access Points (MRAPs): {mrap_alias}.accesspoint.s3-global.amazonaws.com, where the alias ends in .mrap
+127.0.0.1 mfzwi23gnjvgw.mrap.accesspoint.s3-global.amazonaws.com
 ```
 
 **Limitations**: 
@@ -888,9 +888,9 @@ aws s3 cp s3://arn:aws:s3:eu-west-1:123456789012:accesspoint/my-ap/bigfiles/5GB 
 
 The ARN in the S3 URI provides the SDK with all information needed to build the correct Host header and SigV4 signature. The `--endpoint-url` only controls where the HTTP connection goes (i.e., the proxy).
 
-**MRAP requests** use the global endpoint `accesspoint.s3-global.amazonaws.com` and the MRAP alias. The AWS CLI sends an MRAP ARN request to the MRAP's own HTTPS endpoint, not to `--endpoint-url`, so that form bypasses the proxy (see the table below).
+**MRAP requests** reach the proxy as virtual-hosted requests to `<alias>.accesspoint.s3-global.amazonaws.com`, where the alias ends in `.mrap`, and the proxy caches them like requests to any other S3 hostname. The AWS CLI sends an MRAP ARN request to the MRAP's own HTTPS endpoint, not to `--endpoint-url`, so that form bypasses the proxy (see the table below).
 
-The AWS CLI automatically uses SigV4A (`AWS4-ECDSA-P256-SHA256`) for MRAP requests. The proxy recognizes SigV4A signatures and handles them identically to classic SigV4: signed headers are preserved, range signatures are detected, and referer injection respects the `SignedHeaders` list.
+A client signs MRAP requests with SigV4A (`AWS4-ECDSA-P256-SHA256`) or SigV4. The proxy recognizes both and handles them identically: signed headers are preserved, range signatures are detected, and referer injection respects the `SignedHeaders` list.
 
 #### Access point alias usage
 
@@ -907,7 +907,7 @@ The AWS CLI resolves the alias to a virtual-hosted Host header (`my-ap-abcdef123
 
 **Why not `--endpoint-url http://s3-accesspoint.{region}.amazonaws.com`?**
 
-The base domain `s3-accesspoint.{region}.amazonaws.com` does not resolve to S3 IPs via public DNS; it only exists as a base for virtual-hosted subdomains. The proxy resolves upstream endpoints through public DNS by default, so it cannot connect to this hostname. Use the regular S3 endpoint instead.
+With an alias, the CLI sends this endpoint a path-style request, with the alias in the path and the bare `s3-accesspoint.{region}.amazonaws.com` as the Host. That name does not resolve in DNS, so the proxy cannot forward the request. [Access points also support only virtual-hosted-style addressing](https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-points-naming.html#accessing-a-bucket-through-s3-access-point), with the access point's name and account ID in the hostname. Use the regular S3 endpoint instead.
 
 **ARN-based access point requests** work with the AP-specific endpoint because the CLI constructs the full virtual-hosted hostname from the ARN:
 
@@ -920,7 +920,20 @@ aws s3 cp s3://arn:aws:s3:eu-west-1:123456789012:accesspoint/my-ap/data/file.txt
 
 #### MRAP alias usage
 
-A Multi-Region Access Point alias reaches the proxy as a virtual-hosted request to `<alias>.accesspoint.s3-global.amazonaws.com`, which the Route 53 wildcard routes to the proxy. A request signed with SigV4A in that form was measured through the proxy. The `aws s3 cp s3://<alias>.mrap/...` command with `--endpoint-url http://accesspoint.s3-global.amazonaws.com` was not measured as cached: the equivalent path-style `s3api` request reached the proxy and received a 502 in three attempts.
+A Multi-Region Access Point alias reaches the proxy as a virtual-hosted request to `<alias>.accesspoint.s3-global.amazonaws.com` (for example `mfzwi23gnjvgw.mrap.accesspoint.s3-global.amazonaws.com`), which the Route 53 wildcard routes to the proxy. Set `addressing_style = virtual` for the AWS CLI so that it builds that hostname:
+
+```ini
+[default]
+s3 =
+  addressing_style = virtual
+```
+
+```bash
+aws s3 cp s3://mfzwi23gnjvgw.mrap/data/file.txt ~/tmp/ \
+  --endpoint-url http://accesspoint.s3-global.amazonaws.com
+```
+
+The [S3 User Guide](https://docs.aws.amazon.com/AmazonS3/latest/userguide/MultiRegionAccessPointRequests.html#MultiRegionAccessPointHostnames) gives `<alias>.accesspoint.s3-global.amazonaws.com` as the hostname for Multi-Region Access Point requests. With `--endpoint-url`, the CLI defaults to path style and sends the request to `accesspoint.s3-global.amazonaws.com` instead, which is not an S3 endpoint, so the proxy cannot forward it.
 
 #### Access point endpoint summary
 
@@ -929,8 +942,9 @@ A Multi-Region Access Point alias reaches the proxy as a virtual-hosted request 
 | AP alias | `http://s3.{region}.amazonaws.com` | Yes | Alias resolves under `*.s3.{region}` wildcard. Proxy can resolve this upstream. |
 | AP ARN | `http://s3.{region}.amazonaws.com` | Yes | CLI builds Host from ARN. Either endpoint works for ARN-based requests. |
 | AP ARN | `http://s3-accesspoint.{region}.amazonaws.com` | Yes | CLI builds Host from ARN. |
-| AP alias | `http://s3-accesspoint.{region}.amazonaws.com` | No | Bare `s3-accesspoint` domain doesn't resolve via public DNS; proxy can't connect upstream. |
-| MRAP alias | `http://accesspoint.s3-global.amazonaws.com` | Not measured with the CLI | A virtual-hosted request signed with SigV4A was served. The CLI's path-style alias form received a 502. |
+| AP alias | `http://s3-accesspoint.{region}.amazonaws.com` | No | The CLI sends a path-style request to a bare `s3-accesspoint.{region}.amazonaws.com` name that does not resolve, so the proxy cannot forward it. Use the regular S3 endpoint. |
+| MRAP alias, virtual addressing | `http://accesspoint.s3-global.amazonaws.com` | Yes | The CLI builds the Host `<alias>.accesspoint.s3-global.amazonaws.com`. Set `addressing_style = virtual`. |
+| MRAP alias, path-style (CLI default) | `http://accesspoint.s3-global.amazonaws.com` | No | Not an S3 endpoint; the proxy answers `502`. Use virtual addressing. |
 | MRAP ARN | `http://accesspoint.s3-global.amazonaws.com` | No | The AWS CLI sends an MRAP ARN request to the MRAP's own HTTPS endpoint, not to `--endpoint-url`. Use the alias. |
 | Any AP/MRAP | *(none, default HTTPS)* | No | HTTPS uses HTTPS passthrough, bypassing the cache. |
 
@@ -1451,7 +1465,6 @@ Tested on EC2 (m6in.2xlarge) with 100 concurrent clients downloading 1.4 GB each
 | CPU | 10% of 8 vCPU | ~1 core used |
 | Network out (to clients) | 4.5 Gbps per proxy | 10.7 Gbps aggregate |
 | Network in (from S3) | 0.18 Gbps per proxy | 95% served from cache |
-| RAM cache | 1 GB configured | Holds hot data for repeated reads |
 
 ### Sizing guidance
 
@@ -1459,13 +1472,13 @@ Tested on EC2 (m6in.2xlarge) with 100 concurrent clients downloading 1.4 GB each
 |------------|---------|-------------|-------|
 | Development | 1-5 | 2 vCPU, 1 Gbps network | Any modern server |
 | Small | 5-50 | 2-4 vCPU, 10+ Gbps network | Network is the constraint |
-| Medium | 50-200 | 4 vCPU, 25 Gbps network | More RAM for larger cache |
+| Medium | 50-200 | 4 vCPU, 25 Gbps network | More memory keeps more of the hot data in the page cache |
 | Large | 200+ | A fleet on a shared NFS cache volume | Scale out, not up |
 
 **Key considerations**:
 - Network bandwidth is the first constraint; choose servers or instances with high network throughput
 - CPU use was about one core at 100 clients in the measurement above
-- The RAM cache is off by default (`ram_cache_enabled`) and holds 512 MiB when enabled (`max_ram_cache_size`); raise it for a hot working set
+- Hot object data is kept in memory by the operating system's page cache, so memory the proxy does not use serves repeated reads
 - Size the disk cache for the working set; on NFS, one cache volume serves the whole fleet
 - Download coordination collapses concurrent requests for the same object into one S3 fetch
 - Scale out by adding proxies rather than enlarging one

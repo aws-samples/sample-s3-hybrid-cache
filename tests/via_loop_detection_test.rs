@@ -12,6 +12,7 @@
 //! The prefix tests use tokens that are a prefix of, and an extension of, this process's
 //! pseudonym, since a prefix match would produce false loops between instances.
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::net::SocketAddr;
@@ -49,7 +50,6 @@ fn test_config(cache_dir: std::path::PathBuf) -> Arc<Config> {
     let mut config = Config::default();
     config.cache.cache_dir = cache_dir;
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.bucket_settings_staleness_threshold = Duration::ZERO;
     config.cache.max_cache_size = 64 * 1024 * 1024;
     config.cache.read_cache_enabled = true;
@@ -60,8 +60,6 @@ fn test_config(cache_dir: std::path::PathBuf) -> Arc<Config> {
 async fn make_cache_infra(config: &Arc<Config>) -> (Arc<CacheManager>, Arc<RangeHandler>) {
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         config.cache.cache_dir.clone(),
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -82,7 +80,6 @@ async fn make_cache_infra(config: &Arc<Config>) -> (Arc<CacheManager>, Arc<Range
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     ));
     let disk_cache_manager = Arc::new(tokio::sync::RwLock::new(

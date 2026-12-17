@@ -1,0 +1,72 @@
+# cargo-nextest configuration for the unit gate (nonpublic/shell/unit-gate.sh runs
+# `cargo nextest run --release`). nextest runs every test in its own process, so process-global state
+# (statics, counters, a tracing subscriber, `*_for_tests` seams) does not leak between tests. Plain
+# `cargo test --release` runs the same targets, a binary's tests as threads of one process, which is
+# why Cargo.toml keeps a binary of its own for each file whose tests fail beside another file's.
+# `cargo test --release --doc` runs the doctests, which nextest does not.
+
+[test-groups]
+# Targets whose verdict compares a wall time or a rate, or waits on a bounded fixture, and so is
+# perturbed by other tests running beside it. Each keeps its own [[test]] target in Cargo.toml, and
+# the reason is written beside that entry. The group runs them one at a time, and the override below
+# gives each one every test thread (threads-required), so no other test runs beside it.
+timing = { max-threads = 1 }
+
+[profile.default]
+# Collect every failure; the gate reads them all from the JUnit file.
+fail-fast = false
+# One retry, used only to tell a flaky test from a hard failure. unit-gate.sh labels a test that
+# failed and then passed FLAKY and fails the gate for it: a retry never turns a failed gate green.
+retries = 1
+# A test running past 60 s is reported SLOW; after 10 periods (10 minutes) it is killed and fails
+# by name as TIMEOUT. Without this a wedged test held its lane until the job runner's 3-hour limit.
+slow-timeout = { period = "60s", terminate-after = 10 }
+failure-output = "immediate-final"
+final-status-level = "flaky"
+
+[profile.default.junit]
+# Written to target/nextest/default/junit.xml.
+path = "junit.xml"
+
+[[profile.default.overrides]]
+# Reasons are in Cargo.toml beside each target. The library tests listed by name rest on a
+# bounded wait through a `cfg(test)` seam, which only the library's own test binary has, so they
+# cannot have a target of their own: the consolidation cycle's slow slot-lock opens, and the
+# group-commit tests whose fills must queue behind a paused first journal-lock acquisition, and
+# the slot-queue tests whose waiters must arrive and wait behind a held slot.
+filter = """
+(binary_id(s3-proxy) & test(=journal_consolidator::tests::a_cycle_waits_on_slow_slot_lock_opens_off_its_task))
+| (binary_id(s3-proxy) & test(=disk_cache::tests::concurrent_fill_commits_share_journal_lock_acquisitions_and_journal_before_release))
+| (binary_id(s3-proxy) & test(=journal_manager::tests::a_failed_grouped_batch_fails_every_fill_in_it_and_no_other))
+| (binary_id(s3-proxy) & test(=journal_manager::tests::closing_grouped_appends_fails_queued_and_later_fills_unwritten))
+| (binary_id(s3-proxy) & test(=journal_manager::tests::a_fill_failed_by_the_close_returns_without_waiting_for_the_append_mutex))
+| (binary_id(s3-proxy) & test(=journal_consolidator::tests::an_abandoned_slot_lock_acquire_keeps_its_volume_call_permit_until_it_returns))
+| (binary_id(s3-proxy) & test(=shutdown::tests::initiate_shutdown_fails_the_consolidators_queued_grouped_fills))
+| (binary_id(s3-proxy) & test(/^metadata_lock_manager::slot_queue_tests::/))
+| binary(connection_keepalive_benchmark)
+| binary(dashboard_integration_test)
+| binary(download_coordination_bug_condition_property_test)
+| binary(eviction_lock_performance_test)
+| binary(get_miss_commit_backlog_test)
+| binary(hit_stream_throughput_test)
+| binary(maintenance_passes_off_cycle_test)
+| binary(metadata_cache_unpolled_holder_test)
+| binary(metadata_lock_retry_schedule_test)
+| binary(multipart_http_proxy_test)
+| binary(offset_shifted_range_entry_test)
+| binary(pending_journal_lookup_throughput_test)
+| binary(put_pre_body_awaits_bounded_test)
+| binary(ranged_get_miss_commit_backlog_test)
+| binary(buffered_fill_backlog_test)
+| binary(buffered_fill_content_range_test)
+| binary(inflight_ceiling_coverage_test)
+| binary(inflight_fallback_and_permit_test)
+| binary(revalidated_hit_throughput_test)
+| binary(two_proxies_one_volume_slot_lock_test)
+| binary(volume_stall_breaker_test)
+| binary(write_through_headers_and_multipart_test)
+| binary(wrong_bytes_serve_path_test)
+| binary(write_cache_graduation_precheck_test)
+"""
+test-group = "timing"
+threads-required = "num-test-threads"

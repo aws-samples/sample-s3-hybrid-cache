@@ -209,7 +209,6 @@ async fn setup_disk_cache() -> (Arc<DiskCacheManager>, tempfile::TempDir) {
     let disk_cache = DiskCacheManager::new(
         temp_dir.path().to_path_buf(),
         true,      // compression_enabled
-        1024,      // compression_threshold (single-shot path only; unused here)
         false,     // write_cache_enabled
         1_048_576, // compression_batch_size — 1 MiB default
     );

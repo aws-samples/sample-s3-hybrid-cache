@@ -38,8 +38,13 @@ impl RangeSpec {
     /// # let range = RangeSpec { start: 0, end: 99 };
     /// # assert_eq!(range.len(), 100);
     /// ```
+    ///
+    /// `0-18446744073709551615` is the one range whose length, 2^64, does not fit in a `u64`:
+    /// its length saturates at `u64::MAX` instead of wrapping to 0. The parser clamps an
+    /// absolute range's end to a known size and refuses this range without one. Its suffix
+    /// arm builds it only for a known size of 0, which `handle_range_request` passes as no size.
     pub fn len(&self) -> u64 {
-        self.end - self.start + 1
+        (self.end - self.start).saturating_add(1)
     }
 
     /// Returns true if the range has zero length (which is invalid for HTTP ranges)
@@ -64,7 +69,7 @@ impl RangeSpec {
     ///
     /// Requirements: 1.2, 3.2, 3.3, 3.4
     pub fn slice_length(&self) -> usize {
-        (self.end - self.start + 1) as usize
+        self.len() as usize
     }
 }
 
@@ -397,8 +402,6 @@ pub struct RangeMergeResult {
     pub segments_merged: usize,
     /// Cache efficiency percentage (0-100)
     pub cache_efficiency: f64,
-    /// Whether all cached segments came from RAM cache
-    pub ram_hit: bool,
 }
 
 /// Range handler for processing HTTP range requests
@@ -523,6 +526,14 @@ impl RangeHandler {
                         // Clamp end to content length - 1
                         let end = std::cmp::min(end, length - 1);
                         Ok(RangeSpec { start, end })
+                    } else if start == 0 && end == u64::MAX {
+                        // Its length, 2^64, does not fit in a `u64`, and without the size it
+                        // cannot be clamped. Refused as `bytes=0-` is: the caller forwards the
+                        // client's request uncached, and S3 answers it with the whole object.
+                        Err(ProxyError::InvalidRange(
+                            "Range length does not fit in 64 bits without content length"
+                                .to_string(),
+                        ))
                     } else {
                         Ok(RangeSpec { start, end })
                     }
@@ -708,8 +719,8 @@ impl RangeHandler {
         // the shared `.meta` by up to `metadata_cache.refresh_interval`, while `current_etag`
         // is read from the shared `.meta`. When they disagree, re-read the shared `.meta`
         // before treating it as a version change: if it agrees with `current_etag`, the RAM
-        // snapshot is the stale side (typically a peer's overwrite), so drop it and its RAM
-        // ranges and continue with the shared document. Invalidating on the snapshot's word
+        // snapshot is the stale side (typically a peer's overwrite), so drop it and continue
+        // with the shared document. Invalidating on the snapshot's word
         // would delete the NEW version's range files from shared storage.
         let mut lookup_preloaded = preloaded_metadata;
         let mut metadata_opt = metadata_opt;
@@ -732,12 +743,7 @@ impl RangeHandler {
                     self.cache_manager
                         .invalidate_metadata_cache(cache_key)
                         .await;
-                    if let Err(e) = self.cache_manager.invalidate_ram_ranges(cache_key).await {
-                        warn!(
-                            "Failed to drop RAM ranges of a stale metadata snapshot: cache_key={}, error={}",
-                            cache_key, e
-                        );
-                    }
+                    self.cache_manager.invalidate_fill_visibility(cache_key);
                     metadata_opt = Some(shared);
                     lookup_preloaded = None;
                 }
@@ -786,17 +792,9 @@ impl RangeHandler {
                         );
                     }
 
-                    // The disk invalidation above cannot reach the RAM tier —
-                    // `invalidate_all_ranges` is on `DiskCacheManager`, which has no
-                    // handle on it. Without this, the superseded version stays
-                    // readable from RAM with no expiry, and the widened range path
-                    // consults RAM before reaching this ETag check at all.
-                    if let Err(e) = self.cache_manager.invalidate_ram_ranges(cache_key).await {
-                        warn!(
-                            "Failed to invalidate stale RAM ranges after ETag mismatch: cache_key={}, error={}",
-                            cache_key, e
-                        );
-                    }
+                    // The disk invalidation above cannot reach this instance's
+                    // fill-visibility record of the superseded version.
+                    self.cache_manager.invalidate_fill_visibility(cache_key);
                     // And the RAM metadata snapshot of the document just invalidated.
                     self.cache_manager
                         .invalidate_metadata_cache(cache_key)
@@ -1324,48 +1322,6 @@ impl RangeHandler {
         Ok(data)
     }
 
-    /// Load the raw (still-encoded) frame bytes for a range from new storage,
-    /// without decompressing.
-    ///
-    /// Mirrors `load_range_data_from_new_storage`'s metadata/journal range-spec
-    /// lookup, but delegates to `DiskCacheManager::load_range_frame` instead of
-    /// `load_range_data`, so the caller gets the on-disk frame bytes verbatim
-    /// plus the range's tagged compression algorithm. Used by the RAM-tier
-    /// range-promotion path (compression-content-aware-fix Requirement 9) to
-    /// avoid a decompress-then-store-uncompressed round trip.
-    ///
-    /// # Arguments
-    /// * `cache_key` - The cache key for the object
-    /// * `range` - The Range struct (which may have empty data field)
-    ///
-    /// # Returns
-    /// The raw frame bytes and the range's compression algorithm.
-    pub(crate) async fn load_range_frame_from_new_storage(
-        &self,
-        cache_key: &str,
-        range: &Range,
-    ) -> Result<(Vec<u8>, crate::compression::CompressionAlgorithm)> {
-        debug!(
-            "Loading range frame from new storage: key={}, range={}-{}",
-            cache_key, range.start, range.end
-        );
-
-        let disk_cache = self.disk_cache_manager.read().await;
-
-        let range_spec = Self::resolve_extent_spec_for_read(&disk_cache, cache_key, range).await?;
-
-        // Load the raw frame bytes (no decompression)
-        let (frame_data, algorithm) = disk_cache.load_range_frame(&range_spec).await?;
-
-        debug!(
-            "Successfully loaded {} byte frame for range {}-{}",
-            frame_data.len(),
-            range.start,
-            range.end
-        );
-        Ok((frame_data, algorithm))
-    }
-
     /// Build conditional headers for uncached range portions - Requirements 3.6, 3.8
     pub(crate) fn build_conditional_headers_for_range(
         &self,
@@ -1435,17 +1391,14 @@ impl RangeHandler {
     // Range Merging Helper Functions
     // ============================================================================
 
-    /// Extracts the bytes of a cached range, with the disk-hit RAM promotion chosen by
-    /// `promote`. `false` still consults RAM; it only declines to store the extent under
-    /// its own RAM key, for a caller that stores the assembled bytes itself.
-    async fn extract_bytes_from_cached_range_tiered(
+    /// Extracts the requested part of a cached range's bytes.
+    async fn extract_bytes_from_cached_range(
         &self,
         cache_key: &str,
         cached_range: &Range,
         requested_start: u64,
         requested_end: u64,
-        promote: bool,
-    ) -> Result<(Bytes, bool)> {
+    ) -> Result<Bytes> {
         debug!(
             "Extracting bytes from cached range: cached_range={}-{}, requested={}-{}, cache_key={}",
             cached_range.start, cached_range.end, requested_start, requested_end, cache_key
@@ -1488,22 +1441,10 @@ impl RangeHandler {
             )));
         }
 
-        // Load the cached range data with RAM cache support. This is the RAM
-        // tier access described in the doc comment above: RAM hit, disk hit
-        // + promote, or disk miss, per segment.
-        debug!(
-            "Loading range data with RAM cache support (promote={})",
-            promote
-        );
-        let (range_data, ram_hit) = if promote {
-            self.cache_manager
-                .load_range_data_with_cache(cache_key, cached_range, self)
-                .await?
-        } else {
-            self.cache_manager
-                .load_range_data_without_promotion(cache_key, cached_range, self)
-                .await?
-        };
+        let range_data = self
+            .cache_manager
+            .load_range_data(cache_key, cached_range, self)
+            .await?;
 
         // Validate that we have enough data
         if range_data.len() as u64 != cached_range_size {
@@ -1533,14 +1474,12 @@ impl RangeHandler {
         let extracted_bytes = range_data.slice(start_idx..end_idx);
 
         debug!(
-            "Successfully extracted {} bytes from cached range {}-{} (RAM hit: {})",
+            "Successfully extracted {} bytes from cached range {}-{}",
             extracted_bytes.len(),
             cached_range.start,
-            cached_range.end,
-            ram_hit
+            cached_range.end
         );
-
-        Ok((extracted_bytes, ram_hit))
+        Ok(extracted_bytes)
     }
 
     /// Calculate the overlap between two ranges
@@ -1750,19 +1689,6 @@ impl RangeHandler {
     /// # Returns
     /// RangeMergeResult containing merged data and efficiency metrics
     ///
-    /// **Every cached segment consults the RAM cache tier.** Each entry in
-    /// `cached_ranges` is loaded through [`Self::extract_bytes_from_cached_range_tiered`],
-    /// which calls `CacheManager::load_range_data_with_cache` — checking RAM,
-    /// falling back to disk on a miss, and promoting disk hits to RAM. So a
-    /// merged/multi-range read is not disk-only: it consults RAM, may promote
-    /// to RAM, and records hit statistics, once per cached segment, keyed on
-    /// that segment's stored-range bounds (not the overall requested range).
-    /// `RangeMergeResult::ram_hit` (threaded from each segment's `ram_hit`
-    /// into `all_ram_hits` below) is the only signal of this at this call
-    /// site — nothing else here mentions RAM. Page widening uses
-    /// `merge_range_segments_without_promotion` instead, which consults RAM
-    /// per segment but does not promote.
-    ///
     /// Requirements: 1.5, 2.1, 2.4, 3.5, 8.1, 8.2, 8.3, 8.4
     pub async fn merge_range_segments(
         &self,
@@ -1770,48 +1696,6 @@ impl RangeHandler {
         requested_range: &RangeSpec,
         cached_ranges: &[Range],
         fetched_ranges: &[(RangeSpec, Bytes, HashMap<String, String>)],
-    ) -> Result<RangeMergeResult> {
-        self.merge_range_segments_tiered(
-            cache_key,
-            requested_range,
-            cached_ranges,
-            fetched_ranges,
-            true,
-        )
-        .await
-    }
-
-    /// As [`Self::merge_range_segments`], except that a cached segment read from disk is
-    /// NOT promoted to RAM under its own extent key. Each segment still consults RAM.
-    ///
-    /// For page widening, which assembles a Page from several extents and then stores the
-    /// Page itself (`promote_page_to_ram`) or, on a cold fill, deliberately stores
-    /// nothing. Promoting each extent as well held the same bytes in RAM twice, and on the
-    /// journal-fallback arm stored extents with an empty etag.
-    pub(crate) async fn merge_range_segments_without_promotion(
-        &self,
-        cache_key: &str,
-        requested_range: &RangeSpec,
-        cached_ranges: &[Range],
-        fetched_ranges: &[(RangeSpec, Bytes, HashMap<String, String>)],
-    ) -> Result<RangeMergeResult> {
-        self.merge_range_segments_tiered(
-            cache_key,
-            requested_range,
-            cached_ranges,
-            fetched_ranges,
-            false,
-        )
-        .await
-    }
-
-    async fn merge_range_segments_tiered(
-        &self,
-        cache_key: &str,
-        requested_range: &RangeSpec,
-        cached_ranges: &[Range],
-        fetched_ranges: &[(RangeSpec, Bytes, HashMap<String, String>)],
-        promote: bool,
     ) -> Result<RangeMergeResult> {
         let merge_start = std::time::Instant::now();
 
@@ -1952,7 +1836,6 @@ impl RangeHandler {
         let mut bytes_from_cache = 0u64;
         let mut bytes_from_s3 = 0u64;
         let mut current_position = requested_range.start;
-        let mut all_ram_hits = true; // Track if all cached segments came from RAM
 
         for (idx, segment) in segments.iter().enumerate() {
             debug!(
@@ -2002,21 +1885,14 @@ impl RangeHandler {
                             adjusted_offset, adjusted_read_length
                         );
 
-                        let (bytes, ram_hit) = self
-                            .extract_bytes_from_cached_range_tiered(
+                        let bytes = self
+                            .extract_bytes_from_cached_range(
                                 cache_key,
                                 range,
                                 adjusted_start,
                                 segment.output_end,
-                                promote,
                             )
                             .await?;
-
-                        // Track if any segment is not from RAM
-                        if !ram_hit {
-                            all_ram_hits = false;
-                        }
-
                         // Validate extracted bytes match expected length (Requirement 3.5)
                         let expected_bytes = (segment.output_end - adjusted_start + 1) as usize;
                         if bytes.len() != expected_bytes {
@@ -2071,21 +1947,14 @@ impl RangeHandler {
                             read_length
                         );
 
-                        let (bytes, ram_hit) = self
-                            .extract_bytes_from_cached_range_tiered(
+                        let bytes = self
+                            .extract_bytes_from_cached_range(
                                 cache_key,
                                 range,
                                 segment.output_start,
                                 segment.output_end,
-                                promote,
                             )
                             .await?;
-
-                        // Track if any segment is not from RAM
-                        if !ram_hit {
-                            all_ram_hits = false;
-                        }
-
                         // Validate extracted bytes match expected length (Requirement 3.5)
                         let expected_bytes =
                             (segment.output_end - segment.output_start + 1) as usize;
@@ -2204,7 +2073,6 @@ impl RangeHandler {
             bytes_from_s3,
             segments_merged: segments.len(),
             cache_efficiency,
-            ram_hit: all_ram_hits && bytes_from_s3 == 0, // RAM hit only if all segments from RAM and no S3 fetches
         })
     }
 
@@ -2266,8 +2134,15 @@ impl RangeHandler {
     /// Vector of (RangeSpec, Bytes, HashMap<String, String>) tuples for successfully fetched ranges
     /// The HashMap contains S3 response headers including ETag
     ///
+    /// The caller holds an in-flight ledger reservation, taken before this is called and held
+    /// until the bytes built from the ranges are sent, and passes its size as `caller_reserved`:
+    /// `forward_range_request_to_s3` reserves the requested range and `serve_widened_pages`
+    /// its largest Page. Each sub-fetch's `body_reserved_by_caller` is its range's length or
+    /// what the ranges before it left of `caller_reserved`, whichever is smaller, so the
+    /// shares never sum past the reservation. The S3 client reserves a sub-fetch's bytes past
+    /// its share as it collects them.
+    ///
     /// Requirements: 1.1, 1.4
-    #[allow(clippy::too_many_arguments)]
     pub async fn fetch_missing_ranges(
         &self,
         cache_key: &str,
@@ -2279,6 +2154,7 @@ impl RangeHandler {
         hedge_budget: Option<&Arc<AtomicUsize>>,
         hedge_trigger_after: Duration,
         max_inflight_fraction: f64,
+        caller_reserved: u64,
     ) -> Result<Vec<(RangeSpec, Bytes, HashMap<String, String>)>> {
         if missing_ranges.is_empty() {
             debug!("No missing ranges to fetch");
@@ -2315,15 +2191,25 @@ impl RangeHandler {
         let mut sub_fetch_headers = headers.clone();
         Self::drop_if_range_redundant_with_pin(&mut sub_fetch_headers, uri);
         let headers = &sub_fetch_headers;
-
         // A `412` on a proxy-injected `If-Match` (marked by its sentinel) means the
         // cached version these bytes would be merged with is gone from S3.
         let proxy_pinned = headers.contains_key("x-proxy-injected-if-match");
 
+        // Each range's share of the caller's reservation, in range order (see the doc comment).
+        let mut unshared = caller_reserved;
+        let shares: Vec<u64> = missing_ranges
+            .iter()
+            .map(|range_spec| {
+                let share = range_spec.len().min(unshared);
+                unshared -= share;
+                share
+            })
+            .collect();
         // Create fetch tasks for each missing range
         let fetch_futures: Vec<_> = missing_ranges
             .iter()
-            .map(|range_spec| {
+            .zip(shares)
+            .map(|(range_spec, share)| {
                 let s3_client = Arc::clone(s3_client);
                 let host = host.to_string();
                 let uri = uri.clone();
@@ -2364,6 +2250,8 @@ impl RangeHandler {
                     // to merge it with cached data before sending to client
                     context.allow_streaming = false;
 
+                    // This range's share of the caller's reservation (see the doc comment).
+                    context.body_reserved_by_caller = Some(share);
                     // Hedging path: when a budget is provided (rule-enabled), race this
                     // sub-fetch against a hedge. Each sub-fetch selects its own IP pair
                     // and claims from the single per-request budget shared across all N
@@ -2382,7 +2270,31 @@ impl RangeHandler {
 
                     match s3_response {
                         Ok(s3_response) => {
-                            if s3_response.status == hyper::StatusCode::PARTIAL_CONTENT {
+                            // A `206` is merged and cached under the hole it answers only
+                            // when its `Content-Range` fits that hole, as the streamed fills
+                            // file one (`content_range_fits_range_spec`). One that starts
+                            // elsewhere holds bytes at another offset: the sub-fetch fails,
+                            // so its bytes are neither served nor cached.
+                            if s3_response.status == hyper::StatusCode::PARTIAL_CONTENT
+                                && !crate::http_proxy::content_range_fits_range_spec(
+                                    &s3_response.headers,
+                                    &range_spec,
+                                )
+                            {
+                                let returned = s3_response
+                                    .headers
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case("content-range"))
+                                    .map(|(_, v)| v.clone());
+                                warn!(
+                                    "Missing-range fetch answered 206 with Content-Range {:?}, which does not fit the requested range: cache_key={}, range={}-{}",
+                                    returned, cache_key, range_spec.start, range_spec.end
+                                );
+                                Err(crate::ProxyError::S3Error(format!(
+                                    "206 Content-Range {:?} does not fit range {}-{}",
+                                    returned, range_spec.start, range_spec.end
+                                )))
+                            } else if s3_response.status == hyper::StatusCode::PARTIAL_CONTENT {
                                 if let Some(body) = s3_response.body {
                                     let fetch_duration = fetch_start.elapsed();
                                     // Hand the collected Bytes straight through. This
@@ -2540,7 +2452,6 @@ impl RangeHandler {
     /// 3. Return the S3 data with appropriate metrics (0% cache efficiency)
     ///
     /// Requirements: 2.5, 8.2 (from design)
-    #[allow(clippy::too_many_arguments)]
     pub async fn merge_ranges_with_fallback(
         &self,
         cache_key: &str,
@@ -2693,7 +2604,6 @@ impl RangeHandler {
     ///
     /// # Returns
     /// RangeMergeResult with data from S3 and 0% cache efficiency
-    #[allow(clippy::too_many_arguments)]
     async fn fallback_to_complete_s3_fetch(
         &self,
         cache_key: &str,
@@ -2810,10 +2720,10 @@ impl RangeHandler {
         //
         // Neither under- nor double-counts: with a caller claim the bytes are
         // counted once (grown only if this buffer is genuinely larger, so the
-        // ledger holds the real peak rather than a sum); with no caller claim —
-        // the partial-cache merge path in `forward_range_request_to_s3`, which
-        // holds no reservation of its own — this is an ordinary reservation for
-        // bytes nothing else accounts for.
+        // ledger holds the real peak rather than a sum); with no caller claim (a
+        // caller passing `None`; the partial-cache merge in
+        // `forward_range_request_to_s3` passes its own reservation) this is an
+        // ordinary reservation for bytes nothing else accounts for.
         // Requirements: IMA 1.2, 1.3, 2.1, 2.5, 4.1.
         let fallback_fetch_bytes = requested_range.end - requested_range.start + 1;
         let ledger = s3_client.get_inflight_ledger();
@@ -2859,6 +2769,31 @@ impl RangeHandler {
                         )));
                     }
                 }
+                // The merged bytes are served at `requested_range`'s offset, so a `206` is
+                // used only when its `Content-Range` fits that range, as the hole fetches in
+                // `fetch_missing_ranges` require (`content_range_fits_range_spec`). One that
+                // starts elsewhere fails the fallback, so its bytes are neither served nor
+                // cached.
+                if s3_response.status == hyper::StatusCode::PARTIAL_CONTENT
+                    && !crate::http_proxy::content_range_fits_range_spec(
+                        &s3_response.headers,
+                        requested_range,
+                    )
+                {
+                    let returned = s3_response
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-range"))
+                        .map(|(_, v)| v.clone());
+                    warn!(
+                        "Fallback S3 fetch answered 206 with Content-Range {:?}, which does not fit the requested range: cache_key={}, range={}-{}",
+                        returned, cache_key, requested_range.start, requested_range.end
+                    );
+                    return Err(ProxyError::S3Error(format!(
+                        "S3 fallback fetch 206 Content-Range {:?} does not fit range {}-{}",
+                        returned, requested_range.start, requested_range.end
+                    )));
+                }
                 if s3_response.status == hyper::StatusCode::PARTIAL_CONTENT {
                     if let Some(body) = s3_response.body {
                         // Keep the collected Bytes and move it into the result. This
@@ -2895,7 +2830,6 @@ impl RangeHandler {
                             bytes_from_s3: body_len,
                             segments_merged: 1,
                             cache_efficiency: 0.0,
-                            ram_hit: false, // Data came from S3, not cache
                         })
                     } else {
                         Err(ProxyError::S3Error(
@@ -2929,9 +2863,9 @@ mod tests {
     fn create_test_range_handler() -> RangeHandler {
         let temp_dir = TempDir::new().unwrap();
         let cache_dir = temp_dir.path().to_path_buf();
-        let cache_manager = Arc::new(CacheManager::new_with_defaults(cache_dir.clone(), false, 0));
+        let cache_manager = Arc::new(CacheManager::new_with_defaults(cache_dir.clone()));
         let disk_cache_manager = Arc::new(tokio::sync::RwLock::new(DiskCacheManager::new(
-            cache_dir, true, 1024, false, 1_048_576,
+            cache_dir, true, false, 1_048_576,
         )));
         RangeHandler::new(cache_manager, disk_cache_manager)
     }
@@ -3036,6 +2970,42 @@ mod tests {
         }
     }
 
+    /// `bytes=0-18446744073709551615` asks for 2^64 bytes, one more than a `u64` holds. With no
+    /// known size it is refused, as `bytes=0-` is, so the caller forwards it uncached; with a
+    /// known size its end is clamped. A `RangeSpec` of it has a length that saturates instead of
+    /// wrapping to 0 in a release build. Mutation that must break it: accept the range without a
+    /// size, or compute the length `end - start + 1`.
+    #[test]
+    fn a_range_to_the_last_u64_offset_is_refused_without_a_size_and_clamped_with_one() {
+        let handler = create_test_range_handler();
+        let range = "bytes=0-18446744073709551615";
+        assert!(
+            matches!(
+                handler.parse_range_header(range, None),
+                RangeParseResult::Invalid(_)
+            ),
+            "{range} with no known size must be refused, not returned as a RangeSpec"
+        );
+        match handler.parse_range_header(range, Some(1000)) {
+            RangeParseResult::SingleRange(spec) => {
+                assert_eq!((spec.start, spec.end, spec.len()), (0, 999, 1000));
+            }
+            _ => panic!("{range} with a known size must be clamped to it"),
+        }
+        match handler.parse_range_header("bytes=1-18446744073709551615", None) {
+            RangeParseResult::SingleRange(spec) => assert_eq!(spec.len(), u64::MAX),
+            _ => panic!("a range whose length fits stays a RangeSpec"),
+        }
+        let whole = RangeSpec {
+            start: 0,
+            end: u64::MAX,
+        };
+        assert_eq!(
+            whole.len(),
+            u64::MAX,
+            "the length saturates instead of wrapping"
+        );
+    }
     #[test]
     fn test_range_merging() {
         let handler = create_test_range_handler();

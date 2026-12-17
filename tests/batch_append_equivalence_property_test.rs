@@ -27,13 +27,12 @@ struct ArbitraryJournalEntry(JournalEntry);
 
 impl Arbitrary for ArbitraryJournalEntry {
     fn arbitrary(g: &mut Gen) -> Self {
-        // Generate operation type (0-3)
-        let op_seed = u8::arbitrary(g) % 4;
+        // Generate operation type (0-2)
+        let op_seed = u8::arbitrary(g) % 3;
         let operation = match op_seed {
             0 => JournalOperation::Add,
             1 => JournalOperation::Remove,
-            2 => JournalOperation::TtlRefresh,
-            3 => JournalOperation::AccessUpdate,
+            2 => JournalOperation::AccessUpdate,
             _ => unreachable!(),
         };
 
@@ -45,7 +44,6 @@ impl Arbitrary for ArbitraryJournalEntry {
 
         // Generate optional fields based on operation type
         let (new_ttl_secs, access_increment) = match operation {
-            JournalOperation::TtlRefresh => (Some(u64::arbitrary(g) % 86400 + 1), None),
             JournalOperation::AccessUpdate => (None, Some(u64::arbitrary(g) % 100 + 1)),
             _ => (None, None),
         };

@@ -80,7 +80,6 @@ impl TlsProxyListener {
     ///
     /// Loads the TLS certificate and private key from the given PEM file paths,
     /// builds a `TlsAcceptor`, and stores shared references for request handling.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         listen_addr: SocketAddr,
         cert_path: &str,

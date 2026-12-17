@@ -6,6 +6,7 @@
 /// - UploadPart (PUT with ?uploadId&partNumber)
 /// - CompleteMultipartUpload (POST with ?uploadId)
 /// - Conflict invalidation
+#[path = "common/common.rs"]
 mod common;
 
 use s3_proxy::cache::CacheManager;
@@ -23,8 +24,6 @@ async fn test_regular_put_with_conflict_invalidation() {
     // Create cache manager
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         cache_dir.clone(),
-        false,              // RAM cache disabled for this test
-        1024 * 1024,        // 1MB RAM cache
         1024 * 1024 * 1024, // 1GB max cache size
         s3_proxy::cache::CacheEvictionAlgorithm::TinyLFU,
         1024,                                // 1KB compression threshold
@@ -45,7 +44,6 @@ async fn test_regular_put_with_conflict_invalidation() {
         1_048_576,                          // compression_batch_size
         false,                              // evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     ));
 

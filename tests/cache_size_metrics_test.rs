@@ -56,8 +56,6 @@ fn create_test_cache_manager(temp_dir: &TempDir) -> Arc<CacheManager> {
 fn build_cache_manager(temp_dir: &TempDir) -> CacheManager {
     CacheManager::new_with_shared_storage(
         temp_dir.path().to_path_buf(),
-        false,                   // RAM cache disabled — irrelevant to cache_size reporting
-        0,                       // max_ram_cache_size
         10 * 1024 * 1024 * 1024, // max_cache_size
         CacheEvictionAlgorithm::TinyLFU,
         1024,                           // compression_threshold
@@ -78,7 +76,6 @@ fn build_cache_manager(temp_dir: &TempDir) -> CacheManager {
         1_048_576,               // compression_batch_size
         false,                   // evaluate_conditions_from_cache
         Duration::from_secs(10), // ram_cache_flush_interval
-        64,                      // ram_cache_shard_count
         Duration::from_secs(5),  // upstream_first_byte_timeout
     )
 }

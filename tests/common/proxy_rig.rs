@@ -10,7 +10,10 @@
 //! client sent it), answers `Range` and `partNumber` (a two-part object), and counts the GET and
 //! HEAD requests that reach it per path.
 // Each test file includes this module and uses part of it.
-#![allow(dead_code)]
+#![expect(
+    dead_code,
+    reason = "each test file that includes the rig uses a different part of it"
+)]
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -472,8 +475,6 @@ pub struct RigOptions {
     pub compression: bool,
     /// How long a cached range stays fresh.
     pub get_ttl: Duration,
-    /// Enable the RAM cache tier.
-    pub ram_cache: bool,
     /// `cache.write_cache_enabled`.
     pub write_cache: bool,
     /// The Referer the proxy adds to the requests it sends (`server.add_referer_header`), or
@@ -487,7 +488,6 @@ impl Default for RigOptions {
             compression: true,
             get_ttl: Duration::from_secs(3600),
             referer: None,
-            ram_cache: false,
             write_cache: true,
         }
     }
@@ -518,7 +518,6 @@ impl Rig {
         let dir = TempDir::new().unwrap();
         let mut config = Config::default();
         config.cache.cache_dir = dir.path().to_path_buf();
-        config.cache.ram_cache_enabled = options.ram_cache;
         config.cache.write_cache_enabled = options.write_cache;
         config.cache.read_cache_enabled = true;
         config.cache.download_coordination.enabled = false;
@@ -535,8 +534,6 @@ impl Rig {
         let config = Arc::new(config);
         let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
             config.cache.cache_dir.clone(),
-            config.cache.ram_cache_enabled,
-            config.cache.max_ram_cache_size,
             config.cache.max_cache_size,
             CacheEvictionAlgorithm::TinyLFU,
             config.compression.threshold,
@@ -557,7 +554,6 @@ impl Rig {
             config.cache.compression_batch_size,
             config.cache.evaluate_conditions_from_cache,
             config.cache.ram_cache_flush_interval,
-            config.cache.ram_cache_shard_count,
             config.connection_pool.upstream_first_byte_timeout,
         ));
         let inflight_ledger = Arc::new(s3_proxy::inflight_ledger::InflightLedger::new(

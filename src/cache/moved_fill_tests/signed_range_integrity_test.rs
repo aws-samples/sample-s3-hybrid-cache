@@ -338,6 +338,7 @@ async fn fetch_missing_ranges_refuses_to_rewrite_a_signed_range() {
             None,
             Duration::from_secs(1),
             1.0,
+            100,
         )
         .await;
 
@@ -371,6 +372,7 @@ async fn fetch_missing_ranges_still_rewrites_when_range_is_not_signed() {
             None,
             Duration::from_secs(1),
             1.0,
+            100,
         )
         .await
         .expect("an unsigned Range may be synthesised");

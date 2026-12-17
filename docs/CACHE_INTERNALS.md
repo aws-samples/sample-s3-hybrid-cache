@@ -1,115 +1,44 @@
 # Cache internals
 
-This page describes how Hybrid Cache for Amazon S3 lays out its cache on disk and in memory: the two tiers, the sharding
-scheme, the file formats, and the background work that maintains them. It is the implementation
+This page describes how Hybrid Cache for Amazon S3 lays out its cache on disk and in memory: the disk cache and the RAM
+metadata cache, the sharding scheme, the file formats, and the background work that maintains them. It is the implementation
 view, for developers and for operators debugging a cache. For the operator view of the same
 machinery on a fleet, see [Running a fleet on one cache volume](SHARED_STORAGE.md). For which
 reads hit which tier, see [Cache read paths](CACHE_READ_PATHS.md). For what is cached at all,
 start at [Caching](CACHING.md).
 
-## Two-tier cache system
-
-1. **RAM cache** (optional, first tier)
-   - In-memory cache for hot objects, HEAD metadata and range data
-   - Size limit `max_ram_cache_size`, default 512 MiB
-   - Eviction: TinyLFU, decayed-frequency scoring (see [Eviction algorithms](EVICTION.md#eviction-algorithms))
-   - Promotion from disk keeps the stored compression, so no decompress and recompress cycle runs
-   - Size limits apply to compressed data, so a large compressible file can still be cached
-   - **RAM metadata cache**: holds `NewCacheMetadata` objects so HEAD and GET requests read fewer `.meta` files from disk
-   - **Range data**: both the streaming and the buffered paths check the RAM cache before disk, and promote disk hits to it (key format: `{cache_key}:range:{start}:{end}`)
-   - Objects cached by PUT are stored on disk only, not in the RAM cache
-   - **Sharded for concurrency**: the RAM cache is split into `ram_cache_shard_count` independent shards (default 8), each guarded by its own `tokio::sync::RwLock`. A key maps to a shard by `blake3(cache_key) % shard_count`. Reads for keys in different shards run in parallel without contention, and concurrent reads of the same key share a read lock. Per-shard capacity is `max_ram_cache_size / effective_shard_count`, where the effective count may be clamped below the configured value to honor the 64 MiB admission ceiling. See [RAM cache concurrency model](#ram-cache-concurrency-model) and [`ram_cache_shard_count`](CONFIGURATION.md) for tuning.
-
-2. **Disk cache** (second tier)
+## Cache layers
+1. **Disk cache**
    - File-based persistent cache, which a fleet can share on one cache volume
    - Eviction: TinyLFU, decayed-frequency scoring, per range rather than per object (see [Eviction algorithms](EVICTION.md#eviction-algorithms))
    - LZ4 compression (see [Compression](COMPRESSION.md))
    - Range storage: `.meta` (metadata) plus `.bin` (range data)
-
-## RAM cache concurrency model
-
-The RAM cache's read path scales with concurrent connections instead of serializing all reads
-through one lock.
-
-**Sharding.** The cache is split into `ram_cache_shard_count` shards (default 8). Each shard owns a disjoint subset of keys and has its own `tokio::sync::RwLock`, eviction state and capacity budget (`max_ram_cache_size / effective_shard_count`, after the admission-ceiling clamp). A key is routed to its shard with `blake3(cache_key) % shard_count`, the same hash function used for disk-path sharding. GETs and PUTs lock only the target shard, so operations on keys in different shards never contend.
-
-**Zero-copy reads.** Cached bytes are stored as `Arc<Bytes>`. A `get()` returns a reference-count increment (O(1)), not a copy of the object data. The shard lock is released before any LZ4 decompression or response-body construction, so the lock is held only for the pointer clone. Peak per-request memory for a cache hit is one copy of the decompressed object.
-
-**Async-aware locking.** Each shard uses `tokio::sync::RwLock`, so a read under contention yields to the Tokio runtime instead of blocking the OS worker thread. Reads take the lock in shared mode; PUTs and eviction take it in exclusive mode. Unlike `std::sync::Mutex`, this lock does not poison on a panic in a request handler.
-
-**Read-only access tracking.** Per-entry `last_accessed` and `access_count`, plus the cache-wide hit and miss counters, are `AtomicU64` fields updated through the shared read lock. The read path never takes a write lock. There is no ordering structure to maintain: when a `put()` needs room, it scans its shard and evicts the entry with the lowest TinyLFU score, computed from those two atomics.
-
-**Shard skew.** Each shard evicts against its own capacity slice, so an uneven key distribution or a few very large objects can fill one shard while others stay underused, and the RAM cache then holds less than its configured maximum. BLAKE3 distributes keys uniformly, so skew is small across many keys. Workloads dominated by a few very large hot objects should size `max_ram_cache_size` with headroom or lower `ram_cache_shard_count`. The 64 MiB ceiling guarantees that a large entry is admitted, not that it stays: keeping `N` such entries resident at once needs `max_ram_cache_size >= N * 64 MiB`. See [`ram_cache_shard_count`](CONFIGURATION.md) for tuning.
-
-## RAM-disk cache coherency
-
-When both the RAM and disk caches are enabled, RAM cache hits are batched and written to disk
-metadata, so eviction decisions see accurate access statistics.
-
-**RAM range hits are verified against the shared `.meta`, lazily and per key
-(`ram_cache_verification_interval`).** A RAM range hit within the configured interval (default
-1s) is served straight from the RAM entry with no read of the cache volume. Past the interval,
-the proxy reads the shared `.meta` once (concurrent hits on the same key share at most one read
-per interval), compares its ETag with the RAM entry's own, and:
-
-- on a match, refreshes the RAM entry's verification timestamp and serves it;
-- on a mismatch, invalidates the key's RAM ranges (`CacheManager::invalidate_ram_ranges`) and
-  falls through to disk;
-- if the shared `.meta` is gone, treats it as a miss (invalidates and falls through);
-- on a transient read failure, serves the RAM entry unverified rather than invalidating it,
-  since a failed read is not evidence of staleness.
-
-What bounds RAM staleness overall:
-
-- Staleness relative to the shared `.meta`'s own ETag is bounded by
-  `cache.ram_cache_verification_interval` (default 1s) for RAM range data.
-- Staleness relative to the fleet's own knowledge is bounded by
-  `cache.metadata_cache.refresh_interval` (default 5s) for a verdict derived from a copy in the
-  RAM metadata cache, a different cache from the one above.
-- Staleness relative to S3 is bounded by the per-key `get_ttl`, nested inside both of the above.
-  `get_ttl: 0` opts a key out of RAM range caching and only that: it forces
-  `ram_cache_eligible` to `false`, and each of the three RAM range serve entry points skips the
-  lookup, including for bytes promoted before the rule was tightened. It does not reach the RAM
-  metadata cache, whose consumers carry their own bounds: a HEAD is bounded by `head_ttl`, and a
-  Mode B `If-Match` verdict by the live `get_ttl` and the entry's stored expiry. `get_ttl: 0` is
-  an authorization boundary as much as a freshness one, so a prefix that needs every read to
-  reach S3 must set `head_ttl: "0s"` as well. See
-  [RAM cache coherency contract](CACHE_FRESHNESS.md#ram-tier-coherency-contract).
-- An ETag stored bare and the same ETag seen quoted are one ETag. Every comparison on this path
-  removes one balanced pair of quotes before comparing, so an entry whose stored form differs
-  from the wire form only in quoting is not treated as superseded. An empty or quote-only value
-  on either side still compares as a mismatch.
-- `CacheManager::invalidate_ram_ranges` also clears the RAM ranges at every other stale-object
-  invalidation site (an ETag mismatch detected elsewhere, an explicit DELETE). Verification is
-  one more caller of the same mechanism.
-
-See [Cache freshness](CACHE_FRESHNESS.md) for the operator-facing contract.
-
+   - The operating system's page cache keeps hot range files in memory, so repeated reads of hot data are served from memory
+2. **RAM metadata cache**: holds `NewCacheMetadata` objects so HEAD and GET requests read fewer `.meta` files from disk (see [RAM metadata cache](#ram-metadata-cache))
+## Cache-hit statistics and the journal
+Cache hits update access statistics, which reach disk metadata through the journal system, so
+eviction decisions see accurate access statistics.
 **Error handling.** If disk cache storage fails because of lock contention or an I/O error, the
-operation returns an error rather than succeeding silently, so the RAM and disk caches do not
-diverge.
-
+operation returns an error rather than succeeding silently.
 ### Access statistics propagation
-
-RAM cache hits update access statistics, which reach disk metadata through the journal system:
-
 ```text
-RAM hit → the stored range's bounds are queued for one background task that records them into CacheHitUpdateBuffer.record_access_update()
-        (a page-widened hit's ranges come from the RAM metadata cache, else the .meta, else this proxy's fill-visibility tracker before the fold)
-        (a disk hit reaches the same call through DiskCacheManager.record_range_access())
-        → CacheHitUpdateBuffer buffers the update in RAM
-        → periodic flush (every 5s, fixed) writes to the proxy's own journal file
-        → JournalConsolidator applies journal entries to metadata files
+Cache hit → DiskCacheManager.record_range_access() records the stored range's bounds
+          → CacheHitUpdateBuffer buffers the update in RAM
+          → background flush (every 30s, at the proxy's own offset) writes to the proxy's own journal file
+          → JournalConsolidator applies journal entries to metadata files
 ```
 
-The flush cadence is a fixed 5 seconds, set where the background task is spawned in `main.rs`,
-and no configuration field changes it. In particular `cache.ram_cache_flush_interval` (default
-`10s`) does not; see [RAM-disk cache coherency](CONFIGURATION.md#ram-disk-cache-coherency) for
+Each proxy writes its hit records every 30 seconds, at its own offset within the
+30-second period, chosen when it starts. The offset is a hash of the proxy's instance ID
+(`hostname:pid`), so it changes when the proxy restarts. The fleet's flushes therefore spread over the period instead of
+landing in one consolidation cycle. A cycle that applies an older hit line after a newer one
+leaves `last_accessed` at the newer time. A buffer holding 10,000 distinct entries flushes before
+its next scheduled flush. No configuration field changes either figure. In particular `cache.ram_cache_flush_interval` (default
+`10s`) does not; see [Eviction activity window](CONFIGURATION.md#eviction-activity-window) for
 what that field governs.
 
-Disk eviction needs these statistics. Without them, entries read often from RAM would look cold
-on disk, so hot data could be evicted from disk while RAM still served it, and the read after
-RAM evicted the entry would miss.
+Disk eviction needs these statistics. Without them, ranges read often would look cold on disk,
+and hot data could be evicted.
 
 ### Journal-based access tracking
 
@@ -128,66 +57,32 @@ the mount requirements, journals, distributed eviction, size tracking, the valid
 the failure modes. For field types, defaults and valid ranges, see the
 [configuration reference](CONFIGURATION.md#multi-instance-coordination).
 
-### Cost of verification and flushes
-
-Verification:
-
-- Reads only the metadata file, not range data.
-- Runs at most once per key per interval.
-- Is neither bounded nor timed. On a volume slow enough to make the default interval a bad
-  trade, the read's latency lands on whichever request triggered the check and is counted in
-  that request's access-log `total_time`; no metric moves and no log line names it. Raising
-  `cache.ram_cache_verification_interval` reduces how often a check happens, not how long one
-  takes.
-
-Batch flush:
-
+### Cost of flushes
+A batch flush:
 - Processes all pending updates in one pass.
 - Appends them as one write to the proxy's journal, so there is no per-key step and no file
   lock. Applying them to the `.meta` files is the consolidator's work, and it takes the key's
   metadata slot lock there; neither duration is measured or bounded.
 - Logs its entry count, duration and error count at `debug` level, so a deployment running at
   `info` has no record of a flush.
-
 ### Monitoring metrics
-
-Neither verification nor the batch flush is counted. `/metrics` builds its `cache` section from
-a fixed field list, and no verification or flush counter is on it; the dashboard API does not
-carry one either. What is available:
-
+The [`cache_hit_buffer`](METRICS_REFERENCE.md#cache_hit_buffer) section of `/metrics` counts
+the updates the flush writes and the ones it fails to write. Also available:
 - `consolidation.consolidation_count` and `consolidation.last_consolidation_timestamp` observe
   the last step of the chain above, the consolidator applying journal entries to `.meta` files.
   Both are read from the shared `size_state.json`, so they describe the fleet rather than one
   proxy. A `last_consolidation_timestamp` that stops advancing means updates are accumulating in
   journals unapplied. Neither says anything about the RAM buffer or the flush that feeds the
   journal.
-- The flush's own entry count, duration and error count exist only in the application log, at
-  `debug` level.
-- A verification mismatch logs at `debug` level and increments nothing. The RAM lookup before it
-  has already counted a hit by then, so in `cache.ram_cache_hits` an entry found and then
-  rejected on ETag looks the same as one that was served.
-
+- The flush's duration is in the application log only, at `debug` level.
 See the [metrics reference](METRICS_REFERENCE.md) for the published field list.
-
 ### Troubleshooting
-
-`RAM entry etag mismatch` in the application log (`debug` level) is the only signal that
-verification is rejecting entries:
-
-- The disk cache may be too small, so entries are evicted from disk while still in RAM.
-  Consider a larger disk cache.
-- Check for external changes to cache files.
-- Lower `cache.ram_cache_verification_interval` to shorten how long a superseded RAM entry can
-  be served before a check catches it, at the cost of one more cache volume read per key per
-  interval.
-
 Batch flush errors:
-
 - Check free disk space.
 - Check the permissions on `cache_dir`.
 - Check for file locking problems (NFS configuration).
-- Read the application log at `debug` level; no counter records these errors.
-
+- Watch `cache_hit_buffer.flush_errors_total`; each failure is also logged at `error` level
+  with the journal path.
 ## RAM metadata cache
 
 The RAM metadata cache keeps `NewCacheMetadata` objects in memory so HEAD and GET requests read
@@ -200,12 +95,17 @@ fewer `.meta` files from disk, while staying consistent with the files on disk.
   [Eviction algorithms](EVICTION.md#eviction-algorithms).
 - **Disk metadata**: persistent `.meta` files in the `metadata/` directory.
 - **Shared model**: HEAD and GET share the same metadata file, with independent TTLs.
-
+- **One lock, held briefly**: one in-process mutex guards the entries and their recency order.
+  A lookup, store or invalidation holds it for a hash lookup and a few list-link updates and does
+  no I/O while holding it. The lock is never handed to a request that is queued but not yet
+  running, so a waiter waits only for lookups in progress.
 ```rust
-MetadataCacheEntry {
-    metadata: NewCacheMetadata,  // Full metadata including HEAD and GET fields
-    loaded_at: Instant,          // When loaded from disk
-    last_accessed: Instant,      // For LRU eviction
+LruNode {
+    key: Arc<str>,
+    metadata: Arc<NewCacheMetadata>,  // Full metadata including HEAD and GET fields
+    loaded_at: Instant,               // When loaded from disk
+    prev: usize,                      // Neighbour towards the least recently used end
+    next: usize,                      // Neighbour towards the most recently used end
 }
 ```
 
@@ -270,20 +170,23 @@ are RAM hits until `refresh_interval` passes.
 
 ### Stale file handle recovery
 
-The cache retries stale file handle errors, which are common on NFS:
+The disk cache's range lookup retries stale file handle errors, which are common on NFS:
 
 ```text
 Read attempt → ESTALE error → Retry with backoff (up to 3 times)
             → If persists: treat as a cache miss and fetch from S3 (the .meta is not deleted)
 ```
 
-The retry count and backoff (50 ms, 100 ms, 150 ms) are fixed.
+The retry count and backoff (50 ms, 100 ms, 150 ms) are fixed. A GET whose first read of a
+`.meta` fails is read again through the same retrying read, which counts each stale handle and
+logs a WARN per retry. Other reads of a `.meta`, including a HEAD's and the freshness check, try
+once. A read that still fails sends the request to S3.
 
 ### Metadata file size cap and self-heal
 
 The proxy enforces a maximum `.meta` file size (`max_metadata_file_bytes`, default 4 MiB) on
-range lookups in the disk cache, validation against HEAD, range invalidation, and the RAM-hit recorder's extent read. A file over the cap is rejected after a `stat`, without being read, so a very large metadata file,
-such as one that carries the object body inline, is not loaded there. Every other `.meta` read ignores the cap, including the lookup that serves a GET or HEAD when an object's metadata is not in the RAM metadata cache, the HEAD-entry lookup, the RAM-hit ETag check, TTL refresh, the write cache, eviction and journal consolidation.
+range lookups in the disk cache, validation against HEAD, and range invalidation. A file over the cap is rejected after a `stat`, without being read, so a very large metadata file,
+such as one that carries the object body inline, is not loaded there. Every other `.meta` read ignores the cap, including the lookup that serves a GET or HEAD when an object's metadata is not in the RAM metadata cache, the HEAD-entry lookup, TTL refresh, the write cache, eviction and journal consolidation.
 
 When a `.meta` file is classified as confidently corrupt (oversize, legacy schema, or a stable
 parse failure after bounded retries), the proxy heals it: the S3 refetch writes a fresh valid
@@ -311,7 +214,6 @@ cache:
 
 Notes:
 
-- The RAM metadata cache is separate from the RAM cache, which stores range bytes.
 - The HEAD TTL is independent of the GET TTL.
 - The refresh interval controls disk re-reads, not S3 re-fetches.
 
@@ -337,9 +239,10 @@ RAM metadata cache operations are included in the cache statistics:
 - `misses`: misses that needed a disk read
 - `stale_refreshes`: entries refreshed because they were stale
 - `evictions`: entries evicted for capacity
-- `stale_handle_errors`: stale file handles (`ESTALE`) seen while reading `.meta` files on this
-  proxy, one per retry; the same figure as `cache.metadata_read_stale_handles_total` on
-  `/metrics`. Investigate a value above zero.
+- `stale_handle_errors`: stale file handles (`ESTALE`) the disk cache's range lookup saw while
+  reading `.meta` files on this proxy, one per retry; the same figure as
+  `cache.metadata_read_stale_handles_total` on `/metrics`. Other `.meta` reads do not count
+  here ([Stale file handle recovery](#stale-file-handle-recovery)).
 
 ### Monitoring and logging
 
@@ -379,7 +282,7 @@ A fleet on an NFS cache volume:
 ```text
 Scenario: several proxies share an NFS cache volume
 Challenge: stale file handles when other proxies modify files
-Solution: automatic retry with backoff; a read that still fails is treated as a cache miss
+Solution: the range lookup and a GET's second read retry with backoff, and other reads try once; a read that still fails is treated as a cache miss
 ```
 
 ## Streaming response architecture
@@ -429,22 +332,13 @@ Partial cache hit (buffered):
 Cache hit (range requests):
 
 ```text
-Range Request → Check RAM cache (key: {cache_key}:range:{start}:{end})
-             → RAM HIT: Serve as buffered 206 response (no disk I/O)
-             → RAM MISS + range < streaming threshold: Buffered path
-                  → Load from disk, serve, promote to RAM cache
-             → RAM MISS + range >= streaming threshold: Streaming path
-                  → Stream from disk in 512 KiB chunks through one queue of four
-                  → One whole cached range, ended cleanly: re-read its stored frame
-                    and promote it to RAM cache
-                  → Skip promotion if range exceeds max_ram_cache_size
+Range Request → range < streaming threshold: Buffered path
+                  → Load from the cache volume and serve
+             → range >= streaming threshold: Streaming path
+                  → Stream from the cache volume in 512 KiB chunks through one queue of four
 ```
-
-- The RAM cache is checked before the streaming or buffered decision for every range request.
-- The buffered path promotes disk hits to the RAM cache for later requests. The streaming path
-  promotes a hit that served one whole cached range, once its response has ended cleanly.
-- Dashboard statistics count RAM cache hits and misses from both paths.
-
+- The operating system's page cache keeps hot range files in memory, so repeated reads of hot
+  data on either path are served from memory.
 Configuration:
 
 - Disk streaming threshold: `cache.disk_streaming_threshold`, default 1 MiB, based on the
@@ -471,16 +365,16 @@ storage stall.
 - **No copy on cache writes without compression.** When compression is disabled, cache writes
   use the incoming buffer directly; there is no `data.to_vec()` copy.
 - **Journal-only metadata on cache misses.** Range metadata written on a cache miss goes to the
-  journal only, so proxies caching the same object do not contend on its metadata lock. The
-  consolidator merges the entries later without blocking the stream.
+  journal, and the consolidator merges it into the `.meta` later. Each range's journal line is
+  written after the response, under the object's metadata lock, one range of an object at a time.
 - **Reference-counted bytes.** TeeStream uses `Bytes::clone()`, which increments a reference
   count rather than copying, so the client stream and the cache writer share one copy of the
   data.
-- **Asynchronous cache writer.** Cache writes happen in a background task, so they do not block
-  the client stream. Chunks go to the writer over a bounded channel, tried without waiting
-  first. If the channel is full, the client stream waits for space (backpressure), so the
-  cached copy is not truncated; if the writer has gone away, the client stream continues
-  without caching.
+- **Asynchronous cache writer.** Chunks go to a background cache writer over a channel that
+  holds 100 of them, tried without waiting first. If the channel is full, the client stream
+  waits for space (backpressure), so the cached copy is not truncated and the download runs at
+  most as fast as the cache volume writes. If the writer has gone away, the client stream
+  continues without caching.
 
 ## Range storage architecture
 
@@ -624,6 +518,7 @@ cache_dir/
 │       ├── checkpoints/{bucket}/{XX}.json       # Per-shard write-cache figure and its cut
 │       ├── checkpoints/{bucket}/{XX}.json.torn  # Checkpoints that did not parse, kept when replaced
 │       ├── staged_authority_epoch.json          # Which producer owns the figure on this volume
+│       ├── st_size_aggregate.json               # The last size fold pass's totals across shards
 │       ├── staged_pending/{instance_id}.pending # Credits that landed after their shard's cut
 │       ├── staged_pending/{instance_id}.pending.torn # Blank or non-JSON lines moved out of it
 │       ├── staged_debits/{instance_id}.json     # Staged bytes and ranges each proxy removed, per shard
@@ -698,11 +593,11 @@ A write through any spelling therefore removes the copy a read cached through an
 
 ### Access point and MRAP cache key prefixing
 
-S3 Access Point and Multi-Region Access Point (MRAP) requests use a different URL structure from regular bucket requests. The endpoint identity appears in the Host header (virtual-hosted style) or the first path segment (path style with an alias), not in the bucket position. The proxy detects these patterns and builds cache key folders with AWS reserved suffixes, so they cannot collide with S3 bucket names.
+S3 Access Point and Multi-Region Access Point (MRAP) requests use a different URL structure from regular bucket requests. The endpoint identity appears in the Host header (virtual-hosted style), not in the bucket position. The proxy builds cache key folders from it with AWS reserved suffixes, so they cannot collide with S3 bucket names.
 
-The AWS CLI uses SigV4A (`AWS4-ECDSA-P256-SHA256`) by default for MRAP requests. The proxy recognizes both SigV4 and SigV4A signatures: signed headers, range signatures, referer injection guards and `aws-chunked` streaming payload detection all work the same for both algorithms.
+A client signs an MRAP request with SigV4A (`AWS4-ECDSA-P256-SHA256`) or SigV4. The proxy recognizes both: signed headers, range signatures, referer injection guards and `aws-chunked` streaming payload detection all work the same for both algorithms.
 
-Per the [S3 bucket naming rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucketnamingrules.html), the suffixes `-s3alias` and `.mrap` are reserved by AWS for access point alias names and cannot appear in general purpose bucket names. The proxy appends these suffixes to every AP and MRAP cache key folder, so they never collide with bucket-derived cache keys.
+Per the [S3 bucket naming rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucketnamingrules.html), the suffixes `-s3alias` and `.mrap` are reserved by AWS for access point alias names and cannot appear in general purpose bucket names. Every AP and MRAP cache key folder ends in one of these suffixes, so none collides with bucket-derived cache keys.
 
 Scope: the proxy caches S3 general purpose buckets only. S3 Tables buckets, S3 directory buckets and S3 Vectors buckets are not supported.
 
@@ -710,7 +605,7 @@ Scope: the proxy caches S3 general purpose buckets only. S3 Tables buckets, S3 d
 
 Regional AP hosts match `{name}-{account_id}.s3-accesspoint.{region}.amazonaws.com`. The proxy extracts `{name}-{account_id}` and appends `-s3alias` to form the cache key folder.
 
-MRAP hosts match `{mrap_alias}.accesspoint.s3-global.amazonaws.com`. The proxy extracts `{mrap_alias}` and appends `.mrap` to form the cache key folder.
+MRAP hosts match `{id}.mrap.accesspoint.s3-global.amazonaws.com`. The proxy uses `{id}.mrap`, the MRAP alias, as the cache key folder.
 
 ```text
 Regional AP (virtual-hosted):
@@ -719,7 +614,7 @@ Regional AP (virtual-hosted):
   Cache key: my-ap-123456789012-s3alias/data/file.txt
 
 MRAP (virtual-hosted):
-  Host: mfzwi23gnjvgw.accesspoint.s3-global.amazonaws.com
+  Host: mfzwi23gnjvgw.mrap.accesspoint.s3-global.amazonaws.com
   Path: /data/file.txt
   Cache key: mfzwi23gnjvgw.mrap/data/file.txt
 ```
@@ -731,9 +626,9 @@ Regional AP: abc123-s3alias/data/file.txt
 MRAP:        abc123.mrap/data/file.txt
 ```
 
-**Path-style forwarding (AP or MRAP alias in the URL path)**
+**Path-style requests (AP or MRAP alias in the URL path)**
 
-When the proxy receives a request with a base AP or MRAP domain as the Host and an alias in the first path segment, it detects the alias for logging but forwards the request to S3 as received, plus one `Via` entry. The proxy does not rewrite the host or path: S3 handles path-style AP and MRAP routing itself, and SigV4 signatures stay valid only if the original request is preserved.
+A request with a base AP or MRAP domain as the Host and an alias in the first path segment is forwarded to S3 as received, plus one `Via` entry. The proxy does not rewrite the host or path, because SigV4 signatures stay valid only if the original request is preserved.
 
 The alias appears as the first path segment in the cache key, which separates the namespaces:
 
@@ -745,7 +640,7 @@ AP alias (path-style, forwarded as-is):
   (alias in first path segment provides namespace separation)
 ```
 
-Path-style AP alias requests require the base AP domain to resolve to S3 IP addresses. The proxy uses external DNS, which cannot resolve `s3-accesspoint.{region}.amazonaws.com`, so this pattern does not work in practice. Use the regular S3 endpoint with AP aliases instead (see [Access point alias usage](GETTING_STARTED.md#access-point-alias-usage)).
+Path-style AP alias requests require the base AP domain to resolve to S3 IP addresses. The proxy uses external DNS, which cannot resolve `s3-accesspoint.{region}.amazonaws.com`, so this pattern does not work in practice. [Access points also support only virtual-hosted-style addressing](https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-points-naming.html#accessing-a-bucket-through-s3-access-point). Use the regular S3 endpoint with AP aliases instead (see [Access point alias usage](GETTING_STARTED.md#access-point-alias-usage)). Address an MRAP by its virtual-hosted hostname (see [MRAP alias usage](GETTING_STARTED.md#mrap-alias-usage)).
 
 **Known limitation: ARN-based and alias-based cache keys differ**
 
@@ -932,6 +827,12 @@ cycle, so the accesses that cycle applied are in the metadata it reads.
 
 ### Coordination across proxies
 
+A range fill's journal entry is appended while the fill holds its key's metadata slot lock, so
+the next holder of that lock finds the range file only with its entry. Fills that finish at the same time on
+one proxy share one append: the entries waiting are written together, up to 256 entries or 1 MiB,
+under one acquisition of the journal's lock. When the proxy stops, fills still waiting for an
+append remove their range files.
+
 Coordination is the journal system's: each proxy appends to its own journal file, and the
 consolidator applies entries to the `.meta` files under the key's metadata slot lock. See
 [Journal-based access tracking](#journal-based-access-tracking) above and
@@ -949,11 +850,11 @@ covers the buffer thresholds, entry formats and apply order.
 
 `CacheHitUpdateBuffer` (RAM layer):
 
-- Buffers TTL refreshes and access-count updates in RAM
-- Flushes to the proxy's journal file every 5 seconds
-- Coalesces repeated access updates to one stored range inside a flush window into one entry (increments summed, latest timestamp kept), and repeated TTL refreshes of one object into one entry (latest refresh kept)
+- Buffers access-count updates in RAM
+- Flushes to the proxy's journal file every 30 seconds, at the proxy's own offset within the 30-second period, chosen when it starts
+- Coalesces repeated access updates to one stored range inside a flush window into one entry (increments summed, latest timestamp kept)
 - Flushes early when the buffer holds 10,000 distinct entries
-- Can be force-flushed at shutdown
+- Flushes what it holds at shutdown
 
 Per-proxy journal files:
 
@@ -965,7 +866,6 @@ Per-proxy journal files:
 Journal entry types:
 
 - `Add`, `Update`, `Remove`: add, change or remove a range in the key's `.meta`
-- `TtlRefresh`: updates the object's `expires_at`
 - `AccessUpdate`: increments a range's `access_count` and updates its `last_accessed`
 - `Graduation`: records that an object left the write cache on its first read, for the size
   accounting
@@ -980,14 +880,16 @@ Journal entry types:
 The consolidator makes one attempt at each key's metadata slot lock. If another process holds
 it, the consolidator skips that key and its journal entries wait for the next cycle.
 
-Request-path writers that take the same lock retry with exponential backoff instead: 100 ms
-doubling per attempt, capped at 5 seconds, with ±25% jitter, for up to
-`cache.shared_storage.lock_max_retries` retries (default 5).
+Other operations that take the same lock wait for it instead. Range fills, multipart uploads
+cached on write, eviction and cleanup wait up to `cache.shared_storage.lock_acquire_wait_budget`
+(default `5s`). The rest retry with exponential backoff: 100 ms doubling per attempt, capped at
+5 seconds, with ±25% jitter, for up to `cache.shared_storage.lock_max_retries` retries (default
+5). Each proxy grants the lock to its own waiters in arrival order
+([Metadata lock timing](CONFIGURATION.md#metadata-lock-timing)).
 
 ### Journal file format
 
 ```json
-{"timestamp":{"secs_since_epoch":1704067200},"instance_id":"proxy-1","cache_key":"bucket/object.txt","range_spec":{"start":0,"end":8388607},"operation":"TtlRefresh","new_ttl_secs":3600}
 {"timestamp":{"secs_since_epoch":1704067201},"instance_id":"proxy-1","cache_key":"bucket/object.txt","range_spec":{"start":0,"end":8388607},"operation":"AccessUpdate","access_increment":5}
 ```
 
@@ -1038,9 +940,9 @@ Access tracking is automatic and needs no configuration. Its parameters:
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| Flush interval | 5 seconds | How often the RAM buffer is flushed to the journal |
+| Flush interval | 30 seconds | How often the RAM buffer is flushed to the journal, at the proxy's own offset within the period, chosen when it starts |
 | Max buffer entries | 10,000 | Buffer size that forces an early flush |
-| Consolidation interval | 5 seconds | How often journal entries are applied to metadata (1 to 60 seconds) |
+| Consolidation interval | 5 seconds | How often each proxy tries to apply pending journal entries (1 to 60 seconds). One proxy applies at a time, so a long cycle on another proxy delays the next. |
 
 ## Eviction lock internals
 
@@ -1228,10 +1130,13 @@ Fields:
     do not widen it.
   - **Use `SizeAccumulator::subtract_range`, not `subtract`, wherever the range's identity is
     known.** `add_range` credits only when it can insert into the dedup set, and `subtract`
-    leaves that entry behind, so a delete-then-rewrite debits once and credits nothing, leaving
-    the figure short. `subtract` remains for callers with no range identity to offer. The dedup
-    set is cleared only by a validation scan, never by a flush, so an entry left behind
-    suppresses credits for up to a full validation interval.
+    leaves that entry behind, so a delete-then-rewrite through `add_range` debits once and
+    credits nothing, leaving the figure short. `subtract` remains for callers with no range
+    identity to offer. The dedup set is cleared only by a validation scan, never by a flush, so
+    an entry left behind suppresses `add_range` credits for up to a full validation interval.
+    A fill that creates its range file under the key's slot lock credits through
+    `add_created_range` instead, which credits whatever the dedup set holds. The multipart
+    journal path and the incremental commit's lock-free arm still credit through `add_range`.
 
   Classification is always `cache_types::is_staged_range_spec`, which reads the range's own
   recorded membership (`RangeSpec.staged`), and falls back to the `is_write_cached` flag of the
@@ -1240,8 +1145,8 @@ Fields:
   to a still-flagged object must not be debited from the write cache. Do not consult
   `graduation_accounted`: it is the consolidator's exactly-once token, and no debit site reads
   it. Reading the flag at delete time is what keeps a concurrent graduation from being debited
-  twice, and that relies on `refresh_write_cache_ttl` writing the flag-cleared `.meta` before it
-  appends its `Graduation` entry.
+  twice, and that relies on a graduation writing the flag-cleared `.meta` and taking its one
+  write-cache debit under the key's slot lock.
 - `last_consolidation`: Unix timestamp of the last consolidation cycle.
 - `consolidation_count`: number of consolidation cycles completed.
 - `last_updated_by`: identity of the proxy that last updated the state.

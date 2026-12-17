@@ -48,8 +48,6 @@ async fn store_range_fill(
 fn create_test_cache_manager(temp_dir: &TempDir) -> CacheManager {
     CacheManager::new_with_shared_storage(
         temp_dir.path().to_path_buf(),
-        false, // RAM cache disabled for data
-        0,
         1024 * 1024 * 1024, // 1GB max cache size
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -70,7 +68,6 @@ fn create_test_cache_manager(temp_dir: &TempDir) -> CacheManager {
         1_048_576,                          // compression_batch_size
         false,                              // evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     )
 }
@@ -176,8 +173,6 @@ async fn test_independent_head_get_ttls() {
     // Create cache manager with very short HEAD TTL (1 second) and long GET TTL (1 hour)
     let cache_manager = CacheManager::new_with_shared_storage(
         temp_dir.path().to_path_buf(),
-        false,
-        0,
         1024 * 1024 * 1024,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -191,7 +186,7 @@ async fn test_independent_head_get_ttls() {
         false,
         Duration::from_secs(86400),
         MetadataCacheConfig {
-            enabled: false, // Disable RAM cache to test disk behavior directly
+            enabled: false, // Disable the metadata cache to test disk behavior directly
             ..Default::default()
         },
         95,                                 // eviction_trigger_percent
@@ -201,7 +196,6 @@ async fn test_independent_head_get_ttls() {
         1_048_576,                          // compression_batch_size
         false,                              // evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     );
 
@@ -338,8 +332,6 @@ async fn test_metadata_cache_integration() {
 
     let cache_manager = CacheManager::new_with_shared_storage(
         temp_dir.path().to_path_buf(),
-        false,
-        0,
         1024 * 1024 * 1024,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -364,7 +356,6 @@ async fn test_metadata_cache_integration() {
         1_048_576,                          // compression_batch_size
         false,                              // evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     );
 

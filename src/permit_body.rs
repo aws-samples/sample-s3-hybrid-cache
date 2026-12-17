@@ -36,15 +36,17 @@ use tokio::sync::OwnedSemaphorePermit;
 pub(crate) struct PermitBody<B> {
     inner: B,
     // Held only for its Drop side effect; never read. `Arc` (not a bare
-    // `OwnedSemaphorePermit`) because Commit_Phase tasks (cache-write,
-    // RAM-promotion) need to hold a share of the same permit alongside the
-    // client-facing body, so the permit must be cloneable.
-    #[allow(dead_code)]
+    // `OwnedSemaphorePermit`) because the request handler passes clones of the
+    // permit to the functions it calls before one of them attaches it here; each
+    // clone ends when its callee returns.
+    #[expect(
+        dead_code,
+        reason = "held only for its Drop, which returns the permit; never read"
+    )]
     permit: Option<Arc<OwnedSemaphorePermit>>,
     // A cached response range can be fully buffered before its response head
     // is returned. Keep its ledger reservation with the body so the claimed
     // bytes remain accounted until the client drains or drops the response.
-    #[allow(dead_code)]
     reservation: Option<Reservation>,
 }
 
@@ -222,28 +224,6 @@ mod tests {
         let body: PermitBody<Full<Bytes>> = PermitBody::new(inner, None);
         let collected = body.collect().await.unwrap().to_bytes();
         assert_eq!(collected, Bytes::from_static(b"unattached"));
-    }
-
-    /// A shared permit (cloned `Arc`) held by a second "task" alongside the
-    /// body is not released until BOTH drop — modeling a Commit_Phase task
-    /// holding a share of the same permit as the client-facing PermitBody.
-    #[tokio::test]
-    async fn shared_permit_not_released_until_all_holders_drop() {
-        let sem = Arc::new(Semaphore::new(1));
-        let permit = Arc::new(sem.clone().try_acquire_owned().unwrap());
-        let commit_phase_share = Arc::clone(&permit);
-
-        let inner = Full::new(Bytes::from_static(b"data"));
-        let body = PermitBody::new(inner, Some(permit));
-        let _ = body.collect().await.unwrap();
-        assert_eq!(
-            sem.available_permits(),
-            0,
-            "still held: commit-phase share outlives the body"
-        );
-
-        drop(commit_phase_share);
-        assert_eq!(sem.available_permits(), 1, "released once all shares drop");
     }
 
     /// Body errors propagate through unchanged (permit release is independent

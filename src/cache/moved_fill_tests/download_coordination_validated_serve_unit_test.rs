@@ -8,7 +8,7 @@
 //! `serve_cached_part_validated`) and the coordination entry points
 //! (`forward_get_head_with_coordination`, `forward_range_with_coordination`,
 //! `forward_part_with_coordination`) using the in-process `StubS3Client`
-//! harness from `tests/common/mod.rs`. No real S3 connections.
+//! harness from `tests/common/common.rs`. No real S3 connections.
 //!
 //! **Validates: Requirements 2.1, 2.2, 2.3, 2.4, 2.5, 2.6, 2.7, 3.6, 3.7**
 
@@ -73,7 +73,6 @@ fn zero_ttl_config() -> Arc<Config> {
     config.cache.head_ttl = Duration::from_secs(0);
     config.cache.download_coordination.enabled = true;
     config.cache.download_coordination.wait_timeout_secs = 10;
-    config.cache.ram_cache_enabled = false;
     Arc::new(config)
 }
 
@@ -94,7 +93,6 @@ fn coordination_disabled_config() -> Arc<Config> {
     config.cache.head_ttl = Duration::from_secs(0);
     config.cache.download_coordination.enabled = false;
     config.cache.download_coordination.wait_timeout_secs = 10;
-    config.cache.ram_cache_enabled = false;
     Arc::new(config)
 }
 
@@ -110,8 +108,6 @@ async fn make_cache_infra(
 
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         cache_dir,
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -132,7 +128,6 @@ async fn make_cache_infra(
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     ));
 

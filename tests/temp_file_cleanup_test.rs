@@ -50,7 +50,7 @@ async fn test_cleanup_temporary_files_on_startup() {
     }
 
     // Create cache manager
-    let _cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+    let _cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
     let _disk_cache = _cache_manager.create_configured_disk_cache_manager();
     _cache_manager.initialize().await.unwrap();
 
@@ -82,7 +82,7 @@ async fn test_cleanup_handles_missing_directories() {
     // Don't create subdirectories - test that cleanup handles missing dirs gracefully
 
     // Create cache manager (should not fail even with missing subdirs)
-    let _cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+    let _cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 }
 
 #[tokio::test]
@@ -101,7 +101,7 @@ async fn test_cleanup_logs_but_continues_on_errors() {
     fs::write(&tmp_file, b"temporary data").await.unwrap();
 
     // Create cache manager
-    let _cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+    let _cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 }
 
 #[tokio::test]
@@ -127,7 +127,7 @@ async fn test_cleanup_multiple_tmp_files_in_same_directory() {
     }
 
     // Initialize cache manager
-    let _cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+    let _cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
     let _disk_cache = _cache_manager.create_configured_disk_cache_manager();
     _cache_manager.initialize().await.unwrap();
 
@@ -158,7 +158,7 @@ async fn test_cleanup_empty_tmp_files() {
     assert!(tmp_file.exists());
 
     // Initialize cache manager
-    let _cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+    let _cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
     let _disk_cache = _cache_manager.create_configured_disk_cache_manager();
     _cache_manager.initialize().await.unwrap();
 
@@ -184,7 +184,7 @@ async fn test_cleanup_large_tmp_files() {
     assert!(tmp_file.exists());
 
     // Initialize cache manager
-    let _cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+    let _cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
     let _disk_cache = _cache_manager.create_configured_disk_cache_manager();
     _cache_manager.initialize().await.unwrap();
 
@@ -219,7 +219,7 @@ async fn test_cleanup_preserves_non_tmp_extensions() {
     }
 
     // Initialize cache manager
-    let _cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+    let _cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
     let _disk_cache = _cache_manager.create_configured_disk_cache_manager();
     _cache_manager.initialize().await.unwrap();
 

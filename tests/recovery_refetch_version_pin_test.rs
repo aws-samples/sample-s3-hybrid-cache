@@ -15,6 +15,7 @@
 //! was actually issued (it carries the cached extent's `Range`) before judging the
 //! response.
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::collections::HashMap;
@@ -66,7 +67,6 @@ fn partial(fill: u8, etag: &str) -> StubResponse {
 fn test_config() -> Arc<Config> {
     let mut config = Config::default();
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.full_object_check_threshold = FULL_OBJECT_CHECK_THRESHOLD;
     Arc::new(config)
 }
@@ -83,8 +83,6 @@ async fn make_infra(
     let cache_dir = temp_dir.path().to_path_buf();
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         cache_dir,
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -105,7 +103,6 @@ async fn make_infra(
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     ));
     let disk_cache_manager = Arc::new(tokio::sync::RwLock::new(
@@ -215,7 +212,6 @@ async fn seed_meta_with_missing_bin(cache_key: &str, cache_manager: &Arc<CacheMa
     cache_manager.invalidate_metadata_cache(cache_key).await;
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn range_get(
     cache_key: &str,
     uri: &str,
@@ -551,8 +547,11 @@ fn classification_of_refetch_responses() {
     let with_etag = |e: &str| {
         let mut h = HashMap::new();
         h.insert("ETag".to_string(), e.to_string());
+        h.insert("Content-Range".to_string(), "bytes 0-9/100".to_string());
         h
     };
+    // The extent the refetch asked for: `bytes=0-9`.
+    let extent = s3_proxy::range_handler::RangeSpec { start: 0, end: 9 };
     let c = HttpProxy::classify_recovery_refetch;
     assert_eq!(
         c(
@@ -561,7 +560,7 @@ fn classification_of_refetch_responses() {
             V1_ETAG,
             true,
             10,
-            10
+            &extent
         ),
         RecoveryRefetchVerdict::SameVersion
     );
@@ -572,7 +571,7 @@ fn classification_of_refetch_responses() {
             V1_ETAG,
             false,
             10,
-            10
+            &extent
         ),
         RecoveryRefetchVerdict::SameVersion,
         "quotes are not significant"
@@ -584,7 +583,7 @@ fn classification_of_refetch_responses() {
             V1_ETAG,
             false,
             10,
-            10
+            &extent
         ),
         RecoveryRefetchVerdict::ChangedObject
     );
@@ -595,7 +594,7 @@ fn classification_of_refetch_responses() {
             V1_ETAG,
             true,
             0,
-            10
+            &extent
         ),
         RecoveryRefetchVerdict::ChangedObject
     );
@@ -606,7 +605,7 @@ fn classification_of_refetch_responses() {
             V1_ETAG,
             false,
             0,
-            10
+            &extent
         ),
         RecoveryRefetchVerdict::Unusable,
         "a 412 on the client's own If-Match is not evidence about the cached version"
@@ -618,7 +617,7 @@ fn classification_of_refetch_responses() {
             V1_ETAG,
             true,
             10,
-            10
+            &extent
         ),
         RecoveryRefetchVerdict::Unusable
     );
@@ -629,7 +628,7 @@ fn classification_of_refetch_responses() {
             V1_ETAG,
             true,
             10,
-            10
+            &extent
         ),
         RecoveryRefetchVerdict::Unusable
     );
@@ -640,9 +639,39 @@ fn classification_of_refetch_responses() {
             V1_ETAG,
             true,
             9,
-            10
+            &extent
         ),
         RecoveryRefetchVerdict::Unusable
+    );
+    // A 206 of the right length and version whose Content-Range starts after the extent
+    // holds bytes at another offset, and one with no Content-Range cannot be placed.
+    let mut shifted = with_etag(V1_ETAG);
+    shifted.insert("Content-Range".to_string(), "bytes 1-10/100".to_string());
+    assert_eq!(
+        c(
+            StatusCode::PARTIAL_CONTENT,
+            &shifted,
+            V1_ETAG,
+            true,
+            10,
+            &extent
+        ),
+        RecoveryRefetchVerdict::Unusable,
+        "A 206 STARTING AFTER THE EXTENT WAS CLASSIFIED AS THE CACHED BYTES"
+    );
+    let mut unplaced = with_etag(V1_ETAG);
+    unplaced.remove("Content-Range");
+    assert_eq!(
+        c(
+            StatusCode::PARTIAL_CONTENT,
+            &unplaced,
+            V1_ETAG,
+            true,
+            10,
+            &extent
+        ),
+        RecoveryRefetchVerdict::Unusable,
+        "a 206 without a Content-Range cannot be placed"
     );
 }
 

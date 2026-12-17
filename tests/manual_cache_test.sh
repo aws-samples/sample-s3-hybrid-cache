@@ -108,7 +108,6 @@ server:
 cache:
   cache_dir: "${CACHE_DIR}"
   max_cache_size: 10737418240
-  ram_cache_enabled: false
   eviction_algorithm: "tinylfu"
   write_cache_enabled: false
   get_ttl: "315360000s"

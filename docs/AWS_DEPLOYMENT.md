@@ -51,9 +51,9 @@ Multi-AZ synchronously replicates storage across AZs, which is why its SSD stora
 
 > **Note**: `SINGLE_AZ_HA_2` is not offered in every Region; check [Availability by AWS Region](https://docs.aws.amazon.com/fsx/latest/OpenZFSGuide/available-aws-regions.html). Where it is absent, prefer `MULTI_AZ_1` over `SINGLE_AZ_HA_1`, which caps at 4,096 MB/s.
 
-**Multi-AZ clients**: `MULTI_AZ_1` runs a preferred and a standby file server in two AZs. One is active at a time, behind a floating IP address that follows it across a failover. There is [no data transfer charge from any AZ in the Region](https://docs.aws.amazon.com/fsx/latest/OpenZFSGuide/access-within-aws.html), but only proxies in the active server's AZ read locally. The others cross AZs on every disk cache read, which adds latency, and a failover changes which AZ is local. AWS recommends placing clients in the preferred file server's AZ.
+**Multi-AZ clients**: `MULTI_AZ_1` runs a preferred and a standby file server in two AZs. One is active at a time, behind a floating IP address that follows it across a failover. There is [no data transfer charge from any AZ in the Region](https://docs.aws.amazon.com/fsx/latest/OpenZFSGuide/access-within-aws.html), but only proxies in the active server's AZ reach it locally. The others cross AZs for every operation on the cache volume, which lengthens each lock, write and metadata read, and a failover changes which AZ is local. AWS recommends placing clients in the preferred file server's AZ.
 
-Place a group of proxies in each AZ alongside the clients it serves; all proxies share one cache namespace. With a Single-AZ file system, proxies outside its AZ also pay a per-GB transfer charge on every request that is not a RAM cache hit.
+Place a group of proxies in each AZ alongside the clients it serves; all proxies share one cache namespace. With a Single-AZ file system, proxies outside its AZ also pay a per-GB transfer charge on the bytes they read from and write to the file system.
 
 **Single-AZ clients**: `SINGLE_AZ_HA_2` costs less and has lower latency when all compute is in one AZ. Place the file system in the same AZ as the proxies.
 
@@ -94,16 +94,33 @@ An undersized volume slows requests rather than rejecting them, and a slow volum
 
 The `tee_backpressure_events_total_get` and `tee_backpressure_wait_ms_total_get` counters on `/metrics` ([Cache-tee backpressure](METRICS_REFERENCE.md#cache-tee-backpressure)) show it. A rising `tee_backpressure_wait_ms_total_get` with slow downloads and a normal hit rate points at the volume's write throughput rather than the client, the network, or S3. The `_put` pair is the same signal for slow uploads, and [Failure modes](SHARED_STORAGE.md#failure-modes) has the troubleshooting entry.
 
+### Caching a large object on its first read
+
+On a streamed cache miss, the proxy writes each part to the cache volume as it passes to the client, so the download runs at most as fast as the volume writes. The proxy then records each written part so later reads can find it, one part of an object at a time, and on a streamed miss it does this after the client has its response. A part recorded within `cache.shared_storage.lock_acquire_wait_budget` is available to later reads. Any other part is fetched from S3 on its next read and recorded then, so a large object read quickly by one client can take more than one read to cache in full.
+
+One client reading one object in 8 MiB parts through one proxy cached it in full on the first read in these cases:
+
+| Cache volume | Proxy placement | Cached in full on the first read |
+|---|---|---|
+| FSx for OpenZFS `SINGLE_AZ_HA_2`, 10,240 MB/s | the file system's AZ | a 16 GiB object at about 90 parts per second (about 0.7 GiB/s), the highest rate run |
+| FSx for OpenZFS `MULTI_AZ_1`, 5,120 MB/s | the active file server's AZ | a 16 GiB object at up to 86 parts per second (about 0.67 GiB/s) |
+| FSx for OpenZFS `MULTI_AZ_1`, 5,120 MB/s | the other file server's AZ | a 16 GiB object at 45 parts per second (about 0.35 GiB/s) |
+| EFS Regional, Elastic Throughput | mounting the mount target in its own AZ | a 1 GiB object in one run of three (118, 128 and 100 of 128 parts cached), at about 0.3 GiB/s with 10 concurrent reads |
+
+A longer budget lets more parts wait. It also lengthens eviction work-list leases and lets every operation that uses the budget wait longer. One large download can then hold every GET-miss commit backlog slot, and the proxy caches no other miss until they drain ([Metadata lock timing](CONFIGURATION.md#metadata-lock-timing)).
+
 ### The EFS alternative
 
 EFS can hold the cache volume, but FSx answers each operation faster. EFS scales bulk operations wider, costs less at a low duty cycle, grows capacity elastically, and puts a mount target in every AZ.
 
 | | Read latency | Write latency |
 |---|---|---|
-| FSx for OpenZFS (cached data) | a few hundred µs | a few hundred µs (`sync` export, the default and recommended) |
-| FSx for OpenZFS Multi-AZ (cached data) | a few hundred µs | 1–2 ms |
+| FSx for OpenZFS Single-AZ (cached data) | a few hundred µs | a few hundred µs (`sync` export, the default and recommended) |
+| FSx for OpenZFS Multi-AZ (cached data), from the active file server's AZ | a few hundred µs | above Single-AZ: each write replicates synchronously to the standby AZ |
 | EFS Regional, Elastic Throughput | ~1 ms | ~2.7 ms |
 | EFS One Zone, Elastic Throughput | ~1 ms | ~1.6 ms |
+
+These are AWS's published best-case figures, from the [EFS performance specifications](https://docs.aws.amazon.com/efs/latest/ug/performance.html), [FSx for OpenZFS performance](https://docs.aws.amazon.com/fsx/latest/OpenZFSGuide/performance.html) and [FSx for OpenZFS availability and durability](https://docs.aws.amazon.com/fsx/latest/OpenZFSGuide/availability-durability.html).
 
 Per-operation latency matters more here than headline throughput. Each cache hit reads `.meta`, may take a lock, then reads range data, so per-operation cost lands on the critical path before any bytes flow. The gap is widest for small objects and shrinks on large sequential reads.
 
@@ -187,8 +204,8 @@ Whichever figure you size against, the proxy's NIC carries each byte more than o
 
 | Operation | NIC crossings per byte | Client-facing share of baseline |
 |---|---|---|
-| Cache hit from the cache volume | 2 (read the volume, write the client) | ~50% |
-| Cache hit from the RAM cache | 1 (write the client) | ~100% |
+| Cache hit read from the cache volume | 2 (read the volume, write the client) | ~50% |
+| Cache hit whose range file is in the page cache | 1 (write the client) | ~100% |
 | Cache miss | 3 (fetch from the origin, write the client, write the volume) | ~33% |
 | Write (PUT or `UploadPart`) | ~3 (ingest, forward to the origin, write the body to the volume) | ~33% |
 
@@ -196,7 +213,7 @@ The volume write counts because EFS and FSx are reached over the network. With a
 
 A 3× `c8gn.large` fleet has ~2,235 MiB/s of aggregate baseline (6.25 Gbps ÷ 8 = 781 MB/s = 745 MiB/s each). That is about 1,118 MiB/s of client-facing reads on cache-volume hits, or 745 MiB/s of sustained writes. Divide your required client-facing throughput by the relevant share above rather than comparing it with the raw baseline. Writes are the expensive direction. On 3× `c6in.large`, halve both figures, since its baseline is half.
 
-The multiplier applies to burst too. At 30 Gbps peak each, the same fleet has ~10,700 MiB/s of aggregate burst, so roughly 5,360 MiB/s of client-facing read headroom while credits last. A RAM cache hit crosses the NIC once, so raising `cache.max_ram_cache_size` adds network capacity as well as cutting latency.
+The multiplier applies to burst too. At 30 Gbps peak each, the same fleet has ~10,700 MiB/s of aggregate burst, so roughly 5,360 MiB/s of client-facing read headroom while credits last. A hit the page cache serves crosses the NIC once, so instance memory left free for the page cache adds network capacity as well as cutting latency.
 
 #### Sizing the metadata rate
 
@@ -239,12 +256,12 @@ The limit lets the proxies re-read every staged range's metadata within 24 hours
 
 A proxy's memory has four parts:
 
-- **Streaming paths.** `server.max_concurrent_requests` bounds each request for its whole life, transfer included. If every request is a streamed cache hit, the streaming paths take about 200 MiB + `max_concurrent_requests` × 3.9 MiB per proxy. A cache miss whose cache write runs slower than S3 holds up to about 46 MiB ([Memory impact](CONFIGURATION.md#memory-impact)). Upload paths and cache-miss GETs stream rather than buffering whole objects, so their memory does not grow with object size.
+- **Streaming paths.** `server.max_concurrent_requests` bounds each request until its response has finished streaming. A streamed GET miss's cache write holds a GET-miss commit backlog slot instead, so at most 600 such writes run at once, or `max_concurrent_requests` if lower, including after their responses have finished. If every request is a streamed cache hit, the streaming paths take about 200 MiB + `max_concurrent_requests` × 3.9 MiB per proxy. A cache miss whose cache write runs slower than S3 holds up to about 46 MiB ([Memory impact](CONFIGURATION.md#memory-impact)). Upload paths and cache-miss GETs stream rather than buffering whole objects, so their memory does not grow with object size.
 - **Write-cache backlog.** A PUT's response returns before its background cache store finishes, and up to 1,024 stores can be pending per proxy. Each holds up to min(object size, `cache.compression_batch_size`) of buffer and one open file. The backlog is therefore at most 1,024 × min(object size, `cache.compression_batch_size`) of buffer and 1,024 file descriptors ([Write-through ordering](CACHING.md#write-through-ordering)). That is 1 GiB of buffer at the 1 MiB default, and 16 GiB at the 16 MiB maximum.
-- **Buffered read paths.** Range merge, page widening, buffered range serving, and the recovery fallbacks buffer a whole range. `server.max_inflight_buffer_bytes` bounds them in aggregate and is off by default ([In-flight memory ceiling](CONFIGURATION.md#in-flight-memory-ceiling)). On a 4 GiB `c8gn.large` with the default 512 MiB RAM cache, 512 MiB (`536870912`) is a reasonable starting value.
-- **RAM cache.** `cache.max_ram_cache_size` (default 512 MiB) is a separate budget on top of the others.
+- **Buffered read paths.** Range merge, page widening, buffered range serving, and the recovery fallbacks buffer a whole range. `server.max_inflight_buffer_bytes` bounds them in aggregate and is off by default ([In-flight memory ceiling](CONFIGURATION.md#in-flight-memory-ceiling)). Some of them cache their bytes in a background store that can outlive the response. Each such store holds a GET-miss commit backlog slot, and the range's bytes until it has written them to the cache volume ([Memory impact](CONFIGURATION.md#memory-impact)). On a 4 GiB `c8gn.large`, 512 MiB (`536870912`) is a reasonable starting value.
+- **Metadata cache.** On the order of 100-200 MiB at the default `cache.metadata_cache.max_entries`. Memory none of these parts uses is left to the operating system's page cache, which keeps hot range files in memory.
 
-Lower `server.max_concurrent_requests` on a small instance. Its default of 1000 puts the streaming paths at about 4,100 MiB for streamed hits alone, which fills a 4 GiB instance before the RAM cache and the in-flight ceiling are counted. On `c8gn.large` with both at 512 MiB, the remaining streaming budget is ~2.8 GiB, so 500 is a sound starting value that leaves room for misses whose cache writes stall; scale it with memory. Under representative load, confirm these budgets against measured peak resident memory and the `/metrics` fields `request_metrics.permits_held_peak` and `inflight_memory.peak_reserved_bytes`.
+Lower `server.max_concurrent_requests` on a small instance. Its default of 1000 puts the streaming paths at about 4,100 MiB for streamed hits alone, which fills a 4 GiB instance before the in-flight ceiling and the metadata cache are counted. On `c8gn.large` with the in-flight ceiling at 512 MiB, 500 is a sound starting value that leaves room for misses whose cache writes stall and for the page cache; scale it with memory. Under representative load, confirm these budgets against measured peak resident memory and the `/metrics` fields `request_metrics.permits_held_peak` and `inflight_memory.peak_reserved_bytes`.
 
 #### Compute cost
 
@@ -483,7 +500,7 @@ A DNS zone for S3's hostnames is the simpler alternative where the network segme
 - **Interface endpoints reached over VPC peering or Transit Gateway** carry the same three proxy-side requirements as above. Peering is subject to per-VPC connection quotas, and Transit Gateway adds per-attachment hourly and per-GB processing charges.
 - **NAT gateway** is the simplest and already present in many VPCs, and the most expensive per GB: data processing on top of inter-Region transfer. It is also where the cache saves the most, since only misses are processed.
 - **Egress-only internet gateway with IPv6** is the cheapest pattern in that comparison. Clients address the bucket by its dualstack hostname, `s3.dualstack.<region>.amazonaws.com`, which changes what they sign. Set `connection_pool.dns_ip_strategy: ipv6_only` so the proxy dials only IPv6 addresses ([Address families](CONFIGURATION.md#address-families)). Without an IPv4 path to the internet, the proxy cannot reach the IPv4 addresses of its default public resolvers, so set `connection_pool.dns_servers` to their IPv6 addresses ([DNS server configuration](CONFIGURATION.md#dns-server-configuration)).
-- **S3 Multi-Region Access Points** require clients to address the MRAP's own hostname, `<alias>.accesspoint.s3-global.amazonaws.com`, and sign for it with SigV4a. The proxy handles both; reach the MRAP through a `com.amazonaws.s3-global.accesspoint` interface endpoint and list its ENI IP addresses in `endpoint_overrides`.
+- **S3 Multi-Region Access Points** require clients to address the MRAP's own hostname, `<alias>.accesspoint.s3-global.amazonaws.com`, where the alias ends in `.mrap`, and sign for it with SigV4a. The proxy caches these requests like any other S3 hostname; reach the MRAP through a `com.amazonaws.s3-global.accesspoint` interface endpoint and list its ENI IP addresses in `endpoint_overrides`.
 
 **Tuning**:
 
@@ -533,7 +550,6 @@ Settings that differ from the defaults:
 cache:
   cache_dir: "/mnt/fsx/cache"
   max_cache_size: 53687091200        # 50 GiB; must fit the file system with headroom
-  max_ram_cache_size: 1073741824     # 1 GiB per proxy
 
 logging:
   access_log_dir: "/mnt/efs/logs/access"

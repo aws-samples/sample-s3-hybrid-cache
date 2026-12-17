@@ -42,11 +42,10 @@ fn object_bytes(start: u64, end_excl: u64) -> Vec<u8> {
 }
 
 /// The confounds off, as in `request_level_traced_races_test`: no download coordination, no
-/// RAM range tier (a RAM hit answers before the disk read), and no full-object shortcut.
+/// full-object shortcut.
 fn config() -> Arc<Config> {
     let mut config = Config::default();
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.full_object_check_threshold = 1;
     config.cache.disk_streaming_threshold = STREAM_AT;
     config.cache.get_ttl = Duration::from_secs(3600);

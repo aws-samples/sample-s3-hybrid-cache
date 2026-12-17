@@ -81,6 +81,7 @@
 //! request is still refused and nothing is forwarded, but by the policy as a 403 instead of
 //! by the conflict check as a 400. Do not read lever B going red as a security regression.
 
+#[path = "common/common.rs"]
 mod common;
 
 use common::expired_fixture::{signed_authorization_without_range, Fixture};
@@ -153,7 +154,6 @@ fn listener_config(
         );
     }
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.server.tls = Some(TlsConfig {
         enabled: true,
         // Overwritten by the caller's bound port; `TlsProxyListener::new` takes the

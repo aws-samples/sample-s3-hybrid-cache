@@ -783,7 +783,6 @@ async fn spawn_proxy(mock_addr: SocketAddr) -> ProxyUnderTest {
     config.cache.write_cache_enabled = true;
     config.cache.get_ttl = Duration::ZERO;
     config.cache.head_ttl = Duration::ZERO;
-    config.cache.ram_cache_enabled = false;
     config.cache.actively_remove_cached_data = false;
     config.connection_pool.upstream_overrides.insert(
         format!("127.0.0.1:{}", mock_addr.port()),
@@ -796,8 +795,6 @@ async fn spawn_proxy(mock_addr: SocketAddr) -> ProxyUnderTest {
 
     let cache_manager_inner = CacheManager::new_with_shared_storage(
         cache_dir.clone(),
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         config.compression.threshold,
@@ -818,7 +815,6 @@ async fn spawn_proxy(mock_addr: SocketAddr) -> ProxyUnderTest {
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         config.cache.ram_cache_flush_interval,
-        config.cache.ram_cache_shard_count,
         config.connection_pool.upstream_first_byte_timeout,
     );
     let cache_manager = Arc::new(cache_manager_inner);
@@ -938,18 +934,34 @@ impl ProxyUnderTest {
         cache_key: &str,
         parts: usize,
     ) -> Option<NewCacheMetadata> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        // The Complete's cache work runs detached from its response: it publishes the `.meta`
+        // and then removes the upload's staging directory, and a declined finalization removes
+        // the directory without publishing. How long it takes depends on the machine's load, so
+        // the wait follows that mechanism: return the complete `.meta` as soon as it exists, and
+        // once the staging directory is gone read once more and report what is there. The
+        // deadline only bounds a finalization that never ends; it is not the expected path.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
         loop {
-            if let Some(meta) = self.read_meta(cache_key) {
-                if meta.ranges.len() == parts && !meta.object_metadata.etag.is_empty() {
-                    return Some(meta);
+            // Read before the `.meta`, so a `.meta` read after a gone directory is the final one.
+            let finalization_ended = !self.staging_present();
+            let meta = self.read_meta(cache_key);
+            if let Some(published) = &meta {
+                if published.ranges.len() == parts && !published.object_metadata.etag.is_empty() {
+                    return meta;
                 }
             }
-            if tokio::time::Instant::now() > deadline {
-                return self.read_meta(cache_key);
+            if finalization_ended || tokio::time::Instant::now() > deadline {
+                return meta;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// Whether any upload still has a staging directory under `mpus_in_progress/`.
+    fn staging_present(&self) -> bool {
+        std::fs::read_dir(self.cache_dir.join("mpus_in_progress"))
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false)
     }
 }
 
@@ -1389,16 +1401,15 @@ async fn run_iteration(
                 ));
             }
             if request.method == "GET" && request.status == 206 {
-                // v3 answers a damaged range by invalidating the whole cached object
-                // through the accounted invalidation path, not by evicting one range,
-                // so undamaged ranges may be re-fetched after a fault. Each re-fetch
-                // still carries the client's own signed Range (checked above).
+                // A damaged range is healed (its file and entry removed) and refetched by
+                // each downloader that reads it; each fetch still carries the client's
+                // own signed Range (checked above).
                 report.upstream_body_fetches.push(range.clone());
             }
         }
     }
-    // Bound, not count: after the whole-object invalidation each of the two
-    // downloaders may fetch each of its ranges from S3 once. More than that is a
+    // Bound, not count: after a fault each of the two downloaders may fetch each of
+    // its ranges from S3 once. More than that is a
     // repair loop.
     let refetch_bound = 2 * client_ranges.len();
     if fault != Fault::None && report.upstream_body_fetches.len() > refetch_bound {
@@ -1407,6 +1418,12 @@ async fn run_iteration(
             report.upstream_body_fetches.len(),
             refetch_bound
         ));
+    }
+    // Consolidation folds the heal's removal and the refill into the `.meta` on its own cycle:
+    // wait on the `.meta` itself, bounded, before reading it.
+    let meta_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while proxy.read_meta(&cache_key).is_none() && std::time::Instant::now() < meta_deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     match proxy.read_meta(&cache_key) {
         Some(meta) => {
@@ -1447,6 +1464,12 @@ async fn run_iteration(
                 }
             }
         }
+        // A truncated range is healed on its own (`heal_damaged_range` removes that range and
+        // its `.meta` entry and nothing else of the key). A deleted `.bin` is a miss in
+        // `load_range_data` ("Range file missing"), which heals nothing and is refetched.
+        // Either way the ranges around it stay listed (the publication wait above needs
+        // `parts` ranges), so the `.meta` survives every fault kind. Three runs of this test
+        // (36 faulted iterations) read it present at this point each time. Absence is a failure.
         None => report
             .metadata_problems
             .push("no .meta after the downloads settled".to_string()),

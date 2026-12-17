@@ -15,6 +15,7 @@
 //! client stalls. A second test takes the peak heap of one stalled hit on a range smaller
 //! than a chunk (R14.1). Harness copied from `tests/buffered_serve_memory_bound_test.rs`. The
 //! allocator counters and the depth seam are process-global, so the tests take one lock.
+#[path = "common/common.rs"]
 mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -111,7 +112,6 @@ fn test_config(cache_dir: std::path::PathBuf) -> Config {
     let mut config = Config::default();
     config.cache.cache_dir = cache_dir;
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.bucket_settings_staleness_threshold = Duration::ZERO;
     config.cache.max_cache_size = 1024 * 1024 * 1024;
     config.cache.read_cache_enabled = true;
@@ -122,8 +122,6 @@ fn test_config(cache_dir: std::path::PathBuf) -> Config {
 async fn make_cache_infra(config: &Arc<Config>) -> (Arc<CacheManager>, Arc<RangeHandler>) {
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         config.cache.cache_dir.clone(),
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -144,7 +142,6 @@ async fn make_cache_infra(config: &Arc<Config>) -> (Arc<CacheManager>, Arc<Range
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     ));
 

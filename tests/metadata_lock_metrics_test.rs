@@ -48,8 +48,6 @@ use tempfile::TempDir;
 fn uninitialized_cache_manager(temp_dir: &TempDir) -> Arc<CacheManager> {
     Arc::new(CacheManager::new_with_shared_storage(
         temp_dir.path().to_path_buf(),
-        false,                   // RAM cache disabled — irrelevant here
-        0,                       // max_ram_cache_size
         10 * 1024 * 1024 * 1024, // max_cache_size
         CacheEvictionAlgorithm::TinyLFU,
         1024,                           // compression_threshold
@@ -70,7 +68,6 @@ fn uninitialized_cache_manager(temp_dir: &TempDir) -> Arc<CacheManager> {
         1_048_576,               // compression_batch_size
         false,                   // evaluate_conditions_from_cache
         Duration::from_secs(10), // ram_cache_flush_interval
-        64,                      // ram_cache_shard_count
         Duration::from_secs(5),  // upstream_first_byte_timeout
     ))
 }
@@ -154,13 +151,14 @@ async fn the_metadata_lock_counters_move_when_the_lock_is_actually_used() {
 
     // ---- 3. RETRY EXHAUSTION increments its own counter, and is not a timeout ------------
     //
-    // `max_retries = 0`, so the manager makes one attempt and gives up at
-    // `attempt == self.max_retries`. Nothing here waits on a clock: what bounds the caller
-    // is the retry count, which is why the counter is named for exhaustion rather than for
-    // a timeout the protocol does not have. The `Duration` below is the discarded
-    // `lock_timeout` parameter and has no effect — passing zero would behave identically.
+    // `max_retries = 0`, so the manager's retry schedule has one window: it makes one
+    // attempt and gives up when that window passes. Nothing here waits on a clock: what
+    // bounds the caller is the retry schedule, which is why the counter is named for
+    // exhaustion rather than for the wait budget, which does not apply to this caller. The
+    // `Duration` below is `MetadataLockManager::new`'s unused wait-budget parameter and has
+    // no effect — passing zero would behave identically.
     //
-    // Site: `MetadataLockManager::acquire_lock`'s max-retries arm.
+    // Site: `RetrySchedule::give_up`, which `acquire_lock` calls when its schedule ends.
     let manager = MetadataLockManager::new(cache_dir.clone(), Duration::from_secs(60), 0);
     let exhausted = manager.acquire_lock(cache_key).await;
     assert!(
@@ -174,7 +172,7 @@ async fn the_metadata_lock_counters_move_when_the_lock_is_actually_used() {
         "retry exhaustion did not move the published \
          cache.metadata_lock_retry_exhausted_total (before={}, after={}). This is the \
          counter whose only writer was deleted with acquire_lock_with_retry; the increment \
-         belongs in acquire_lock's `attempt == self.max_retries` arm.",
+         belongs in RetrySchedule::give_up, which acquire_lock calls when its schedule ends.",
         after_refusal.retry_exhausted,
         after_exhaustion.retry_exhausted
     );

@@ -685,13 +685,11 @@ pub(crate) struct ResponseInfo {
 /// `cache::WRITE_MARKER_EXTENSION`.
 #[derive(Clone, Debug)]
 pub(crate) enum WriteGuard {
-    /// Nothing was stamped: an `UploadPart` (which publishes no `.meta`) or a test driving a
-    /// store directly. The store runs as it did before the fix.
-    Unguarded,
     /// The response path stamped this token; the store publishes only while it is current.
     Token(crate::cache::WriteToken),
     /// The response-path invalidation failed, so the store cannot show it is the latest write
-    /// of the key, and declines.
+    /// of the key, and declines. An `UploadPart`'s result carries this too: its part task
+    /// publishes no `.meta` and never reads the guard.
     Unavailable,
 }
 
@@ -1597,7 +1595,6 @@ impl SignedPutHandler {
     /// - Requirement 1.1: Stream the body to S3 without holding the whole object in RAM
     /// - Requirement 6.1: Single-part PUT streams per Requirements 1–5
     /// - Requirement 7.2: A cache skip never alters the forwarded bytes or response
-    #[allow(clippy::too_many_arguments)]
     async fn handle_with_caching(
         &self,
         req: Request<hyper::body::Incoming>,
@@ -1638,7 +1635,6 @@ impl SignedPutHandler {
     /// (Req 7.2). After the forward returns, the S3 `ResponseInfo`/error is delivered
     /// to the background cache task (if any) exactly as the buffered path did, and
     /// the S3 response is returned to the client unchanged.
-    #[allow(clippy::too_many_arguments)]
     async fn stream_put_to_upstream(
         &self,
         req: Request<hyper::body::Incoming>,
@@ -2526,7 +2522,6 @@ impl SignedPutHandler {
     /// - Requirement 5.1/5.2: cache each part as a range file at its byte offset
     /// - Requirement 7.1/7.2: a cache skip/failure never alters the forwarded bytes
     /// - Requirement 8.1/8.2: handle cache write failures gracefully
-    #[allow(clippy::too_many_arguments)]
     async fn handle_upload_part(
         &mut self,
         req: Request<hyper::body::Incoming>,
@@ -2671,7 +2666,6 @@ impl SignedPutHandler {
     /// through (chunked-request-framing, GitHub issue #19). The tee here is
     /// unaffected: it always receives the frame's original unframed bytes,
     /// regardless of what the upstream write does with them.
-    #[allow(clippy::too_many_arguments)]
     async fn stage_and_forward_upload_part(
         &self,
         req: Request<hyper::body::Incoming>,
@@ -2742,7 +2736,8 @@ impl SignedPutHandler {
                 Ok(resp) => Ok(ResponseInfo {
                     status: resp.status(),
                     headers: resp.headers().clone(),
-                    write_guard: WriteGuard::Unguarded,
+                    // Never read: the part task takes the status only.
+                    write_guard: WriteGuard::Unavailable,
                 }),
                 Err(e) => Err(e.clone()),
             };
@@ -3420,7 +3415,7 @@ impl SignedPutHandler {
                             &response_headers,
                             &requested,
                             write_guard,
-                            Some(recorded),
+                            recorded,
                         )
                         .await
                     {
@@ -3522,10 +3517,10 @@ impl SignedPutHandler {
             self.proxy_referer.as_deref(),
             STREAMED_BODY_CAP,
         )
-        .await?;
-
-        // Always clean up cached parts, regardless of S3 response status
-        // This ensures we don't leave orphaned cache data
+        .await;
+        // Always clean up cached parts, whatever S3 answered, including when the answer was
+        // lost or cut short (`s3_response` is an `Err`). This ensures we don't leave orphaned
+        // cache data
         // the removal is cache work after S3 answered, so it runs on its own task and the
         // response waits for it at most what remains of the write's cache-delay budget. One
         // still running then finishes in the background.
@@ -3556,8 +3551,9 @@ impl SignedPutHandler {
                 cache_key, upload_id
             ),
         }
-        // Return S3 response unchanged (Requirement 4.6)
-        Ok(s3_response)
+        // Return S3 response unchanged (Requirement 4.6); a forward error reaches the caller
+        // after the clean-up, which answers it
+        s3_response
     }
 
     /// Clean up all cached parts and tracking metadata for a multipart upload
@@ -3614,9 +3610,8 @@ impl SignedPutHandler {
     /// - Requirement 3.4: Set the write cache TTL on the completed object
     /// - Requirement 5.1: Use only parts listed in the CompleteMultipartUpload request body
     ///
-    /// Unguarded: production calls [`Self::finalize_multipart_upload_guarded`] with the
-    /// token its response path stamped. This form is kept for the tests that drive a
-    /// finalization directly.
+    /// Test form: stamps the key's write-order marker as the response path does, then calls
+    /// [`Self::finalize_multipart_upload_guarded`] with that token, as production does.
     #[cfg(test)]
     async fn finalize_multipart_upload(
         &mut self,
@@ -3626,26 +3621,42 @@ impl SignedPutHandler {
         response_headers: &std::collections::HashMap<String, String>,
         requested_parts: &[RequestedPart],
     ) -> Result<()> {
+        // The record the production caller reads before finalizing; an upload with none
+        // stands for a CreateMultipartUpload that recorded no representation headers.
+        let recorded =
+            Self::recorded_representation_headers(&mpu_upload_dir(&self.cache_dir, upload_id))
+                .await
+                .unwrap_or_default();
+        let token = match &self.cache_manager {
+            Some(cache_mgr) => cache_mgr
+                .invalidate_for_write(cache_key)
+                .await
+                .expect("stamp the key's write-order marker"),
+            None => {
+                let metadata_dir = self.cache_dir.join("metadata");
+                let meta = crate::disk_cache::get_sharded_path(&metadata_dir, cache_key, ".meta")
+                    .expect("sharded metadata path");
+                crate::cache::stamp_write_marker_for_test(&meta, cache_key)
+            }
+        };
         self.finalize_multipart_upload_guarded(
             cache_key,
             upload_id,
             etag,
             response_headers,
             requested_parts,
-            WriteGuard::Unguarded,
-            None,
+            WriteGuard::Token(token),
+            recorded,
         )
         .await
     }
 
-    /// [`Self::finalize_multipart_upload`] carrying the completion's write-order claim:
-    /// with a token it publishes only while the key's marker still holds that token, checked
-    /// under the slot lock before the replaced object is removed and the parts are renamed.
+    /// Finalize a completed multipart upload under the completion's write-order claim: it
+    /// publishes only while the key's marker still holds that token, checked under the slot
+    /// lock before the replaced object is removed and the parts are renamed.
     ///
     /// `recorded_headers` are the representation headers CreateMultipartUpload recorded, as
-    /// the caller already read them; `None` reads them from `upload.meta` here, and an absent
-    /// record then contributes none.
-    #[allow(clippy::too_many_arguments)]
+    /// the caller read them from `upload.meta`.
     async fn finalize_multipart_upload_guarded(
         &mut self,
         cache_key: &str,
@@ -3654,14 +3665,13 @@ impl SignedPutHandler {
         response_headers: &std::collections::HashMap<String, String>,
         requested_parts: &[RequestedPart],
         write_guard: WriteGuard,
-        recorded_headers: Option<HashMap<String, String>>,
+        recorded_headers: HashMap<String, String>,
     ) -> Result<()> {
         // `Unavailable` carries a token that was never stamped, so it fails the check below and
         // declines through the same cleanup as a superseded completion.
         let (token, guard_unavailable) = match write_guard {
-            WriteGuard::Unguarded => (None, false),
-            WriteGuard::Token(token) => (Some(token), false),
-            WriteGuard::Unavailable => (Some(crate::cache::WriteToken::fresh()), true),
+            WriteGuard::Token(token) => (token, false),
+            WriteGuard::Unavailable => (crate::cache::WriteToken::fresh(), true),
         };
         use crate::cache_types::{NewCacheMetadata, ObjectMetadata, RangeSpec, UploadState};
         use crate::compression::CompressionAlgorithm;
@@ -3941,21 +3951,9 @@ impl SignedPutHandler {
         // nothing once the token is replaced: a newer write's object is not ours to remove. That
         // check runs under the same slot-lock hold as the removal.
         if let Some(cache_mgr) = &self.cache_manager {
-            let invalidated = match &token {
-                None => {
-                    cache_mgr
-                        .invalidate_cache_unified_for_operation(
-                            cache_key,
-                            "CompleteMultipartUpload",
-                        )
-                        .await
-                }
-                Some(token) => {
-                    cache_mgr
-                        .invalidate_if_write_current(cache_key, token)
-                        .await
-                }
-            };
+            let invalidated = cache_mgr
+                .invalidate_if_write_current(cache_key, &token)
+                .await;
             if let Err(e) = invalidated {
                 warn!(
                     "Failed to invalidate cache during CompleteMultipartUpload: cache_key={}, upload_id={}, error={}",
@@ -4029,35 +4027,33 @@ impl SignedPutHandler {
         // replaced this completion's token, so it must not publish. Nor while this proxy holds a
         // pending stamp for the key: a newer write here was acknowledged without moving
         // the marker, so the token still holds.
-        if let Some(token) = &token {
-            if !crate::cache::write_marker_holds(&metadata_file, token)
-                || self
-                    .cache_manager
-                    .as_ref()
-                    .is_some_and(|m| m.pending_stamp_probe(cache_key).declines())
-            {
-                info!(
-                    "CompleteMultipartUpload not cached: a newer write of the key was \
-                     acknowledged first, or its pre-response invalidation failed: cache_key={}, \
-                     upload_id={}",
-                    cache_key, upload_id
-                );
-                drop(meta_lock);
-                drop(lock_file);
-                self.cleanup_incomplete_multipart_cache(&multipart_dir, upload_id)
+        if !crate::cache::write_marker_holds(&metadata_file, &token)
+            || self
+                .cache_manager
+                .as_ref()
+                .is_some_and(|m| m.pending_stamp_probe(cache_key).declines())
+        {
+            info!(
+                "CompleteMultipartUpload not cached: a newer write of the key was \
+                 acknowledged first, or its pre-response invalidation failed: cache_key={}, \
+                 upload_id={}",
+                cache_key, upload_id
+            );
+            drop(meta_lock);
+            drop(lock_file);
+            self.cleanup_incomplete_multipart_cache(&multipart_dir, upload_id)
+                .await;
+            if let Some(m) = &self.metrics_manager {
+                m.read()
+                    .await
+                    .record_skipped_put(if guard_unavailable {
+                        "commit_failed"
+                    } else {
+                        SUPERSEDED_SKIP_REASON
+                    })
                     .await;
-                if let Some(m) = &self.metrics_manager {
-                    m.read()
-                        .await
-                        .record_skipped_put(if guard_unavailable {
-                            "commit_failed"
-                        } else {
-                            SUPERSEDED_SKIP_REASON
-                        })
-                        .await;
-                }
-                return Ok(());
             }
+            return Ok(());
         }
 
         // Whether a parseable `.meta` this publish replaces was unlinked under the slot lock.
@@ -4247,6 +4243,8 @@ impl SignedPutHandler {
                         e
                     ))
                 })?;
+                #[cfg(test)]
+                finalize_rmdir_after_create(cache_key, FinalizeRmdir::RangeDir, parent);
             }
 
             // Move part file from upload dir to final range location
@@ -4255,14 +4253,22 @@ impl SignedPutHandler {
                 if !moved_range_files.is_empty() {
                     finalize_fault(cache_key, FinalizeFault::PartRename)?;
                 }
-                tokio::fs::rename(&old_part_file, &new_range_file_path)
-                    .await
-                    .map_err(|e| {
-                        ProxyError::CacheError(format!(
-                            "Failed to move part file to range file: {}",
-                            e
-                        ))
-                    })?;
+                // One retry when the size fold removed the empty leaf after the
+                // `create_dir_all` above (`st_size_fold::remove_empty_shard_dirs`). On a
+                // blocking thread, as `tokio::fs::rename` was: finalize runs on a runtime
+                // worker, and a Complete renames once per part.
+                let (from, to) = (old_part_file.clone(), new_range_file_path.clone());
+                tokio::task::spawn_blocking(move || {
+                    crate::disk_cache::retry_after_dir_removed(to.parent(), || {
+                        std::fs::rename(&from, &to)
+                    })
+                })
+                .await
+                .map_err(std::io::Error::other)
+                .and_then(|renamed| renamed)
+                .map_err(|e| {
+                    ProxyError::CacheError(format!("Failed to move part file to range file: {}", e))
+                })?;
 
                 debug!(
                     "Moved part file: {:?} -> {:?}",
@@ -4410,12 +4416,7 @@ impl SignedPutHandler {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
         // The object's own representation headers, recorded at CreateMultipartUpload.
-        filtered_response_headers.extend(match recorded_headers {
-            Some(recorded) => recorded,
-            None => Self::recorded_representation_headers(&multipart_dir)
-                .await
-                .unwrap_or_default(),
-        });
+        filtered_response_headers.extend(recorded_headers);
 
         // Read the header from the response with an empty default, matching the
         // two single-part sites (`build_object_metadata_from_streamed_put`,
@@ -4506,6 +4507,8 @@ impl SignedPutHandler {
             tokio::fs::create_dir_all(parent).await.map_err(|e| {
                 ProxyError::CacheError(format!("Failed to create metadata directory: {}", e))
             })?;
+            #[cfg(test)]
+            finalize_rmdir_after_create(cache_key, FinalizeRmdir::MetaDir, parent);
         }
 
         let metadata_json = serde_json::to_string_pretty(&cache_metadata)
@@ -4522,7 +4525,11 @@ impl SignedPutHandler {
         #[cfg(test)]
         finalize_fault(cache_key, FinalizeFault::MetaTmpWrite)?;
         // Synced before the rename below publishes it; see `disk_cache::write_synced`.
-        crate::disk_cache::write_synced(&temp_metadata_file, &metadata_json).map_err(|e| {
+        // One retry when the size fold removed the empty leaf after the `create_dir_all` above.
+        crate::disk_cache::retry_after_dir_removed(metadata_file.parent(), || {
+            crate::disk_cache::write_synced(&temp_metadata_file, &metadata_json)
+        })
+        .map_err(|e| {
             ProxyError::CacheError(format!("Failed to write temporary metadata file: {}", e))
         })?;
 
@@ -4584,12 +4591,10 @@ impl SignedPutHandler {
             moved_range_files.disarm();
             // The published `.meta` now stands for this completion; its marker is cleared in
             // the same slot-lock hold. The slot lock is still held here.
-            if token.is_some() {
-                let marker = crate::cache::write_marker_path(&metadata_file);
-                if let Err(e) = tokio::fs::remove_file(&marker).await {
-                    if e.kind() != std::io::ErrorKind::NotFound {
-                        debug!("Failed to remove write marker {:?}: {}", marker, e);
-                    }
+            let marker = crate::cache::write_marker_path(&metadata_file);
+            if let Err(e) = tokio::fs::remove_file(&marker).await {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    debug!("Failed to remove write marker {:?}: {}", marker, e);
                 }
             }
             // A reader racing between the pre-publish invalidation above and this rename can
@@ -5007,7 +5012,6 @@ impl SignedPutHandler {
     /// - Requirement 1.3: Set write cache TTL (default: 1 day)
     /// - Requirement 1.5: Return S3 response unchanged to client (handled by caller)
     /// - Requirement 9.1: Don't cache on S3 failure
-    #[allow(clippy::too_many_arguments)]
     fn spawn_cache_write_task(
         cache_key: String,
         body_data: Bytes,
@@ -5112,8 +5116,7 @@ impl SignedPutHandler {
 
                             // The write-order claim the response path stamped.
                             let token = match response.write_guard() {
-                                WriteGuard::Unguarded => None,
-                                WriteGuard::Token(token) => Some(token.clone()),
+                                WriteGuard::Token(token) => token.clone(),
                                 WriteGuard::Unavailable => {
                                     if let Some(m) = &metrics {
                                         m.read().await.record_skipped_put("commit_failed").await;
@@ -5126,16 +5129,9 @@ impl SignedPutHandler {
                             // path already did, and stamped its token: re-stamping here would
                             // supersede itself, and a replaced token means the entry now belongs
                             // to a newer write (checked under the removal's slot-lock hold,).
-                            let invalidated = match &token {
-                                None => {
-                                    cache_mgr
-                                        .invalidate_cache_unified_for_operation(&cache_key, "PUT")
-                                        .await
-                                }
-                                Some(t) => {
-                                    cache_mgr.invalidate_if_write_current(&cache_key, t).await
-                                }
-                            };
+                            let invalidated = cache_mgr
+                                .invalidate_if_write_current(&cache_key, &token)
+                                .await;
                             if let Err(e) = invalidated {
                                 warn!(
                                     "Failed to invalidate cache before PUT caching: cache_key={}, error={}",
@@ -5145,32 +5141,17 @@ impl SignedPutHandler {
 
                             // Store as single range with write cache metadata
                             // (Requirements 1.1, 1.2, 1.3)
-                            let stored = match token {
-                                None => cache_mgr
-                                    .store_put_as_write_cached_range(
-                                        &cache_key,
-                                        &body_data,
-                                        etag.clone(),
-                                        last_modified.clone(),
-                                        content_type.clone(),
-                                        comprehensive_headers.clone(),
-                                    )
-                                    .await
-                                    .map(|()| crate::cache::PublishOutcome::Published),
-                                Some(token) => {
-                                    cache_mgr
-                                        .store_put_as_write_cached_range_guarded(
-                                            &cache_key,
-                                            &body_data,
-                                            etag.clone(),
-                                            last_modified.clone(),
-                                            content_type.clone(),
-                                            comprehensive_headers.clone(),
-                                            token,
-                                        )
-                                        .await
-                                }
-                            };
+                            let stored = cache_mgr
+                                .store_put_as_write_cached_range_guarded(
+                                    &cache_key,
+                                    &body_data,
+                                    etag.clone(),
+                                    last_modified.clone(),
+                                    content_type.clone(),
+                                    comprehensive_headers.clone(),
+                                    token,
+                                )
+                                .await;
                             match stored {
                                 Ok(crate::cache::PublishOutcome::Superseded) => {
                                     debug!(
@@ -5290,7 +5271,6 @@ impl SignedPutHandler {
     //
     // Wired into the single-part PUT path via `SignedPutHandler::setup_put_cache_tee`
     // (task 5.1); `handle_upload_part` adopts it in task 6.1.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_streaming_cache_write_task(
         cache_key: String,
         sink: crate::cache::WriteCacheRangeSink,
@@ -5353,7 +5333,6 @@ impl SignedPutHandler {
     //
     // Wired into the single-part PUT path (task 5.1); also exercised directly by
     // the streaming write-cache task tests below.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_streaming_cache_write(
         cache_key: String,
         sink: crate::cache::WriteCacheRangeSink,
@@ -5389,7 +5368,10 @@ impl SignedPutHandler {
         // One-shot return from the drain task (once per upload, not a per-frame hot
         // path), so the size gap between `Continue` and `Skip` is immaterial; boxing
         // the sink would only add a needless allocation.
-        #[allow(clippy::large_enum_variant)]
+        #[expect(
+            clippy::large_enum_variant,
+            reason = "returned once per upload, so the variants' size gap costs nothing and boxing would add an allocation"
+        )]
         enum DrainOutcome {
             Continue {
                 sink: crate::cache::WriteCacheRangeSink,
@@ -5600,8 +5582,7 @@ impl SignedPutHandler {
 
         // The write-order claim the response path stamped.
         let token = match response.write_guard() {
-            WriteGuard::Unguarded => None,
-            WriteGuard::Token(token) => Some(token.clone()),
+            WriteGuard::Token(token) => token.clone(),
             WriteGuard::Unavailable => {
                 debug!(
                     "Streaming cache: pre-response invalidation failed, so this store cannot be \
@@ -5626,14 +5607,9 @@ impl SignedPutHandler {
         // once the token is replaced: the entry then belongs to a newer write. That check runs
         // under the removal's own slot-lock hold; the publish re-checks under its own.
         if let Some(cache_mgr) = &cache_manager {
-            let invalidated = match &token {
-                None => {
-                    cache_mgr
-                        .invalidate_cache_unified_for_operation(&cache_key, "PUT")
-                        .await
-                }
-                Some(t) => cache_mgr.invalidate_if_write_current(&cache_key, t).await,
-            };
+            let invalidated = cache_mgr
+                .invalidate_if_write_current(&cache_key, &token)
+                .await;
             if let Err(e) = invalidated {
                 warn!(
                     "Streaming cache: failed to invalidate before commit: cache_key={}, error={}",
@@ -5699,7 +5675,7 @@ impl SignedPutHandler {
                         object_metadata,
                         ttl,
                         pending_publish,
-                        token,
+                        Some(token),
                     )
                     .await
                 {
@@ -6151,7 +6127,6 @@ impl SignedPutHandler {
     /// Spawn the background streaming part-cache task. Fire-and-forget: a cache
     /// problem never fails an upload the upstream would accept (Req 7). Tests call
     /// [`Self::run_streaming_part_cache_write`] directly to observe the outcome.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_streaming_part_cache_write_task(
         cache_key: String,
         upload_id: String,
@@ -6212,7 +6187,6 @@ impl SignedPutHandler {
     /// `pending_permit` is the pending-store permit. It is held until this function
     /// returns, except that [`Self::finalize_and_record_cached_part`] takes it, so a
     /// finalize that outlives its timeout keeps it until that step actually ends.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_streaming_part_cache_write(
         cache_key: String,
         upload_id: String,
@@ -6244,7 +6218,10 @@ impl SignedPutHandler {
         // One-shot return from the drain task (once per part, not a per-frame hot
         // path), so the size gap between `Continue` and `Skip` is immaterial; boxing
         // the sink would only add a needless allocation.
-        #[allow(clippy::large_enum_variant)]
+        #[expect(
+            clippy::large_enum_variant,
+            reason = "returned once per part, so the variants' size gap costs nothing and boxing would add an allocation"
+        )]
         enum PartDrainOutcome {
             Continue {
                 sink: crate::cache::MultipartPartSink,
@@ -9756,6 +9733,43 @@ fn finalize_fault(cache_key: &str, point: FinalizeFault) -> Result<()> {
     }
 }
 
+/// Test-only: the leaf directories `finalize_multipart_upload` removes once, right after it
+/// creates them, standing in for the size fold's empty-leaf `rmdir` racing a Complete.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FinalizeRmdir {
+    RangeDir,
+    MetaDir,
+}
+/// Armed `(cache_key, point)` pairs, consumed when the directory is removed.
+#[cfg(test)]
+pub(crate) static FINALIZE_RMDIR_AFTER_CREATE: std::sync::Mutex<Vec<(String, FinalizeRmdir)>> =
+    std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+fn finalize_rmdir_after_create(cache_key: &str, point: FinalizeRmdir, dir: &std::path::Path) {
+    let mut armed = FINALIZE_RMDIR_AFTER_CREATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(i) = armed
+        .iter()
+        .position(|(k, p)| k == cache_key && *p == point)
+    {
+        // The leaf of a guarded publish holds the key's marker, which the size fold's `rmdir`
+        // leaves alone; the race is the marker's reaping (`WRITE_MARKER_REAP_AGE`) then the fold.
+        if point == FinalizeRmdir::MetaDir {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if entry.path().extension().and_then(|e| e.to_str())
+                    == Some(crate::cache::WRITE_MARKER_EXTENSION)
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        if std::fs::remove_dir(dir).is_ok() {
+            armed.remove(i);
+        }
+    }
+}
 /// Test seam: `(cache_key, snapshot)` pairs put into the RAM metadata tier just before the
 /// multipart `.meta` rename, the way a reader racing the publish re-seeds it. Consumed on use.
 #[cfg(test)]
@@ -9966,7 +9980,7 @@ mod tests {
     }
 
     fn create_test_handler(temp_dir: &TempDir) -> SignedPutHandler {
-        let compression_handler = CompressionHandler::new(1024, true);
+        let compression_handler = CompressionHandler::new(true);
         SignedPutHandler::new(
             temp_dir.path().to_path_buf(),
             compression_handler,
@@ -10216,7 +10230,7 @@ mod tests {
     #[tokio::test]
     async fn test_upload_part_bypass_arm_streams_to_upstream() {
         let temp_dir = TempDir::new().unwrap();
-        let compression_handler = CompressionHandler::new(1024, true);
+        let compression_handler = CompressionHandler::new(true);
         // current_cache_usage == max_cache_capacity => available capacity is zero,
         // so should_cache(Some(_ > 0)) always returns Bypass regardless of size.
         let mut handler = SignedPutHandler::new(
@@ -10331,7 +10345,7 @@ mod tests {
         crate::cache::register_eviction_demand(temp_dir.path(), MAX, 80);
         let handler = SignedPutHandler::new(
             temp_dir.path().to_path_buf(),
-            CompressionHandler::new(1024, true),
+            CompressionHandler::new(true),
             9_400_000,
             MAX,
             None,
@@ -10377,7 +10391,7 @@ mod tests {
         crate::cache::note_staged_bytes(temp_dir.path(), STAGED);
         let handler = SignedPutHandler::new(
             temp_dir.path().to_path_buf(),
-            CompressionHandler::new(1024, true),
+            CompressionHandler::new(true),
             9_800_000,
             MAX,
             None,
@@ -10617,7 +10631,7 @@ mod tests {
             let etag_b_s = etag_b.to_string();
 
             let handle_a = tokio::spawn(async move {
-                let compression_handler = CompressionHandler::new(1024, true);
+                let compression_handler = CompressionHandler::new(true);
                 let handler = SignedPutHandler::new(
                     temp_path,
                     compression_handler,
@@ -10642,7 +10656,7 @@ mod tests {
             let key_b = cache_key.to_string();
             let upload_b = iter_upload_id.clone();
             let handle_b = tokio::spawn(async move {
-                let compression_handler = CompressionHandler::new(1024, true);
+                let compression_handler = CompressionHandler::new(true);
                 let handler = SignedPutHandler::new(
                     temp_path_b,
                     compression_handler,
@@ -10688,7 +10702,7 @@ mod tests {
             let part_file = multipart_dir.join(format!("part{}.bin", part_number));
             let compressed_bytes =
                 std::fs::read(&part_file).expect("part file exists after writes");
-            let compression_handler = CompressionHandler::new(1024, true);
+            let compression_handler = CompressionHandler::new(true);
             let decompressed = compression_handler
                 .decompress_data(&compressed_bytes)
                 .expect("part file decompresses (frame checksum verifies)");
@@ -10961,8 +10975,6 @@ mod tests {
     ) -> Result<()> {
         let cache_mgr = crate::cache::CacheManager::new(
             cache_dir.to_path_buf(),
-            false, // ram_cache_enabled
-            0,     // max_ram_cache_size
             100,   // compression_threshold
             false, // compression_enabled
         );
@@ -12200,11 +12212,24 @@ mod tests {
                 .all(|(k, _)| k != cache_key),
             "fixture: the reseed seam was never reached"
         );
-        let resident = cache_manager.get_metadata_cache().peek(cache_key).await;
+        let before = cache_manager.get_metadata_cache().metrics();
+        let resident = cache_manager.get_metadata_cache().get(cache_key).await;
+        let after = cache_manager.get_metadata_cache().metrics();
         assert!(
             resident.is_none(),
             "the superseded snapshot re-seeded during the publish survived it: etag={:?}",
             resident.map(|m| m.object_metadata.etag)
+        );
+        // `get` also answers None for an entry older than `refresh_interval` (5 s by
+        // default), so the miss must be the absent branch, not the stale one.
+        assert_eq!(
+            (
+                after.misses - before.misses,
+                after.stale_refreshes - before.stale_refreshes
+            ),
+            (1, 0),
+            "RESIDENT BUT STALE: the superseded snapshot is still in the RAM tier; `get` \
+             answered None only because it aged past refresh_interval"
         );
     }
 
@@ -12422,6 +12447,95 @@ mod tests {
             .unwrap_or_default();
         assert!(left.is_empty(), "the cleanup left {left:?}");
     }
+    /// An Abort whose forward fails still removes the upload's staging directory, and the
+    /// handler returns the forward's error. The client's `502` for it is asserted by
+    /// `tests/abort_forward_failure_client_answer_test.rs`, through a real `HttpProxy`.
+    ///
+    /// # RED SIDE
+    ///
+    /// Restoring the `?` after `forward_signed_request_streaming_verbatim` in
+    /// `handle_abort_multipart_upload` leaves the directory in the three failing cases.
+    #[tokio::test]
+    async fn an_abort_whose_forward_fails_still_removes_the_staging() {
+        let cases: [(&str, Option<&str>, bool); 4] = [
+            (
+                "error answer cut short at a clean close",
+                Some(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/xml\r\nContent-Length: 120\r\n\r\n<Error><Code>NoSuchUpload",
+                ),
+                true,
+            ),
+            (
+                "100 Continue then a close",
+                Some("HTTP/1.1 100 Continue\r\n\r\n"),
+                true,
+            ),
+            ("a close with no answer", None, true),
+            (
+                "control: a whole 204",
+                Some("HTTP/1.1 204 No Content\r\n\r\n"),
+                false,
+            ),
+        ];
+        let mut mismatches = Vec::new();
+        for (n, (name, reply, want_err)) in cases.iter().enumerate() {
+            let temp_dir = TempDir::new().unwrap();
+            let mut handler = create_test_handler(&temp_dir);
+            let upload_id = format!("abort-forward-fails-{n}");
+            stage_part(
+                &handler,
+                "test-bucket/abort-key",
+                &upload_id,
+                1,
+                &[7u8; 256],
+                "etag",
+            )
+            .await
+            .unwrap();
+            let dir = mpu_upload_dir(temp_dir.path(), &upload_id);
+            assert!(dir.exists(), "fixture: the upload is staged ({name})");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let upstream = tokio::spawn(accept_drain_and_reply(
+                listener,
+                0,
+                reply.map(|r| r.as_bytes().to_vec()).unwrap_or_default(),
+            ));
+            let (req, _keepalive) = incoming_request_with_method(
+                "DELETE",
+                &format!("/abort-key?uploadId={upload_id}"),
+                vec![],
+            )
+            .await;
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                handler.handle_signed_put(
+                    req,
+                    "test-bucket/abort-key".to_string(),
+                    "test-bucket.s3.amazonaws.com".to_string(),
+                    transport_for(addr),
+                ),
+            )
+            .await
+            .expect("the Abort did not finish within 30s");
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), upstream).await;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while dir.exists() && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let got_err = match &result {
+                Err(e) => crate::signed_request_proxy::write_outcome_unknown(e),
+                Ok(_) => false,
+            };
+            if got_err != *want_err || dir.exists() {
+                mismatches.push(format!(
+                    "{name}: (outcome-unknown error {got_err}, directory left {}), wanted ({want_err}, false)",
+                    dir.exists()
+                ));
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
     /// A part file replaced by a different same-length file with the same modification time
     /// between the record read and the rename is not the file the record describes. The size and
     /// mtime identity cannot tell them apart; the inode can. Declined: no `.meta`, no range file
@@ -12575,6 +12689,85 @@ mod tests {
     #[tokio::test]
     async fn finalize_failing_at_meta_rename_leaves_no_orphan() {
         assert_finalize_failure_leaves_no_orphan(FinalizeFault::MetaRename, "metarename").await;
+    }
+
+    /// EO2 (W1036) item 5: a Complete whose range or metadata leaf the size fold removes between
+    /// the `create_dir_all` and the write still publishes, because it creates the directory again
+    /// once (`disk_cache::retry_after_dir_removed`), as every other create path does.
+    ///
+    /// RED SIDE: no retry (`retry_after_dir_removed(None, ..)` at the two sites). The Complete
+    /// fails with `Failed to move part file to range file` (range leaf) or `Failed to write
+    /// temporary metadata file` (metadata leaf).
+    async fn assert_finalize_survives_rmdir(point: FinalizeRmdir, tag: &str) {
+        let temp_dir = TempDir::new().unwrap();
+        let mut handler = create_test_handler(&temp_dir);
+        let cache_key = format!("test-bucket/eo2-rmdir-{tag}");
+        let upload_id = format!("test-upload-eo2-rmdir-{tag}");
+        stage_part(&handler, &cache_key, &upload_id, 1, &[7u8; 1024], "etag")
+            .await
+            .unwrap();
+        FINALIZE_RMDIR_AFTER_CREATE
+            .lock()
+            .unwrap()
+            .push((cache_key.clone(), point));
+        let result = handler
+            .finalize_multipart_upload(
+                &cache_key,
+                &upload_id,
+                "\"final-etag-1\"",
+                &std::collections::HashMap::new(),
+                &[RequestedPart {
+                    part_number: 1,
+                    etag: "etag".to_string(),
+                }],
+            )
+            .await;
+        assert!(
+            FINALIZE_RMDIR_AFTER_CREATE
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(k, _)| k != &cache_key),
+            "FIXTURE: the {point:?} leaf was never removed"
+        );
+        if let Err(e) = result {
+            panic!("A COMPLETE THAT LOST ITS {point:?} LEAF TO rmdir FAILED: {e}");
+        }
+        let metadata_file = crate::disk_cache::get_sharded_path(
+            &temp_dir.path().join("metadata"),
+            &cache_key,
+            ".meta",
+        )
+        .unwrap();
+        assert!(
+            metadata_file.exists(),
+            "{point:?}: the raced Complete published no `.meta`"
+        );
+        let ranges_parent = crate::disk_cache::get_sharded_path(
+            &temp_dir.path().join("ranges"),
+            &cache_key,
+            "_0-0.bin",
+        )
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+        let cached: Vec<_> = std::fs::read_dir(&ranges_parent)
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        assert_eq!(
+            cached.len(),
+            1,
+            "{point:?}: the raced Complete's range file is not cached: {cached:?}"
+        );
+    }
+    #[tokio::test]
+    async fn a_complete_that_loses_its_range_leaf_to_rmdir_still_publishes() {
+        assert_finalize_survives_rmdir(FinalizeRmdir::RangeDir, "range").await;
+    }
+    #[tokio::test]
+    async fn a_complete_that_loses_its_metadata_leaf_to_rmdir_still_publishes() {
+        assert_finalize_survives_rmdir(FinalizeRmdir::MetaDir, "meta").await;
     }
 
     /// MULTIPART-ETAG — a completed multipart upload is stored with the QUOTED ETag
@@ -12779,7 +12972,7 @@ mod tests {
                 range_spec.start, range_spec.end
             );
 
-            let handler = crate::compression::CompressionHandler::new(10, true);
+            let handler = crate::compression::CompressionHandler::new(true);
             handler.decompress_data(&on_disk).unwrap_or_else(|e| {
                 panic!(
                     ".bin bytes for range {}-{} from finalize_multipart_upload must \
@@ -12857,11 +13050,7 @@ mod tests {
             .unwrap();
 
         // Proxy C: the Complete, with accounting wired.
-        let manager_c = Arc::new(CacheManager::new_with_defaults(
-            cache_dir.to_path_buf(),
-            false,
-            0,
-        ));
+        let manager_c = Arc::new(CacheManager::new_with_defaults(cache_dir.to_path_buf()));
         let _ = manager_c.create_configured_disk_cache_manager();
         let consolidator = manager_c
             .get_journal_consolidator()
@@ -12999,11 +13188,7 @@ mod tests {
             "etag2",
         )
         .await;
-        let manager = Arc::new(CacheManager::new_with_defaults(
-            cache_dir.to_path_buf(),
-            false,
-            0,
-        ));
+        let manager = Arc::new(CacheManager::new_with_defaults(cache_dir.to_path_buf()));
         let _ = manager.create_configured_disk_cache_manager();
         let consolidator = manager
             .get_journal_consolidator()
@@ -15033,7 +15218,6 @@ mod tests {
         let dc = crate::disk_cache::DiskCacheManager::new(
             temp_dir.path().to_path_buf(),
             true, // compression_enabled
-            1024, // compression_threshold
             false,
             batch_size,
         );
@@ -15358,8 +15542,6 @@ mod tests {
         let upload_id = "abort-before-commit-upload";
         let cache_mgr = crate::cache::CacheManager::new(
             cache_dir.clone(),
-            false, // ram_cache_enabled
-            0,     // max_ram_cache_size
             100,   // compression_threshold
             false, // compression_enabled
         );
@@ -15418,8 +15600,6 @@ mod tests {
         let upload_id = "case71-upload";
         let cache_mgr = crate::cache::CacheManager::new(
             cache_dir.clone(),
-            false, // ram_cache_enabled
-            0,     // max_ram_cache_size
             100,   // compression_threshold
             false, // compression_enabled
         );
@@ -15585,7 +15765,9 @@ mod tests {
             "the PUT body waited {body_accepted:?} on a {SLOW:?} cache setup before it could \
              be forwarded"
         );
-        result.send(Ok(ok_response_info())).unwrap();
+        result
+            .send(Ok(stamped_response_info(&cache_manager, key).await))
+            .unwrap();
         let meta = cache_manager.get_new_metadata_file_path(key);
         let deadline = std::time::Instant::now() + SLOW + std::time::Duration::from_secs(8);
         while !meta.exists() && std::time::Instant::now() < deadline {
@@ -15730,7 +15912,9 @@ mod tests {
             elapsed < limit,
             "the forward took {elapsed:?} behind a {SETUP:?} setup (limit {limit:?})"
         );
-        result.send(Ok(ok_response_info())).unwrap();
+        result
+            .send(Ok(stamped_response_info(&cache_manager, key).await))
+            .unwrap();
         let meta = cache_manager.get_new_metadata_file_path(key);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
         while !meta.exists() && std::time::Instant::now() < deadline {
@@ -15860,12 +16044,27 @@ mod tests {
     }
 
     fn ok_response_info() -> ResponseInfo {
+        ok_response_info_guarded(WriteGuard::Token(crate::cache::WriteToken::fresh()))
+    }
+    /// A successful S3 result carrying the stamp the response path takes for `key` through
+    /// `cache_manager`, as production hands it to the store.
+    async fn stamped_response_info(
+        cache_manager: &crate::cache::CacheManager,
+        key: &str,
+    ) -> ResponseInfo {
+        let token = cache_manager
+            .invalidate_for_write(key)
+            .await
+            .expect("stamp the key's write-order marker");
+        ok_response_info_guarded(WriteGuard::Token(token))
+    }
+    fn ok_response_info_guarded(write_guard: WriteGuard) -> ResponseInfo {
         let mut headers = HeaderMap::new();
         headers.insert("etag", "\"stream-etag\"".parse().unwrap());
         ResponseInfo {
             status: StatusCode::OK,
             headers,
-            write_guard: WriteGuard::Unguarded,
+            write_guard,
         }
     }
 
@@ -16171,7 +16370,7 @@ mod tests {
         // interleaved with the real data).
         let compressed_bytes =
             std::fs::read(&final_path).expect("committed range file must be readable");
-        let compression_handler = CompressionHandler::new(1024, true);
+        let compression_handler = CompressionHandler::new(true);
         let cached_bytes = compression_handler
             .decompress_data(&compressed_bytes)
             .expect("committed range file must decompress (frame checksum verifies)");
@@ -16355,10 +16554,8 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager = Arc::new(CacheManager::new(
             temp_dir.path().to_path_buf(),
-            false, // ram_cache_enabled — disabled; .meta on disk is what a GET reads
-            0,     // RAM cache size
-            1024,  // compression_threshold
-            true,  // compression_enabled
+            1024, // compression_threshold
+            true, // compression_enabled
         ));
         // Wire the journal consolidator into the manager (required before
         // `initialize`, and what `create_configured_disk_cache_manager` does for the
@@ -16381,7 +16578,14 @@ mod tests {
 
         tee_tx.send(Bytes::copy_from_slice(&object)).await.unwrap();
         drop(tee_tx);
-        s3_tx.send(Ok(ok_response_info())).unwrap();
+        // The response path's stamp, as production hands it to the store.
+        let token = cache_manager
+            .invalidate_for_write(cache_key)
+            .await
+            .expect("stamp the key's write-order marker");
+        s3_tx
+            .send(Ok(ok_response_info_guarded(WriteGuard::Token(token))))
+            .unwrap();
 
         let outcome = SignedPutHandler::run_streaming_cache_write(
             cache_key.to_string(),
@@ -16448,13 +16652,7 @@ mod tests {
         use std::io::Read;
 
         let temp_dir = TempDir::new().unwrap();
-        let cache_manager = Arc::new(CacheManager::new(
-            temp_dir.path().to_path_buf(),
-            false,
-            0,
-            1024,
-            true,
-        ));
+        let cache_manager = Arc::new(CacheManager::new(temp_dir.path().to_path_buf(), 1024, true));
         let _ = cache_manager.create_configured_disk_cache_manager();
         cache_manager.initialize().await.unwrap();
 
@@ -16539,13 +16737,7 @@ mod tests {
         use std::io::Read;
 
         let temp_dir = TempDir::new().unwrap();
-        let cache_manager = Arc::new(CacheManager::new(
-            temp_dir.path().to_path_buf(),
-            false,
-            0,
-            1024,
-            true,
-        ));
+        let cache_manager = Arc::new(CacheManager::new(temp_dir.path().to_path_buf(), 1024, true));
         let _ = cache_manager.create_configured_disk_cache_manager();
         cache_manager.initialize().await.unwrap();
 
@@ -16611,13 +16803,7 @@ mod tests {
         use crate::cache::CacheManager;
 
         let temp_dir = TempDir::new().unwrap();
-        let cache_manager = Arc::new(CacheManager::new(
-            temp_dir.path().to_path_buf(),
-            false,
-            0,
-            1024,
-            true,
-        ));
+        let cache_manager = Arc::new(CacheManager::new(temp_dir.path().to_path_buf(), 1024, true));
         let _ = cache_manager.create_configured_disk_cache_manager();
         cache_manager.initialize().await.unwrap();
 
@@ -16749,13 +16935,7 @@ mod tests {
     ) -> (StreamingCacheOutcome, PathBuf) {
         use crate::cache::CacheManager;
 
-        let cache_manager = Arc::new(CacheManager::new(
-            temp_dir.path().to_path_buf(),
-            false,
-            0,
-            1024,
-            true,
-        ));
+        let cache_manager = Arc::new(CacheManager::new(temp_dir.path().to_path_buf(), 1024, true));
         let _ = cache_manager.create_configured_disk_cache_manager();
         cache_manager.initialize().await.unwrap();
 
@@ -17016,8 +17196,6 @@ mod tests {
     ) -> Arc<crate::cache::CacheManager> {
         let mut cache_manager = crate::cache::CacheManager::new_with_shared_storage(
             cache_dir,
-            false,
-            0,
             max_cache_size,
             crate::cache::CacheEvictionAlgorithm::default(),
             1,
@@ -17038,7 +17216,6 @@ mod tests {
             1_048_576,
             false,
             std::time::Duration::from_secs(10),
-            64,
             std::time::Duration::from_secs(5),
         );
         cache_manager.set_disk_safety_free_space_floor(free_space_floor);
@@ -17516,8 +17693,6 @@ mod tests {
         }
         let mut cache_manager = crate::cache::CacheManager::new_with_shared_storage(
             cache_dir.to_path_buf(),
-            false,
-            0,
             max_cache_size,
             crate::cache::CacheEvictionAlgorithm::default(),
             1,
@@ -17538,7 +17713,6 @@ mod tests {
             1_048_576,
             false,
             std::time::Duration::from_secs(10),
-            64,
             std::time::Duration::from_secs(5),
         );
         // Component 2 (free space) off, so a decline can only be component 1's.
@@ -17931,14 +18105,12 @@ mod tests {
         let cache_dir = temp_dir.path().to_path_buf();
         let cache_manager = Arc::new(crate::cache::CacheManager::new(
             cache_dir.clone(),
-            false, // ram_cache_enabled
-            0,     // max_ram_cache_size
             100,   // compression_threshold
             false, // compression_enabled
         ));
         let mut handler = SignedPutHandler::new(
             cache_dir.clone(),
-            CompressionHandler::new(1024, false),
+            CompressionHandler::new(false),
             0,
             u64::MAX,
             None,
@@ -18071,13 +18243,8 @@ mod tests {
             part_body.len() as u64
         );
         assert_eq!(metadata.ranges.len(), 1, "one part, one range");
-        let disk = crate::disk_cache::DiskCacheManager::new(
-            cache_dir.clone(),
-            true,
-            1024,
-            false,
-            1_048_576,
-        );
+        let disk =
+            crate::disk_cache::DiskCacheManager::new(cache_dir.clone(), true, false, 1_048_576);
         let served = disk
             .load_range_data(&metadata.ranges[0])
             .await
@@ -18132,10 +18299,8 @@ mod tests {
         // on-disk length equals the uncompressed length and the test is vacuous.
         let cache_mgr = crate::cache::CacheManager::new(
             cache_dir.to_path_buf(),
-            false, // ram_cache_enabled
-            0,     // max_ram_cache_size
-            100,   // compression_threshold
-            true,  // compression_enabled
+            100,  // compression_threshold
+            true, // compression_enabled
         );
         let mut sink = cache_mgr
             .open_multipart_part_sink(cache_key, upload_id, 1, None)
@@ -18482,7 +18647,6 @@ mod tests {
         let disk = crate::disk_cache::DiskCacheManager::new(
             cache_dir.to_path_buf(),
             true,
-            1024,
             false,
             1_048_576,
         );
@@ -18532,8 +18696,6 @@ mod tests {
     ) -> Arc<crate::cache::CacheManager> {
         let cache_manager = Arc::new(crate::cache::CacheManager::new(
             cache_dir.to_path_buf(),
-            false, // ram_cache_enabled: the `.meta` on disk is what a GET reads
-            0,
             100,
             false, // compression_enabled
         ));
@@ -18549,7 +18711,7 @@ mod tests {
     ) -> SignedPutHandler {
         let mut handler = SignedPutHandler::new(
             cache_dir.to_path_buf(),
-            CompressionHandler::new(1024, false),
+            CompressionHandler::new(false),
             0,
             max_cache_capacity,
             None,
@@ -19385,7 +19547,7 @@ mod tests {
                 &std::collections::HashMap::new(),
                 &parts,
                 guard,
-                None,
+                std::collections::HashMap::new(),
             )
             .await
             .unwrap();
@@ -19443,7 +19605,7 @@ mod tests {
                 &std::collections::HashMap::new(),
                 &parts,
                 WriteGuard::Token(c1),
-                None,
+                std::collections::HashMap::new(),
             ),
         )
         .await;
@@ -19577,7 +19739,7 @@ mod tests {
 
         let mut handler = SignedPutHandler::new(
             cache_dir.clone(),
-            CompressionHandler::new(1024, false),
+            CompressionHandler::new(false),
             0,
             u64::MAX,
             None,
@@ -20145,7 +20307,7 @@ mod tests {
 
         let mut handler = SignedPutHandler::new(
             cache_dir.clone(),
-            CompressionHandler::new(1024, false),
+            CompressionHandler::new(false),
             0,
             u64::MAX,
             None,
@@ -21141,7 +21303,6 @@ mod tests {
         }
 
         /// One UploadPart: the client's status and ETag, and the body the stub S3 received.
-        #[allow(clippy::too_many_arguments)]
         async fn upload_part(
             handler: &mut SignedPutHandler,
             cache_key: &str,

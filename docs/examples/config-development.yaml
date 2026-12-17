@@ -14,11 +14,6 @@ server:
 cache:
   cache_dir: "./tmp/cache"
   max_cache_size: 1073741824        # 1 GiB
-  ram_cache_enabled: true
-  # 128 MiB with the default ram_cache_shard_count: 8 clamps to 2 effective
-  # shards to honor the 64 MiB admission ceiling, and logs a warning at
-  # startup. That is expected here; raise to 512 MiB to get all 8 shards.
-  max_ram_cache_size: 134217728     # 128 MiB
 
 logging:
   access_log_dir: "./tmp/logs/access"

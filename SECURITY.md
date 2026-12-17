@@ -5,7 +5,7 @@ security model the software assumes, the risks that model leaves with you, and t
 yourself against this repository.
 
 
-**Applies to release 3.0.8. Last reviewed 2026-12-03.**
+**Applies to release 3.1.0. Last reviewed 2026-12-17.**
 
 Confirm the release you are reading with `grep '^version' Cargo.toml`. If it does not match the release
 named above, this document was written against a different release than the code in front of you.
@@ -298,8 +298,6 @@ are each written once is exposed to none of the others.
   was last modified before the object's write-order file (`.wtok`) was last written
   ([Directory hierarchy](docs/CACHE_INTERNALS.md#directory-hierarchy) says what writes it). The age
   compares the file's modification time, set by the file server, with the proxy's clock.
-- **The RAM cache.** A range copied into the RAM cache is served only while the cache volume's
-  metadata still lists a range covering it, under the same ETag.
 - **Part layouts.** A part's layout is recorded only when the part's ETag matches the cached
   object's, under the key's metadata lock, and is marked as checked. A layout or part entry without
   the mark is discarded when a read by part number first finds it, and each part it named is
@@ -413,10 +411,13 @@ grep -rn 'unsafe impl' src/ --include='*.rs'   # expected: none
 grep -rn 'unsafe fn'   src/ --include='*.rs'   # expected: none
 ```
 
-**Suppressed dead-code warnings.** Each carries a comment explaining why the item is kept.
+**Suppressed dead-code warnings.** Each `#[allow]` or `#[expect]` of `dead_code` gives its reason
+in the attribute. The clippy command above fails on a suppression without a reason
+(`clippy::allow_attributes_without_reason`, set in `Cargo.toml`) and on an `#[expect]` that no
+longer fires.
 
 ```bash
-grep -rn 'allow(dead_code)' src/
+grep -rn -A1 'dead_code' src/ --include='*.rs'   # read each reason
 ```
 
 **The toolchain.** `rust-toolchain.toml` pins the build toolchain so a build here matches the build
@@ -490,7 +491,7 @@ silence on a file is not evidence that the file was reviewed.
 | Path traversal through object keys, bucket names or upload IDs (CWE-22) | Mitigated: every cache path built from a request stays under `cache_dir`. A path read from cached metadata falls under the row above | `parse_cache_key` and `get_sharded_path` in `src/disk_cache.rs`; `mpu_upload_dir` hashes an upload ID before it names a directory | None | Nothing beyond risk 2 |
 | A presigned URL stays usable after it expires, and signatures are not verified (CWE-613, CWE-347) | Accepted: risk 4. An expired SigV4 URL is refused before any cache lookup | `parse_presigned_url` and `PresignedUrlInfo::is_expired` in `src/presigned_url.rs`, called from `HttpProxy::handle_get_head_request` | [`cache.get_ttl` and `cache.head_ttl`](docs/CONFIGURATION.md#time-to-live-ttl-configuration) | Set both to `"0s"` for prefixes read through presigned URLs |
 | Upstream DNS goes to public resolvers by default, over unencrypted DNS, and `/etc/hosts` is ignored (CWE-319) | Disclosed: Upstream DNS under [Deployment hardening](#deployment-hardening) | `upstream_resolver_config` in `src/connection_pool.rs` builds every resolver from `dns_servers` | [`connection_pool.dns_servers`](docs/CONFIGURATION.md#dns-server-configuration) | Point it at resolvers you control that do not resolve S3's hostnames to the proxy |
-| Resource exhaustion by a client that can reach a listener (CWE-400, CWE-770) | Partly mitigated under position 1: the data-plane listeners cap open connections and close a connection that sends no complete request head within a timeout, and a cap per client address is on by default (2,500). The proxy is not hardened against a hostile client that can reach its listeners, and some per-client state that a listener holds is not bounded. It does bound each wait on the origin during an upload, and S3's buffered answer to a write | `ConnectionLimiter` in `src/accept_policy.rs`; the request limit in `HttpProxy::handle_request`; the buffered-byte ledger in `src/inflight_ledger.rs` | [`server.max_connections`, `server.max_connections_per_source_ip` and `server.header_read_timeout`](docs/CONFIGURATION.md#connection-limits), [`server.max_concurrent_requests`](docs/CONFIGURATION.md#max-concurrent-requests) and [`server.max_inflight_buffer_bytes`](docs/CONFIGURATION.md#in-flight-memory-ceiling) | Restrict who can reach the listeners. Set `max_connections_per_source_ip` to `0` where many clients share one address, as behind a load balancer that does not preserve client addresses, and limit connections per client at the load balancer, a firewall or the host ([Listening surface](#listening-surface)). `server.request_timeout` ([`request_timeout` is not enforced](docs/CONFIGURATION.md#request_timeout-is-not-enforced)) and `connection_pool.max_connections_per_ip` ([Configuration methods](docs/CONFIGURATION.md#configuration-methods)) are accepted and have no effect, so neither bounds a client |
+| Resource exhaustion by a client that can reach a listener (CWE-400, CWE-770) | Partly mitigated under position 1: the data-plane listeners cap open connections and close a connection that sends no complete request head within a timeout, and a cap per client address is on by default (2,500). The proxy is not hardened against a hostile client that can reach its listeners, and some per-client state that a listener holds is not bounded. It does bound each wait on the origin during an upload and S3's buffered answer to a write. It bounds a GET's cache writes that outlive their responses at 600, or `server.max_concurrent_requests` if lower, and a PUT's at 1,024 | `ConnectionLimiter` in `src/accept_policy.rs`; the request limit in `HttpProxy::handle_request`; the buffered-byte ledger in `src/inflight_ledger.rs`; the GET-miss commit backlog, sized in `HttpProxy::new` from `GET_MISS_COMMIT_BACKLOG` in `src/disk_cache.rs`; the PUT store bound `MAX_PENDING_CACHE_WRITES` in `src/signed_put_handler.rs` | [`server.max_connections`, `server.max_connections_per_source_ip` and `server.header_read_timeout`](docs/CONFIGURATION.md#connection-limits), [`server.max_concurrent_requests`](docs/CONFIGURATION.md#max-concurrent-requests) and [`server.max_inflight_buffer_bytes`](docs/CONFIGURATION.md#in-flight-memory-ceiling) | Restrict who can reach the listeners. Set `max_connections_per_source_ip` to `0` where many clients share one address, as behind a load balancer that does not preserve client addresses, and limit connections per client at the load balancer, a firewall or the host ([Listening surface](#listening-surface)). `server.request_timeout` ([`request_timeout` is not enforced](docs/CONFIGURATION.md#request_timeout-is-not-enforced)) and `connection_pool.max_connections_per_ip` ([Configuration methods](docs/CONFIGURATION.md#configuration-methods)) are accepted and have no effect, so neither bounds a client |
 | Uploads to the origin have no overall deadline (CWE-400) | Mitigated: each wait on the origin is bounded, and an upload that keeps moving is never cut off | The upstream write path in `src/signed_request_proxy.rs` | [`connection_pool.connection_timeout` and `connection_pool.upstream_write_idle_timeout`](docs/CONFIGURATION.md#upstream-write-timeout) | Nothing beyond the settings |
 | Insecure defaults: no destination policy until an allowlist is set, cached objects served without authorization within the TTL, data-plane listeners on all interfaces (CWE-1188) | By design, with each default stated: the HTTP forwarding paths are unchecked without an allowlist (risk 8), hits within `cache.get_ttl` skip S3 (risk 1), and the data-plane listeners accept on all interfaces ([Listening surface](#listening-surface)) | `src/config.rs` holds the defaults ([Configuration reference](docs/CONFIGURATION.md)) | `server.tls.connect_allowlist`, [`cache.get_ttl`](docs/CONFIGURATION.md#time-to-live-ttl-configuration) | Set the allowlist, set TTLs to `"0s"` where S3 must authorize every read, and restrict who can reach the ports |
 | A request that loops back through the proxy on the HTTP paths (CWE-400) | Detected, with the exceptions in [Request loops](docs/ERROR_HANDLING.md#9-request-loops-via-and-508-loop-detected) | `HttpProxy::loop_rejection` in `src/http_proxy.rs` and `via_loop_detected` in `src/signed_request_proxy.rs` | None | Make sure the names clients send resolve to the origin, not to the proxies |
@@ -661,7 +662,11 @@ gh attestation verify <binary> --repo aws-samples/sample-s3-hybrid-cache   # the
 ```
 
 Tests are run before each release, in two places. The full unit and integration suite runs under
-`cargo test --release`, which you can run yourself and which is the same suite that gates a release.
+`cargo test --release`, which you can run yourself. A release is gated on the same suite, run with
+`cargo nextest run --release` and the repository's `.config/nextest.toml`, plus
+`cargo test --release --doc` for the doctests.
+[Running the suite](docs/DEVELOPER.md#running-the-suite) gives both commands and how to install
+cargo-nextest.
 The maintainers also run an end-to-end suite, which is not included in this repository, against a
 live fleet and real S3, covering the caching, conditional-request, multipart,
 compression, range, and write-cache paths.

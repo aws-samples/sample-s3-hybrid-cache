@@ -154,7 +154,7 @@ fn prop_batched_write_byte_identity() {
         rt.block_on(async {
             let temp_dir = tempfile::TempDir::new().unwrap();
             let cache_manager =
-                DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, batch_size);
+                DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, batch_size);
             cache_manager.initialize().await.unwrap();
 
             let cache_key = "test-bucket/prop-batched-roundtrip";
@@ -277,7 +277,7 @@ fn prop_batched_write_equivalence_to_single_shot() {
             // --- Batched incremental path ---
             let incr_dir = tempfile::TempDir::new().unwrap();
             let incr_cache =
-                DiskCacheManager::new(incr_dir.path().to_path_buf(), true, 1024, false, batch_size);
+                DiskCacheManager::new(incr_dir.path().to_path_buf(), true, false, batch_size);
             incr_cache.initialize().await.unwrap();
 
             let cache_key = "test-bucket/prop-batched-equivalence";
@@ -326,7 +326,7 @@ fn prop_batched_write_equivalence_to_single_shot() {
             // --- Single-shot store_range path ---
             let shot_dir = tempfile::TempDir::new().unwrap();
             let mut shot_cache =
-                DiskCacheManager::new(shot_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+                DiskCacheManager::new(shot_dir.path().to_path_buf(), true, false, 1_048_576);
             shot_cache.initialize().await.unwrap();
 
             if let Err(e) = shot_cache
@@ -367,7 +367,7 @@ fn prop_batched_write_equivalence_to_single_shot() {
                 }
             };
 
-            let handler = CompressionHandler::new(0, true);
+            let handler = CompressionHandler::new(true);
 
             let incr_decompressed = match handler
                 .decompress_with_algorithm(&incr_compressed, CompressionAlgorithm::Lz4)
@@ -464,7 +464,7 @@ fn prop_residual_flush_on_commit() {
         rt.block_on(async {
             let temp_dir = tempfile::TempDir::new().unwrap();
             let cache_manager =
-                DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, batch_size);
+                DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, batch_size);
             cache_manager.initialize().await.unwrap();
 
             let cache_key = "test-bucket/prop-residual-flush";
@@ -608,7 +608,7 @@ async fn test_residual_flush_100k_bytes_64k_batch() {
 
     let temp_dir = tempfile::TempDir::new().unwrap();
     let cache_manager =
-        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, batch_size);
+        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, batch_size);
     cache_manager.initialize().await.unwrap();
 
     // Pseudo-random but deterministic pattern so the round-trip is meaningful.
@@ -699,7 +699,7 @@ async fn test_residual_flush_3mib_plus_1_byte_at_1mib_batch() {
 
     let temp_dir = tempfile::TempDir::new().unwrap();
     let cache_manager =
-        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, batch_size);
+        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, batch_size);
     cache_manager.initialize().await.unwrap();
 
     let input: Vec<u8> = (0..total_len).map(|i| (i as u8).wrapping_mul(31)).collect();

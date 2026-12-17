@@ -56,8 +56,6 @@ const ATTEMPTS: usize = 5;
 fn create_cache_manager(cache_dir: std::path::PathBuf) -> CacheManager {
     CacheManager::new_with_shared_storage(
         cache_dir,
-        false,
-        0,
         1024 * 1024 * 1024,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -81,7 +79,6 @@ fn create_cache_manager(cache_dir: std::path::PathBuf) -> CacheManager {
         1_048_576,
         false,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     )
 }

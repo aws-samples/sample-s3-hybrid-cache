@@ -41,14 +41,13 @@ pub const DEFAULT_MAX_RULES: usize = 1024;
 /// Spec: page-aligned-range-cache Requirement 1.4.
 const DEFAULT_PAGE_SIZE: u64 = 16 * 1024 * 1024;
 
-/// Largest Page a resolved setting may carry: the fixed 64 MiB RAM admission
-/// ceiling. [`CacheRules::validate`] rejects a larger explicit `page_size` on a
+/// Largest Page a resolved setting may carry: 64 MiB. [`CacheRules::validate`] rejects a larger explicit `page_size` on a
 /// rule that enables `page_widening`, but a `page_size` set on a *different*
 /// matching rule (one that leaves `page_widening` unset) is inherited at
 /// resolution and was never checked. Resolution therefore clamps to this value,
 /// and validation WARNs about such rules, so one widened request never holds
 /// more than one bounded Page in memory (spec buffered-serve-memory-bound R1.3).
-const MAX_PAGE_SIZE: u64 = crate::ram_cache::RAM_CACHE_ADMISSION_CEILING as u64;
+const MAX_PAGE_SIZE: u64 = 64 * 1024 * 1024;
 
 /// Default TTFB threshold after which a hedge is issued: 250ms.
 /// Used when a rule enables `hedging_enabled` without specifying
@@ -205,8 +204,11 @@ pub struct CacheRule {
     pub write_cache_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compression_enabled: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ram_cache_eligible: Option<bool>,
+    /// Removed with the RAM range cache. Accepted with any value and ignored, so a rules
+    /// file that sets it still loads and its other fields still apply;
+    /// [`warn_on_removed_rule_keys`] logs one warning naming it.
+    #[serde(default, skip_serializing)]
+    pub ram_cache_eligible: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evaluate_conditions_from_cache: Option<bool>,
 
@@ -251,6 +253,33 @@ pub struct CacheRule {
     pub hedge_max_per_request: Option<usize>,
 }
 
+/// Set once this process has warned about a removed key in `cache_rules.json`. The file is
+/// re-read every `bucket_settings_staleness_threshold`, so without it the warning would repeat
+/// on every reload.
+static REMOVED_RULE_KEY_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Warn, once per `warned` flag, that a loaded rules file sets the removed `ram_cache_eligible`.
+/// The key is ignored and the rule's other fields apply. Returns whether it warned.
+pub(crate) fn warn_on_removed_rule_keys(rules: &CacheRules, warned: &AtomicBool) -> bool {
+    let carrying: Vec<usize> = rules
+        .rules
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.ram_cache_eligible.is_some())
+        .map(|(i, _)| i)
+        .collect();
+    if carrying.is_empty() || warned.swap(true, Ordering::Relaxed) {
+        return false;
+    }
+    warn!(
+        "cache_rules.json sets the removed key 'ram_cache_eligible' (rules {:?}); it is ignored \
+         and the rules' other fields apply. {} Delete the key to silence this warning.",
+        carrying,
+        crate::config::REMOVED_RAM_RANGE_DETAIL
+    );
+    true
+}
+
 /// The on-disk `cache_rules.json` shape.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct CacheRules {
@@ -293,8 +322,8 @@ impl CacheRules {
         }
 
         // A rule that enables page_widening must carry a page_size within
-        // (0, RAM_CACHE_ADMISSION_CEILING] — a Page can never exceed the fixed
-        // 64 MiB RAM admission ceiling (Requirement 7.9). A rule that leaves
+        // (0, MAX_PAGE_SIZE] — a Page can never exceed 64 MiB, so one widened
+        // request never holds more than one bounded Page in memory (Requirement 7.9). A rule that leaves
         // page_size unset falls back to DEFAULT_PAGE_SIZE at resolution time
         // and is always valid; only an explicit out-of-range value is rejected
         // here.
@@ -306,12 +335,10 @@ impl CacheRules {
                             "rules[{}]: page_size must be greater than 0 when page_widening is enabled",
                             i
                         ));
-                    } else if page_size > crate::ram_cache::RAM_CACHE_ADMISSION_CEILING as u64 {
+                    } else if page_size > MAX_PAGE_SIZE {
                         errors.push(format!(
                             "rules[{}]: page_size {} exceeds the maximum of {} bytes (64 MiB)",
-                            i,
-                            page_size,
-                            crate::ram_cache::RAM_CACHE_ADMISSION_CEILING
+                            i, page_size, MAX_PAGE_SIZE
                         ));
                     }
                 }
@@ -379,7 +406,6 @@ pub struct ResolvedSettings {
     /// explicit rule value is honored verbatim (bypassing the denylist in
     /// either direction); a fallthrough value is combined with the denylist.
     pub compression_from_rule: bool,
-    pub ram_cache_eligible: bool,
     pub evaluate_conditions_from_cache: bool,
     /// Whether page-aligned range caching (widening) is enabled for this key.
     /// Off unless an explicit rule sets `page_widening: true` (first-match-per-field).
@@ -417,8 +443,8 @@ pub enum SettingsSource {
 impl Default for ResolvedSettings {
     /// Permissive defaults used as a neutral fallback (and by tests that drive
     /// the request-path entry points directly). Mirrors a no-rules resolution
-    /// against typical global defaults: caching enabled, compression off, RAM
-    /// eligible, 1h TTLs, `source = Global`. Production resolves settings once
+    /// against typical global defaults: caching enabled, compression off, 1h
+    /// TTLs, `source = Global`. Production resolves settings once
     /// per request via [`crate::cache::CacheManager::resolve_settings`] and
     /// threads that value in; it never relies on this default.
     fn default() -> Self {
@@ -430,7 +456,6 @@ impl Default for ResolvedSettings {
             write_cache_enabled: true,
             compression_enabled: false,
             compression_from_rule: false,
-            ram_cache_eligible: true,
             evaluate_conditions_from_cache: true,
             page_widening: false,
             page_size: DEFAULT_PAGE_SIZE,
@@ -450,7 +475,6 @@ pub struct GlobalDefaults {
     pub read_cache_enabled: bool,
     pub write_cache_enabled: bool,
     pub compression_enabled: bool,
-    pub ram_cache_enabled: bool,
     pub evaluate_conditions_from_cache: bool,
     /// The `connection_pool.upstream_first_byte_timeout` value, threaded here
     /// so `CacheRules::validate` can enforce Req 9.2 (hedge_trigger_after <
@@ -531,8 +555,6 @@ impl RuleSet {
         let compression_enabled_from_rule = first(&|r| r.compression_enabled);
         let compression_from_rule = compression_enabled_from_rule.is_some();
         let compression_enabled = compression_enabled_from_rule.unwrap_or(g.compression_enabled);
-        let mut ram_cache_eligible =
-            first(&|r| r.ram_cache_eligible).unwrap_or(g.ram_cache_enabled);
         let evaluate_conditions_from_cache = first(&|r| r.evaluate_conditions_from_cache)
             .unwrap_or(g.evaluate_conditions_from_cache);
         // page_widening is off by default — never enabled globally, only via
@@ -561,16 +583,6 @@ impl RuleSet {
         // slow request as suppressed. So 0 means hedging off.
         let hedging_enabled = hedging_enabled && hedge_max_per_request > 0;
 
-        // Post-resolution invariants (unchanged from prior behaviour):
-        // - Zero get_ttl → RAM range cache ineligible (RAM cache bypasses revalidation)
-        // - Read cache disabled → RAM range cache ineligible
-        if get_ttl == Duration::ZERO {
-            ram_cache_eligible = false;
-        }
-        if !read_cache_enabled {
-            ram_cache_eligible = false;
-        }
-
         ResolvedSettings {
             get_ttl,
             head_ttl,
@@ -579,7 +591,6 @@ impl RuleSet {
             write_cache_enabled,
             compression_enabled,
             compression_from_rule,
-            ram_cache_eligible,
             evaluate_conditions_from_cache,
             page_widening,
             page_size,
@@ -589,6 +600,90 @@ impl RuleSet {
             source,
         }
     }
+}
+
+/// The `page_size` a rule gives a key it widens: its own `page_size`, clamped as resolution
+/// clamps it, or [`DEFAULT_PAGE_SIZE`] for a rule that enables `page_widening` and sets none.
+/// `None` for a rule that sets neither.
+fn rule_page_size(rule: &CacheRule) -> Option<u64> {
+    match (rule.page_size, rule.page_widening) {
+        (Some(0), _) => Some(DEFAULT_PAGE_SIZE),
+        (Some(page_size), _) => Some(page_size.min(MAX_PAGE_SIZE)),
+        (None, Some(true)) => Some(DEFAULT_PAGE_SIZE),
+        (None, _) => None,
+    }
+}
+
+/// One rule whose `page_size` exceeds the ceiling: its index, pattern and effective
+/// `page_size`, and the ceiling it was compared with.
+type PageSizeMisfit = (usize, String, u64, u64);
+
+/// Log one WARN for each rule whose `page_size` exceeds a non-zero
+/// `server.max_inflight_buffer_bytes`, naming the rule, its pattern, the bucket the pattern
+/// names (`*` when it names none) and both values. A widened read reserves its Page against the
+/// ceiling before it is fetched, and one the ceiling refuses is served unwidened, so a key whose
+/// Page is larger than the ceiling is never widened. Returns the number of WARNs logged.
+///
+/// `warned` holds the misfit rules of the rule set last put in effect: a valid load, a missing
+/// rules file (no rules) or a fallback to an earlier set. A load whose misfit rules are the same
+/// logs nothing, so a rules file reloaded every staleness interval warns once, at the first
+/// load, and again only when a rule becomes or stops being a misfit, or a misfit rule's pattern
+/// or `page_size` changes. The lock is held for the comparison only, never across an `.await`.
+pub(crate) fn warn_on_page_size_over_inflight_ceiling(
+    rules: &[CacheRule],
+    ceiling_bytes: u64,
+    warned: &std::sync::Mutex<Option<Vec<PageSizeMisfit>>>,
+) -> usize {
+    let misfits: Vec<(usize, &CacheRule, u64)> = if ceiling_bytes == 0 {
+        Vec::new()
+    } else {
+        rules
+            .iter()
+            .enumerate()
+            .filter_map(|(i, rule)| {
+                rule_page_size(rule)
+                    .filter(|&page_size| page_size > ceiling_bytes)
+                    .map(|page_size| (i, rule, page_size))
+            })
+            .collect()
+    };
+    let key: Vec<PageSizeMisfit> = misfits
+        .iter()
+        .map(|&(i, rule, page_size)| (i, rule.pattern.clone(), page_size, ceiling_bytes))
+        .collect();
+    {
+        let mut last = warned.lock().unwrap_or_else(|p| p.into_inner());
+        if last.as_ref() == Some(&key) {
+            return 0;
+        }
+        *last = Some(key);
+    }
+    let mut warned = 0;
+    for (i, rule, page_size) in misfits {
+        let first_segment = rule
+            .pattern
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap_or("");
+        let bucket =
+            if first_segment.is_empty() || first_segment.contains(['*', '?', '[', ']', '{', '}']) {
+                "*"
+            } else {
+                first_segment
+            };
+        warn!(
+            rule = i,
+            pattern = %rule.pattern,
+            bucket = %bucket,
+            page_size,
+            max_inflight_buffer_bytes = ceiling_bytes,
+            "cache rule's page_size exceeds server.max_inflight_buffer_bytes, so a read it would \
+             widen is served unwidened; raise the ceiling or lower the page_size"
+        );
+        warned += 1;
+    }
+    warned
 }
 
 /// Cached rule set with load timestamp and last-known-good fallback.
@@ -660,6 +755,12 @@ pub struct BucketSettingsManager {
     rules_loaded: AtomicUsize,
     /// Unix timestamp (seconds) of the last successful load.
     last_load_unix: AtomicU64,
+    /// `server.max_inflight_buffer_bytes`, which each load compares every rule's `page_size`
+    /// with ([`warn_on_page_size_over_inflight_ceiling`]). `0`, the default, warns about none.
+    inflight_ceiling_bytes: AtomicU64,
+    /// The misfit rules of the rule set in effect, as the last page_size WARNs named them;
+    /// `None` before the first load.
+    page_size_misfits_warned: std::sync::Mutex<Option<Vec<PageSizeMisfit>>>,
 }
 
 impl BucketSettingsManager {
@@ -682,7 +783,16 @@ impl BucketSettingsManager {
             on_fallback: AtomicBool::new(false),
             rules_loaded: AtomicUsize::new(0),
             last_load_unix: AtomicU64::new(0),
+            inflight_ceiling_bytes: AtomicU64::new(0),
+            page_size_misfits_warned: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Set the in-flight ceiling each rule load compares every rule's `page_size` with.
+    /// `HttpProxy::new` sets it to `server.max_inflight_buffer_bytes` before any request.
+    pub fn set_inflight_ceiling_bytes(&self, ceiling_bytes: u64) {
+        self.inflight_ceiling_bytes
+            .store(ceiling_bytes, Ordering::Relaxed);
     }
 
     /// Extract bucket name from a cache key or request path.
@@ -864,6 +974,7 @@ impl BucketSettingsManager {
         match read {
             Ok(contents) => match serde_json::from_str::<CacheRules>(&contents) {
                 Ok(parsed) => {
+                    warn_on_removed_rule_keys(&parsed, &REMOVED_RULE_KEY_WARNED);
                     let errors = parsed.validate(
                         self.max_rules,
                         self.global_config.upstream_first_byte_timeout,
@@ -874,6 +985,11 @@ impl BucketSettingsManager {
                                 info!(
                                     rule_count = parsed.rules.len(),
                                     "Cache rules loaded from disk"
+                                );
+                                warn_on_page_size_over_inflight_ceiling(
+                                    &parsed.rules,
+                                    self.inflight_ceiling_bytes.load(Ordering::Relaxed),
+                                    &self.page_size_misfits_warned,
                                 );
                                 self.store_valid(ruleset, parsed.rules).await;
                             }
@@ -893,7 +1009,13 @@ impl BucketSettingsManager {
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // No rules file → empty rule set (global defaults for every key).
+                // No rules file → empty rule set (global defaults for every key). No rule is a
+                // misfit now, so a restored file's misfit rules are named again.
+                warn_on_page_size_over_inflight_ceiling(
+                    &[],
+                    self.inflight_ceiling_bytes.load(Ordering::Relaxed),
+                    &self.page_size_misfits_warned,
+                );
                 self.store_valid(RuleSet::empty(), Vec::new()).await;
             }
             Err(e) => {
@@ -949,6 +1071,13 @@ impl BucketSettingsManager {
             },
             None => (RuleSet::empty(), Vec::new(), None),
         };
+        // The WARNs describe the rules in effect: a fallback that brings back an earlier rule
+        // set, after the file was deleted, names its misfit rules again.
+        warn_on_page_size_over_inflight_ceiling(
+            &rules,
+            self.inflight_ceiling_bytes.load(Ordering::Relaxed),
+            &self.page_size_misfits_warned,
+        );
         *cache = Some(CachedRules {
             ruleset,
             loaded_at: Instant::now(),
@@ -1034,7 +1163,6 @@ mod tests {
             read_cache_enabled: true,
             write_cache_enabled: true,
             compression_enabled: true,
-            ram_cache_enabled: true,
             evaluate_conditions_from_cache: true,
             upstream_first_byte_timeout: Duration::from_secs(5),
         }
@@ -1168,7 +1296,6 @@ mod tests {
         assert!(r.read_cache_enabled);
         assert!(r.write_cache_enabled);
         assert!(r.compression_enabled);
-        assert!(r.ram_cache_eligible);
         assert!(matches!(r.source, SettingsSource::Global));
     }
 
@@ -1290,32 +1417,48 @@ mod tests {
         assert!(r.compression_from_rule);
     }
 
+    /// A rules file that still sets the removed `ram_cache_eligible` loads, and the other
+    /// fields of the rule that sets it, and of the rules beside it, still apply. A document
+    /// that failed to parse would drop the `get_ttl: "0s"` rule and serve those keys under the
+    /// global `get_ttl`, without revalidating.
     #[tokio::test]
-    async fn resolve_zero_ttl_forces_ram_ineligible() {
+    async fn a_rules_file_setting_the_removed_ram_cache_eligible_still_applies_its_rules() {
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(
-            tmp.path().join("cache_rules.json"),
-            r#"{"rules": [{"pattern": "**", "get_ttl": "0s", "ram_cache_eligible": true}]}"#,
-        )
-        .unwrap();
+        let body = r#"{"rules": [
+            {"pattern": "b/zero/**", "get_ttl": "0s", "ram_cache_eligible": true},
+            {"pattern": "b/closed/**", "ram_cache_eligible": false, "read_cache_enabled": false},
+            {"pattern": "b/odd/**", "ram_cache_eligible": "yes", "head_ttl": "7s"}
+        ]}"#;
+        std::fs::write(tmp.path().join("cache_rules.json"), body).unwrap();
         let mgr = test_manager(tmp.path());
-        let r = mgr.resolve("b/key").await;
-        assert_eq!(r.get_ttl, Duration::ZERO);
-        assert!(!r.ram_cache_eligible);
-    }
-
-    #[tokio::test]
-    async fn resolve_read_disabled_forces_ram_ineligible() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(
-            tmp.path().join("cache_rules.json"),
-            r#"{"rules": [{"pattern": "**", "read_cache_enabled": false, "ram_cache_eligible": true}]}"#,
-        )
-        .unwrap();
-        let mgr = test_manager(tmp.path());
-        let r = mgr.resolve("b/key").await;
-        assert!(!r.read_cache_enabled);
-        assert!(!r.ram_cache_eligible);
+        let zero = mgr.resolve("b/zero/key").await;
+        assert_eq!(
+            zero.get_ttl,
+            Duration::ZERO,
+            "the get_ttl: 0s rule beside ram_cache_eligible must apply; got {:?} from {:?}",
+            zero.get_ttl,
+            zero.source
+        );
+        assert!(matches!(zero.source, SettingsSource::Rule(0, _)));
+        assert!(!mgr.resolve("b/closed/key").await.read_cache_enabled);
+        assert_eq!(
+            mgr.resolve("b/odd/key").await.head_ttl,
+            Duration::from_secs(7)
+        );
+        let parsed: CacheRules = serde_json::from_str(body).unwrap();
+        let warned = AtomicBool::new(false);
+        let captured = crate::config::tests::capture_warnings(|| {
+            assert!(warn_on_removed_rule_keys(&parsed, &warned));
+        });
+        assert_eq!(
+            captured.matches("ram_cache_eligible").count(),
+            1,
+            "one warning naming the key: {captured:?}"
+        );
+        let again = crate::config::tests::capture_warnings(|| {
+            assert!(!warn_on_removed_rule_keys(&parsed, &warned));
+        });
+        assert!(again.is_empty(), "a reload does not warn again: {again:?}");
     }
 
     // ---- reload / resilience (Requirement 4) ----
@@ -2082,6 +2225,255 @@ mod tests {
         assert_eq!(health.reload_failures_total, 1);
         assert!(!health.on_fallback);
         assert_eq!(health.rules_loaded, 2);
+    }
+
+    // ---- the rule-load WARN for a page_size over server.max_inflight_buffer_bytes ----
+
+    /// WARN-level output on this thread while the guard lives.
+    #[derive(Clone)]
+    struct WarnBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for WarnBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl WarnBuffer {
+        fn capture() -> (tracing::subscriber::DefaultGuard, WarnBuffer) {
+            let buf = WarnBuffer(Arc::new(std::sync::Mutex::new(Vec::new())));
+            let writer = buf.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(move || writer.clone())
+                .finish();
+            (tracing::subscriber::set_default(subscriber), buf)
+        }
+        /// The WARN lines about a page_size over the ceiling.
+        fn page_size_lines(&self) -> Vec<String> {
+            String::from_utf8(self.0.lock().unwrap().clone())
+                .unwrap()
+                .lines()
+                .filter(|l| l.contains("page_size exceeds server.max_inflight_buffer_bytes"))
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    const PAGE_SIZE_RULES: &str = r#"{"rules": [
+        {"pattern": "bkt/a/**", "page_widening": true, "page_size": 16777216},
+        {"pattern": "bkt/b/**", "page_widening": true, "page_size": 4194304},
+        {"pattern": "**", "page_widening": true}
+    ]}"#;
+
+    /// The first load of the rules logs one WARN for each rule whose `page_size` exceeds the
+    /// ceiling, naming the rule, its pattern, its bucket and both values, and none for a rule
+    /// whose `page_size` fits. Rule 2 sets no `page_size`, so its Page is the 16 MiB default.
+    /// Later loads of the same rules log nothing; a load that changes a misfit rule logs the
+    /// WARNs again, once per misfit rule.
+    ///
+    /// # RED SIDE
+    ///
+    /// With the `warn_on_page_size_over_inflight_ceiling` call in `apply_read` removed, no line
+    /// is logged. With the comparison against `page_size_misfits_warned` removed, every load
+    /// logs the WARNs again, so two loads log four.
+    #[tokio::test]
+    async fn a_page_size_over_the_inflight_ceiling_warns_once_per_rule_until_the_misfits_change() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("cache_rules.json"), PAGE_SIZE_RULES).unwrap();
+        let mgr = test_manager_always_reload(dir.path());
+        mgr.set_inflight_ceiling_bytes(8 * 1024 * 1024);
+        let (_guard, buf) = WarnBuffer::capture();
+        let _ = mgr.resolve("bkt/a/k").await;
+        assert_eq!(mgr.rules_health().reloads_total, 1, "fixture: one load");
+        let lines = buf.page_size_lines();
+        assert_eq!(
+            lines.len(),
+            2,
+            "after one load, one WARN per rule over the ceiling: {lines:?}"
+        );
+        assert!(
+            lines[0].contains("rule=0")
+                && lines[0].contains("pattern=bkt/a/**")
+                && lines[0].contains("bucket=bkt")
+                && lines[0].contains("page_size=16777216")
+                && lines[0].contains("max_inflight_buffer_bytes=8388608"),
+            "rule 0's WARN names the rule, its pattern, its bucket and both values: {}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("rule=2")
+                && lines[1].contains("pattern=**")
+                && lines[1].contains("bucket=*")
+                && lines[1].contains("page_size=16777216"),
+            "rule 2's WARN names the default page_size and no bucket: {}",
+            lines[1]
+        );
+        resolve_until_health(&mgr, |h| h.reloads_total >= 2).await;
+        let loads = mgr.rules_health().reloads_total;
+        assert!(
+            loads >= 2,
+            "fixture: a second load within the bound, read {loads}"
+        );
+        let lines = buf.page_size_lines();
+        assert_eq!(
+            lines.len(),
+            2,
+            "{loads} loads of the same rules log the two WARNs once: {lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.contains("pattern=bkt/b/**")),
+            "the 4 MiB rule fits the ceiling and is never named: {lines:?}"
+        );
+        // Rule 0's page_size changes; rule 2 is unchanged and is a misfit still.
+        std::fs::write(
+            dir.path().join("cache_rules.json"),
+            PAGE_SIZE_RULES.replace("16777216", "33554432"),
+        )
+        .unwrap();
+        resolve_until_health(&mgr, |h| h.reloads_total > loads).await;
+        assert!(
+            mgr.rules_health().reloads_total > loads,
+            "fixture: a load of the changed rules within the bound"
+        );
+        let lines = buf.page_size_lines();
+        assert_eq!(
+            lines.len(),
+            4,
+            "a changed misfit rule logs the WARNs again, once per misfit rule: {lines:?}"
+        );
+        assert!(
+            lines[2].contains("rule=0") && lines[2].contains("page_size=33554432"),
+            "the changed rule's WARN names its new page_size: {}",
+            lines[2]
+        );
+        assert!(
+            lines[3].contains("rule=2"),
+            "the unchanged misfit rule is named again: {}",
+            lines[3]
+        );
+    }
+
+    /// The WARNs describe the rules in effect. Deleting the rules file puts no rule in effect,
+    /// so restoring the same file names its misfit rules again; a broken file keeps the running
+    /// rules and logs nothing new; and a fallback that brings back an earlier rule set after a
+    /// deletion names its misfit rules again.
+    ///
+    /// # RED SIDE
+    ///
+    /// With the call in `apply_read`'s missing-file arm removed, restoring the deleted file logs
+    /// nothing (2 WARNs, not 4). With the call in `use_fallback` removed, the fallback that
+    /// brings back the misfit rules after a deletion logs nothing (4, not 6).
+    #[tokio::test]
+    async fn the_page_size_warn_follows_the_rules_in_effect_across_a_deletion_and_a_fallback() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("cache_rules.json");
+        std::fs::write(&path, PAGE_SIZE_RULES).unwrap();
+        let mgr = test_manager_always_reload(dir.path());
+        mgr.set_inflight_ceiling_bytes(8 * 1024 * 1024);
+        let (_guard, buf) = WarnBuffer::capture();
+        let _ = mgr.resolve("bkt/a/k").await;
+        assert_eq!(
+            buf.page_size_lines().len(),
+            2,
+            "fixture: the first load names the two misfit rules"
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        resolve_until_health(&mgr, |h| h.rules_loaded == 0).await;
+        assert_eq!(
+            mgr.rules_health().rules_loaded,
+            0,
+            "fixture: the deletion was loaded"
+        );
+        assert_eq!(
+            buf.page_size_lines().len(),
+            2,
+            "a load with no rules file logs no WARN"
+        );
+        std::fs::write(&path, PAGE_SIZE_RULES).unwrap();
+        resolve_until_health(&mgr, |h| h.rules_loaded == 3).await;
+        assert_eq!(
+            mgr.rules_health().rules_loaded,
+            3,
+            "fixture: the restored file was loaded"
+        );
+        let lines = buf.page_size_lines();
+        assert_eq!(
+            lines.len(),
+            4,
+            "restoring the deleted file names its misfit rules again: {lines:?}"
+        );
+
+        // A broken file keeps the running rules, whose misfit rules were named.
+        let failures = mgr.rules_health().reload_failures_total;
+        std::fs::write(&path, "{ not json").unwrap();
+        resolve_until_health(&mgr, |h| h.reload_failures_total > failures).await;
+        assert!(
+            mgr.rules_health().reload_failures_total > failures,
+            "fixture: the broken file was loaded"
+        );
+        assert_eq!(
+            buf.page_size_lines().len(),
+            4,
+            "a fallback to the running rules logs nothing new"
+        );
+
+        // Deleted, then broken: the fallback brings back the earlier rules.
+        std::fs::remove_file(&path).unwrap();
+        resolve_until_health(&mgr, |h| h.rules_loaded == 0).await;
+        assert_eq!(
+            mgr.rules_health().rules_loaded,
+            0,
+            "fixture: the second deletion was loaded"
+        );
+        let failures = mgr.rules_health().reload_failures_total;
+        std::fs::write(&path, "{ not json").unwrap();
+        resolve_until_health(&mgr, |h| h.reload_failures_total > failures).await;
+        assert_eq!(
+            mgr.resolve("bkt/b/k").await.page_size,
+            4194304,
+            "fixture: the fallback brought back the earlier rules (rule 1's page_size)"
+        );
+        let lines = buf.page_size_lines();
+        assert_eq!(
+            lines.len(),
+            6,
+            "a fallback that brings back misfit rules names them again: {lines:?}"
+        );
+    }
+
+    /// No WARN when every `page_size` fits the ceiling, or when the ceiling is 0 (disabled).
+    #[tokio::test]
+    async fn no_page_size_warn_when_it_fits_or_the_ceiling_is_zero() {
+        for (ceiling, what) in [(0u64, "ceiling 0"), (64 * 1024 * 1024, "64 MiB ceiling")] {
+            let dir = tempfile::TempDir::new().unwrap();
+            std::fs::write(dir.path().join("cache_rules.json"), PAGE_SIZE_RULES).unwrap();
+            let mgr = test_manager(dir.path());
+            mgr.set_inflight_ceiling_bytes(ceiling);
+            let (_guard, buf) = WarnBuffer::capture();
+            let _ = mgr.resolve("bkt/a/k").await;
+            assert_eq!(
+                mgr.rules_health().reloads_total,
+                1,
+                "fixture: {what}: one load"
+            );
+            assert_eq!(buf.page_size_lines(), Vec::<String>::new(), "{what}");
+        }
+        // Never set: the manager's own default is 0.
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("cache_rules.json"), PAGE_SIZE_RULES).unwrap();
+        let mgr = test_manager(dir.path());
+        let (_guard, buf) = WarnBuffer::capture();
+        let _ = mgr.resolve("bkt/a/k").await;
+        assert_eq!(
+            buf.page_size_lines(),
+            Vec::<String>::new(),
+            "ceiling never set"
+        );
     }
 }
 

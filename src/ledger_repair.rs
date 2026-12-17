@@ -2166,7 +2166,6 @@ async fn classify_meta(
 /// serial append phase sorts back into tree order explicitly.
 ///
 /// Spec: cache-eviction-at-scale § 16.6.13 (T4, T5, T6).
-#[allow(clippy::too_many_arguments)]
 async fn sweep_shard_recorded(
     cache_dir: &Path,
     shard: &Shard,
@@ -2976,6 +2975,10 @@ struct RepairClaim {
     lease_secs: u64,
 }
 
+/// The path of `shard`'s repair claim, for the `st_size` fold's reap.
+pub(crate) fn repair_claim_path(cache_dir: &Path, shard: &Shard) -> PathBuf {
+    RepairClaim::path(cache_dir, shard)
+}
 impl RepairClaim {
     fn path(cache_dir: &Path, shard: &Shard) -> PathBuf {
         repair_claims_dir(cache_dir)

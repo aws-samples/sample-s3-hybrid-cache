@@ -136,7 +136,7 @@ async fn seed() -> Fixture {
     let dir = TempDir::new().expect("tempdir");
     let cache_dir = dir.path().to_path_buf();
 
-    let mut manager = DiskCacheManager::new(cache_dir.clone(), false, 1024, false, 1_048_576);
+    let mut manager = DiskCacheManager::new(cache_dir.clone(), false, false, 1_048_576);
     manager.initialize().await.expect("disk cache init");
 
     let journal_manager = Arc::new(s3_proxy::journal_manager::JournalManager::new(

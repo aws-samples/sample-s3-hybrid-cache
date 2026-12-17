@@ -19,6 +19,7 @@
 //!
 //! Spec: write-cache-last-modified. Requirements: 9.3
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::collections::HashMap;

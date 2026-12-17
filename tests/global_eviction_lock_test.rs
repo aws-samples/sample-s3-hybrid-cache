@@ -8,7 +8,7 @@ mod helper_methods_tests {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let cache_dir = temp_dir.path().to_path_buf();
 
-        let _ = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let _ = CacheManager::new_with_defaults(cache_dir.clone());
 
         // Verify the expected lock file path structure
         let locks_dir = cache_dir.join("locks");
@@ -25,7 +25,7 @@ mod helper_methods_tests {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let cache_dir = temp_dir.path().to_path_buf();
 
-        let _ = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let _ = CacheManager::new_with_defaults(cache_dir.clone());
 
         // We can't directly test the private method, but we can verify the format
         // by checking that hostname and PID are available
@@ -66,7 +66,7 @@ mod helper_methods_tests {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let cache_dir = temp_dir.path().to_path_buf();
 
-        let _ = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let _ = CacheManager::new_with_defaults(cache_dir.clone());
 
         // The default timeout should be 300 seconds (5 minutes)
         // We can't directly test the private method, but we verify the constant
@@ -84,7 +84,7 @@ mod helper_methods_tests {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let cache_dir = temp_dir.path().to_path_buf();
 
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         // Before initialization, locks directory should not exist
         let locks_dir = cache_dir.join("locks");
@@ -124,7 +124,7 @@ mod helper_methods_tests {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let cache_dir = temp_dir.path().to_path_buf();
 
-        let _ = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let _ = CacheManager::new_with_defaults(cache_dir.clone());
 
         // Get current process ID
         let current_pid = std::process::id();
@@ -164,7 +164,7 @@ mod lock_acquisition_tests {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let cache_dir = temp_dir.path().to_path_buf();
 
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         // Try to acquire lock - should succeed since no lock exists
         let acquired = cache_manager
@@ -200,7 +200,7 @@ mod lock_acquisition_tests {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let cache_dir = temp_dir.path().to_path_buf();
 
-        let cache_manager1 = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager1 = CacheManager::new_with_defaults(cache_dir.clone());
 
         // First instance acquires lock
         let acquired1 = cache_manager1
@@ -210,7 +210,7 @@ mod lock_acquisition_tests {
         assert!(acquired1, "First instance should acquire lock");
 
         // Create second cache manager (simulating another instance)
-        let cache_manager2 = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager2 = CacheManager::new_with_defaults(cache_dir.clone());
 
         // Second instance tries to acquire lock - should fail
         let acquired2 = cache_manager2
@@ -229,7 +229,7 @@ mod lock_acquisition_tests {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let cache_dir = temp_dir.path().to_path_buf();
 
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         // Create a stale lock file manually
         let lock_file_path = cache_dir.join("locks").join("global_eviction.lock");
@@ -273,7 +273,7 @@ mod lock_acquisition_tests {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let cache_dir = temp_dir.path().to_path_buf();
 
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         // Create a corrupted lock file manually
         let lock_file_path = cache_dir.join("locks").join("global_eviction.lock");
@@ -308,7 +308,7 @@ mod lock_acquisition_tests {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let cache_dir = temp_dir.path().to_path_buf();
 
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         // Acquire lock
         let acquired = cache_manager
@@ -334,7 +334,7 @@ mod lock_acquisition_tests {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let cache_dir = temp_dir.path().to_path_buf();
 
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         // Acquire lock
         let acquired = cache_manager
@@ -371,7 +371,7 @@ mod lock_acquisition_tests {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let cache_dir = temp_dir.path().to_path_buf();
 
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         // First acquisition should succeed
         let acquired1 = cache_manager
@@ -412,7 +412,7 @@ mod lock_release_tests {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let cache_dir = temp_dir.path().to_path_buf();
 
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         // Acquire lock
         let acquired = cache_manager
@@ -451,7 +451,7 @@ mod lock_release_tests {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let cache_dir = temp_dir.path().to_path_buf();
 
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         // Try to release lock when no lock exists - should not panic
         cache_manager
@@ -465,7 +465,7 @@ mod lock_release_tests {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let cache_dir = temp_dir.path().to_path_buf();
 
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         // Manually create a lock file with a different instance ID
         let lock_file_path = cache_dir.join("locks").join("global_eviction.lock");
@@ -504,7 +504,7 @@ mod lock_release_tests {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let cache_dir = temp_dir.path().to_path_buf();
 
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         // Create a corrupted lock file
         let lock_file_path = cache_dir.join("locks").join("global_eviction.lock");
@@ -536,7 +536,7 @@ mod lock_release_tests {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let cache_dir = temp_dir.path().to_path_buf();
 
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         // First acquisition
         let acquired1 = cache_manager
@@ -581,7 +581,7 @@ mod lock_release_tests {
         let cache_dir = temp_dir.path().to_path_buf();
 
         // First instance
-        let cache_manager1 = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager1 = CacheManager::new_with_defaults(cache_dir.clone());
 
         // First instance acquires lock
         let acquired1 = cache_manager1
@@ -591,7 +591,7 @@ mod lock_release_tests {
         assert!(acquired1, "First instance should acquire lock");
 
         // Second instance
-        let cache_manager2 = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager2 = CacheManager::new_with_defaults(cache_dir.clone());
 
         // Second instance cannot acquire lock
         let acquired2 = cache_manager2
@@ -633,7 +633,7 @@ mod eviction_integration_tests {
         let cache_dir = temp_dir.path().to_path_buf();
 
         // Create cache manager
-        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
         // Verify lock doesn't exist initially
         let lock_path = cache_manager.get_global_eviction_lock_path();
@@ -673,7 +673,7 @@ mod eviction_integration_tests {
         let cache_dir = temp_dir.path().to_path_buf();
 
         // First instance
-        let cache_manager1 = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager1 = CacheManager::new_with_defaults(cache_dir.clone());
 
         // First instance acquires lock
         let acquired = cache_manager1
@@ -683,7 +683,7 @@ mod eviction_integration_tests {
         assert!(acquired, "First instance should acquire lock");
 
         // Second instance
-        let cache_manager2 = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+        let cache_manager2 = CacheManager::new_with_defaults(cache_dir.clone());
 
         // Second instance tries to acquire lock - should fail because lock is held
         let acquired2 = cache_manager2

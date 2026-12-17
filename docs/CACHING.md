@@ -3,7 +3,7 @@
 This page explains what Hybrid Cache for Amazon S3 caches, for operators deciding how to configure
 it. It covers which requests the proxy caches and which it forwards uncached, how cache rules
 change that per key, how writes invalidate cached copies, and the limits that apply. The proxy holds no AWS credentials and never sends S3 a
-request of its own. It forwards client requests and caches the responses, on disk and in RAM.
+request of its own. It forwards client requests and caches the responses on disk, with object metadata also held in RAM.
 
 | Page | Covers |
 |---|---|
@@ -51,7 +51,6 @@ translate them into `cache_rules.json`.
 Controls whether GET responses for the keys a rule matches are cached. When `false`:
 
 - GET response data is not written to the disk cache.
-- Range data is not promoted to the RAM cache.
 - Metadata is not stored in the RAM metadata cache.
 - Requests are forwarded to S3 and streamed to the client.
 - PUTs are still write-cached unless `write_cache_enabled` is `false`.
@@ -68,12 +67,7 @@ forwarded to S3 and not cached. The default comes from `cache.write_cache_enable
 
 #### `ram_cache_eligible`
 
-Controls whether range data for the keys a rule matches can be held in the RAM cache. When
-`false`, the data is served from the disk cache only. The default is the global
-`cache.ram_cache_enabled` (default `false`). The proxy forces it to `false` when the key's `get_ttl` is `"0s"`,
-because the RAM cache serves data without revalidating it, and when `read_cache_enabled` is
-`false`.
-
+Accepted and ignored. A rule that sets it still loads and its other fields still apply, and the proxy logs one warning naming the key. Delete it from the rules file to silence the warning.
 ### Zero TTL revalidation
 
 A zero TTL (`get_ttl: "0s"` or `head_ttl: "0s"`) uses the normal cache path; there is no separate
@@ -105,8 +99,7 @@ check.
 With `head_ttl: "0s"`, the cached HEAD entry is always expired, so the proxy forwards every HEAD to
 S3 and updates the cache.
 
-The RAM cache never holds range data for a key whose `get_ttl` is zero, because it serves data
-without revalidation. The RAM metadata cache still holds entries for such a key. It holds
+The RAM metadata cache still holds entries for a key whose `get_ttl` is zero. It holds
 metadata, never object bytes, has its own refresh interval, and each of its consumers applies its
 own TTL: `get_ttl` on the GET path and `head_ttl` on the HEAD path.
 
@@ -155,7 +148,7 @@ removes it.
 
 ### Settings are re-evaluated on each read
 
-The proxy resolves cache settings (TTLs, `read_cache_enabled`, `ram_cache_eligible`) against the
+The proxy resolves cache settings (TTLs, `read_cache_enabled`) against the
 current rules on every read. It judges freshness by comparing an age with the current TTL, not by
 an expiry stored when the entry was written. For GET, the age runs from when the object was cached
 or last confirmed by a `304`, whichever is later, and is compared with `get_ttl`. For HEAD, it runs
@@ -189,8 +182,7 @@ it:
 Client GET/HEAD → Proxy → S3 → response streamed to the client, not cached
 ```
 
-- New requests read and write nothing in the disk cache, promote nothing to the RAM cache and store
-  no metadata.
+- New requests read and write nothing in the disk cache and store no metadata.
 - PUTs are still write-cached unless `write_cache_enabled` is `false`.
 - The first GET or HEAD after the rule takes effect deletes the key's cached data: its range `.bin`
   files and `.meta` metadata, including the HEAD entry. Later GETs and HEADs delete whatever is
@@ -594,14 +586,14 @@ The same holds in reverse and between two access points.
 
 To keep reads current, do one of these:
 
-- Write and read each object through the same hostname.
+- Write and read each object through the same hostname. [Cache freshness](CACHE_FRESHNESS.md) covers an origin that answers from replicas.
 - Give objects read through more than one hostname a short `get_ttl` and `head_ttl`, or `0s` to
   revalidate every read with S3, with a cache rule on the access point's key prefix. For example:
   `{ "pattern": "myap-123456789012-s3alias/**", "get_ttl": "0s", "head_ttl": "0s" }`.
 
 ## Tuning profiles
 
-Cache settings for common workloads, keyed on TTL, cache size and the RAM cache. For
+Cache settings for common workloads, keyed on TTL and cache size. For
 whole-deployment configurations (ports, TLS, logging, dashboard), see the
 [example configurations](examples/README.md).
 
@@ -636,8 +628,6 @@ is seen:
 cache:
   get_ttl: "1d"
   head_ttl: "1h"
-  ram_cache_enabled: true
-  max_ram_cache_size: 1073741824  # 1 GiB
 ```
 
 ### Write-heavy workload
@@ -676,8 +666,6 @@ cache:
   range_merge_gap_threshold: 2097152  # 2 MiB (default 1 MiB)
   write_cache_enabled: true
   write_cache_percent: 15.0
-  ram_cache_enabled: true
-  max_ram_cache_size: 2147483648      # 2 GiB
 ```
 
 - A larger `range_merge_gap_threshold` makes fewer, larger S3 fetches when the proxy fills gaps in
@@ -685,7 +673,7 @@ cache:
 - With the write cache on, the proxy caches a multipart upload's object as the upload completes,
   when its parts were cached. The first GET after it can go to S3, and later GETs are cache hits;
   see [Write-through ordering](#write-through-ordering).
-- The RAM cache serves hot ranges and parts from memory.
+- The operating system's page cache keeps hot ranges and parts in memory.
 - GetObjectPart requests are cached as ranges, so a repeated part read makes no S3 request.
 
 ## Cache invalidation
@@ -822,14 +810,10 @@ A write-cached PUT or CompleteMultipartUpload works like this:
    upload's parts were cached. The first GET after a CompleteMultipartUpload can be forwarded to
    S3, and the GETs after it are served from the cache once the store has published.
 
-**Other proxies' RAM caches.** Another proxy sharing the volume can serve the old object from its
-own RAM for a short time. A RAM range hit can be up to `cache.ram_cache_verification_interval`
-(default `1s`) old, and an answer from the RAM metadata cache, such as a HEAD, up to
-`cache.metadata_cache.refresh_interval` (default `5s`). For keys under a cache rule with `page_widening: true`, a
-widened read re-checks a page held in RAM against the shared metadata once
-`cache.ram_cache_verification_interval` has passed.
+**Other proxies' RAM metadata caches.** Another proxy sharing the volume can answer from its own
+RAM metadata cache for a short time: an answer from it, such as a HEAD, can be up to
+`cache.metadata_cache.refresh_interval` (default `5s`) old.
 [RAM cache coherency](CACHE_FRESHNESS.md#ram-tier-coherency-contract) has the details.
-
 **Keys with `page_widening: true` can serve the older object just after an acknowledged write.**
 A widened read can serve a page that was cached just before a PUT, CompleteMultipartUpload or
 DELETE was acknowledged. It can do so on any proxy, including the one that took the write, until
@@ -869,9 +853,10 @@ later by the ledger-repair rotation.
 [During a rolling upgrade](UPGRADING.md#during-a-rolling-upgrade) covers which of these guarantees
 hold before every proxy sharing the volume is upgraded.
 
-**When the cache volume is unavailable.** The cache volume can refuse the key's metadata lock, as it
-does for 20 to 60 seconds during a file system failover. The proxy then still returns S3's
-response. Before it responds, it appends a record of the key to a small log on the instance's own
+**When the invalidation cannot finish in time.** The key's metadata lock can stay unavailable for
+longer than the write's cache budget. The volume refuses it for 20 to 60 seconds during a file
+system failover. Operations that take the same lock, such as the range fills of a large
+download on this proxy or another, can also hold it. The proxy then still returns S3's response. Before it responds, it appends a record of the key to a small log on the instance's own
 disk (`logging.local_state_dir`, default `/var/lib/s3-proxy`) and flushes it. It then retries the
 `{object}.wtok` file in the background until it lands. A restarted proxy reads the log before it
 accepts requests and resumes those retries. While that directory is writable, neither a volume
@@ -898,11 +883,7 @@ write replaced or deleted can still be served. Three cases fall outside that:
   response the other proxy fetched before the write, or a GET response the writing proxy saved to
   the volume before the write. Proxies share the work of adding each other's saved GET responses to the cache, and the
   other proxy has no record of the pending retry. The copy is removed from the volume when the
-  retry lands. A proxy that already holds the copy in its RAM cache serves GETs of it from RAM
-  until `cache.ram_cache_verification_interval` (default `1s`) has passed since it last checked the
-  copy against the volume. Its next GET after that, if it can read the cache volume, finds the copy
-  gone and drops it from RAM. RAM pages of keys with `page_widening: true` follow the page-widening
-  bound above.
+  retry lands.
 - A proxy accepts writes while the volume is down, and its instance is then permanently terminated
   before its retries land. The log is lost with the instance's disk, and the object can be served
   until its TTL passes or the key's next write.
@@ -921,7 +902,7 @@ write replaced or deleted can still be served. Three cases fall outside that:
 
 If the invalidation fails, the proxy logs a warning and still returns S3's response, because the
 upload succeeded. It retries the invalidation in the background, as described above under When the
-cache volume is unavailable.
+invalidation cannot finish in time.
 
 At most 1,024 PUTs per proxy can wait for their background cache store at once. When the
 cache volume cannot keep up with sustained PUT load, further PUTs are forwarded to S3 and succeed
@@ -958,7 +939,6 @@ cd "${CACHE_DIR:?}" && ls -d metadata/_journals  # Must list the directory; stop
 grep -lF -e "\"cache_key\":\"${BUCKET:?}/" -e "\"bucket\":\"$BUCKET\"" \
   metadata/_journals/* metadata/_shard_state/staged_pending/*  # Must print no file name
 rm -rf "metadata/${BUCKET:?}" "ranges/$BUCKET" "metadata/_write_ledger/$BUCKET"
-rm -rf metadata/_shard_state/*/"${BUCKET:?}"
 ```
 
 The `ls` confirms that the current directory is `cache_dir`. From any other directory, the `grep`
@@ -966,20 +946,22 @@ matches nothing and the `rm` lines run against the wrong place. The `grep` confi
 metadata update for the bucket is still waiting to be applied, since one would recreate an entry
 for data you have removed. It reports an error for a pattern that matches no file, which is
 harmless; a printed file name is not. If it lists a file, start the proxies, wait 10 minutes, stop
-them and run it again.
+them and run it again. The proxies delete the bucket's records under `metadata/_shard_state`
+themselves after the restart ([Metadata cleanup](EVICTION.md#metadata-cleanup)).
 
 If it then lists only files under `metadata/_shard_state/staged_pending/`, remove the bucket's data
-and leave its `_write_ledger` and `_shard_state` entries in place, because the listed files' write
-cache credits still need them:
+and leave its `_write_ledger` entries in place, because the listed files' write cache credits
+still need them:
 
 ```bash
-rm -rf "metadata/${BUCKET:?}" "ranges/$BUCKET"  # Leaves _write_ledger and _shard_state in place
+rm -rf "metadata/${BUCKET:?}" "ranges/$BUCKET"  # Leaves _write_ledger in place
 ```
 
-Run the two `rm` lines in the first code block above once the `grep` prints nothing.
+Run the `rm` line in the first code block above once the `grep` prints nothing.
 
-The size figures still count the removed bytes, so eviction can start early by up to that amount
-until the daily validation scan. To recount at startup instead, also delete
+The size figures still count the removed bytes until the daily validation scan. Until then,
+eviction can start early by up to that amount, and once the figures reach `max_cache_size` the
+proxy serves misses without caching them (`cache.read_fills_declined_max_cache_size_total`). To recount at startup instead, also delete
 `size_tracking/validation.json` and `size_tracking/schedule.json` before starting the proxies, as
 [Manual recovery](EVICTION.md#manual-recovery-for-an-operator-who-cannot-wait) describes.
 
@@ -999,7 +981,7 @@ in `cache.origin_marker_unparseable_bypasses_total`.
 
 ## Compression
 
-The proxy stores every cached range as an LZ4 frame with a checksum, on disk and in RAM. It
+The proxy stores every cached range as an LZ4 frame with a checksum, on disk. It
 compresses the payload while `compression.enabled` is `true`, unless the payload is smaller than
 `compression.threshold` or the key's extension marks the content as already compressed. A cache
 rule's `compression_enabled` replaces `compression.enabled`, and a rule set to `true` also
@@ -1017,55 +999,11 @@ A workload of unique, one-time reads has no hit rate to improve. Otherwise, a la
 TTLs raise it. Partial cache hits still save S3 transfer; see
 [Observing range merge efficiency](CACHE_READ_PATHS.md#observing-range-merge-efficiency).
 
-### The RAM cache hit rate has a ceiling below 100%
-
-`cache.ram_cache_hit_rate_percent` is not comparable to the disk figure above. For one common
-client shape it cannot approach it, however warm the RAM cache is.
-
-**The RAM cache is keyed by the cached extent, so a read of part of an extent misses once on every
-request.** A ranged GET consults the RAM cache twice, under two keys: once for the byte range the
-client asked for, and once for the cached extent the merge path resolves that range to. Promotion
-stores only the extent. A client reading a slice of a larger extent therefore takes one miss and
-one hit on every request, including the thousandth request for bytes already in RAM. The rate for N
-such reads is `(N-1)/(2N)`, which converges on 50%: 15 identical 4 KiB reads inside one extent give
-46.67%. Reads at exactly the extent boundaries give `(N-1)/N`, which approaches 100%. This holds
-for clients that sign `Range` (the AWS CLI and the SDKs) and for clients that do not (presigned URLs
-that do not sign `range`).
-
-A reading near 47% on a workload of sub-range reads is therefore the ceiling, and a larger cache
-will not move it. The client's request shape moves it.
-
-**Size the RAM cache by the extent, not by the read.** A small read promotes the whole extent, so a
-4 KiB read of a 32 MiB extent adds about 32 MiB to `cache.ram_cache_size`: one entry, about 8,000
-times the bytes requested. A 2 GiB RAM cache holds about 64 such extents whatever the read sizes
-are, and many small reads spread over many large objects fill it with far more bytes than they
-request. With page widening on for a key, the RAM cache holds the page instead of the extents it
-was assembled from.
-
-**The figure is cumulative for the life of the process**, so it cannot show a recent change and
-cannot be attributed to one access pattern. A window that holds both shapes above reads somewhere
-between their two rates: a number that belongs to neither and looks the same as that figure on a
-single-shape workload. To attribute a rate to a pattern, read `cache.ram_cache_hits` and
-`cache.ram_cache_misses` before and after it, and compute the rate from the differences.
-
-**`0.0` is ambiguous.** A RAM cache with traffic and no hits and one with no lookups at all both
-publish `0.0`. Read the two counters: both zero means there was no traffic to judge. A third cause
-is a `ram_cache_eligible: false` rule on the prefix, which has no counter of its own; the rule file
-is the only place to check.
-
-A lookup that finds the key counts as a hit even when the caller then rejects the entry as a stale
-version, so the rate counts successful lookups, not serves. An `x-cache: HIT` header on a response
-does not say which cache served it, because the disk cache sets the same header. The
-[RAM cache fields](METRICS_REFERENCE.md#ram-tier) in the metrics reference give the detail for each
-of these.
-
-There is no HEAD-scoped RAM hit rate; `cache.ram_cache_hit_rate_percent` covers every request shape
-together. For HEADs, compute the rate over a window from the per-proxy counters
+### HEAD hit rate
+For HEADs, compute the rate over a window from the per-proxy counters
 `cache.metadata_cache_head_hits` and `cache.metadata_cache_head_misses`.
 `cache.metadata_cache_head_disk_hits` says how many of those misses were found on the cache volume
-instead of costing an S3 request. See
-[No HEAD-scoped RAM hit rate exists](METRICS_REFERENCE.md#no-head-scoped-ram-hit-rate-exists).
-
+instead of costing an S3 request. See [HEAD hit rate](METRICS_REFERENCE.md#head-hit-rate).
 ## Limitations
 
 ### What the proxy does not do

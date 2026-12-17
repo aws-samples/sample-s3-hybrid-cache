@@ -50,7 +50,6 @@ pub mod path_safety;
 pub mod permissions;
 pub mod permit_body;
 pub mod presigned_url;
-pub mod ram_cache;
 pub mod range_handler;
 pub mod revalidation;
 pub mod s3_client;

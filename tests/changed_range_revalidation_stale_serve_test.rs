@@ -101,6 +101,7 @@
 //!   conditional branch, so these tests would silently measure R4.1 instead of
 //!   R3.5. Forcing the skip keeps each defect on its own test.
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::collections::HashMap;
@@ -171,7 +172,6 @@ fn test_config() -> Arc<Config> {
     config.cache.download_coordination.enabled = false;
     // RAM off: a RAM range hit would answer before the disk lookup and neither
     // the conditional request nor the serve decision under test would run.
-    config.cache.ram_cache_enabled = false;
     // Force `skip_full_object_check = true`. See module docs.
     config.cache.full_object_check_threshold = FULL_OBJECT_CHECK_THRESHOLD;
     Arc::new(config)
@@ -190,8 +190,6 @@ async fn make_infra(
 
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         cache_dir,
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -212,7 +210,6 @@ async fn make_infra(
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     ));
 
@@ -257,7 +254,6 @@ async fn make_infra(
 /// not. Passing `None` (check skipped) and passing the cached value (check passes)
 /// are the same outcome. The tests below pass the real cached value anyway, so
 /// the evidence does not rest on that argument.
-#[allow(clippy::too_many_arguments)]
 async fn range_get(
     cache_key: &str,
     raw_range: &str,

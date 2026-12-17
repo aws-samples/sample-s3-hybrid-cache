@@ -21,7 +21,6 @@ async fn test_range_stored_with_configured_ttl() {
     let mut disk_cache = DiskCacheManager::new(
         temp_dir.path().to_path_buf(),
         true,      // compression_enabled
-        1024,      // compression_threshold
         false,     // write_cache_enabled
         1_048_576, // compression_batch_size
     );
@@ -110,7 +109,6 @@ async fn test_range_with_short_ttl_expires() {
     let mut disk_cache = DiskCacheManager::new(
         temp_dir.path().to_path_buf(),
         true,      // compression_enabled
-        1024,      // compression_threshold
         false,     // write_cache_enabled
         1_048_576, // compression_batch_size
     );
@@ -190,7 +188,6 @@ async fn a_later_fill_does_not_change_the_objects_expiry() {
     let mut disk_cache = DiskCacheManager::new(
         temp_dir.path().to_path_buf(),
         true,      // compression_enabled
-        1024,      // compression_threshold
         false,     // write_cache_enabled
         1_048_576, // compression_batch_size
     );

@@ -14,7 +14,7 @@ use s3_proxy::compression::CompressionHandler;
 
 fn main() {
     const THRESHOLD: usize = 100; // byte threshold used for the demo decision
-    let mut handler = CompressionHandler::new(THRESHOLD, true); // compression enabled
+    let mut handler = CompressionHandler::new(true); // compression enabled
 
     // Sample data that compresses well
     let sample_data = "This is some sample text data that should compress well with LZ4 because it has repeating patterns and is longer than our threshold. ".repeat(5);

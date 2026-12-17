@@ -1145,12 +1145,6 @@ impl RangeSpec {
             )
         }
     }
-
-    /// Update access statistics
-    pub fn record_access(&mut self) {
-        self.last_accessed = SystemTime::now();
-        self.access_count += 1;
-    }
 }
 
 /// Lightweight metadata file for new range storage architecture
@@ -1210,7 +1204,7 @@ impl NewCacheMetadata {
     /// Record that S3 confirmed this representation with a `304`: stored expiry moves to
     /// `now + ttl` and the live GET age re-anchors to now. Only an origin `304` may call this.
     /// A Mode B `If-Match` served from cache compares the client's ETag against the cache's
-    /// own and must use [`Self::refresh_object_ttl`] instead.
+    /// own and must not call it.
     pub(crate) fn record_origin_validation(&mut self, ttl: Duration) {
         let now = SystemTime::now();
         self.expires_at = safe_expiry(now, ttl);
@@ -1292,11 +1286,6 @@ impl NewCacheMetadata {
             .iter()
             .filter(|r| is_staged_range_spec(r, self.object_metadata.is_write_cached))
             .count() as u64
-    }
-
-    /// Refresh the object-level TTL by setting `expires_at = now + ttl`.
-    pub fn refresh_object_ttl(&mut self, ttl: Duration) {
-        self.expires_at = safe_expiry(SystemTime::now(), ttl);
     }
 }
 
@@ -1655,64 +1644,6 @@ mod tests {
         assert_eq!(range.access_count, 1);
         // Verify no expires_at field exists on RangeSpec (removed in object-level expiry refactor)
         // The struct no longer has this field — compilation proves it.
-    }
-
-    #[test]
-    fn test_refresh_object_ttl() {
-        let now = SystemTime::now();
-        let mut meta = NewCacheMetadata {
-            cache_key: "k".to_string(),
-            created_at: now - Duration::from_secs(7200),
-            expires_at: now - Duration::from_secs(1), // expired
-            ..Default::default()
-        };
-        assert!(std::time::SystemTime::now() > meta.expires_at);
-
-        meta.refresh_object_ttl(Duration::from_secs(3600));
-
-        // expires_at should be approximately now + 3600s (within 2s tolerance)
-        let expected = SystemTime::now() + Duration::from_secs(3600);
-        let diff = if meta.expires_at > expected {
-            meta.expires_at.duration_since(expected).unwrap()
-        } else {
-            expected.duration_since(meta.expires_at).unwrap()
-        };
-        assert!(
-            diff < Duration::from_secs(2),
-            "expires_at not within tolerance"
-        );
-        assert!(meta.expires_at >= std::time::SystemTime::now());
-    }
-
-    #[test]
-    fn test_range_spec_record_access() {
-        let now = SystemTime::now();
-        let mut range = RangeSpec {
-            start: 0,
-            end: 1024,
-            file_path: "test.bin".to_string(),
-            compression_algorithm: CompressionAlgorithm::Lz4,
-            compressed_size: 1024,
-            uncompressed_size: 1024,
-            created_at: now - std::time::Duration::from_secs(3600),
-            last_accessed: now - std::time::Duration::from_secs(1800),
-            access_count: 5,
-            staged: None,
-            unservable: false,
-            file_identity: None,
-        };
-
-        let old_last_accessed = range.last_accessed;
-        let old_access_count = range.access_count;
-
-        // Record access
-        range.record_access();
-
-        // last_accessed should be updated
-        assert!(range.last_accessed > old_last_accessed);
-
-        // access_count should be incremented
-        assert_eq!(range.access_count, old_access_count + 1);
     }
 
     /// `.meta` compatibility: a JSON `RangeSpec` containing the now-removed
@@ -2264,7 +2195,7 @@ mod tests {
             use tempfile::TempDir;
 
             let temp_dir = TempDir::new().unwrap();
-            let compression_handler = CompressionHandler::new(1024, true);
+            let compression_handler = CompressionHandler::new(true);
             let mut handler = SignedPutHandler::new(
                 temp_dir.path().to_path_buf(),
                 compression_handler,
@@ -2491,14 +2422,6 @@ mod head_cached_at_tests {
         assert_eq!(metadata.created_at, created, "created_at keeps its meaning");
         assert!(metadata.freshness_anchor().elapsed().unwrap() < Duration::from_secs(5));
         assert!(metadata.expires_at > SystemTime::now());
-
-        // Mode B's refresh moves stored expiry only.
-        let mut mode_b = NewCacheMetadata {
-            created_at: created,
-            ..Default::default()
-        };
-        mode_b.refresh_object_ttl(Duration::from_secs(3600));
-        assert_eq!(mode_b.freshness_anchor(), created);
 
         // An anchor older than created_at (a stale field on a re-cached entry) never makes
         // an entry look older than it is.

@@ -741,7 +741,8 @@ pub struct LedgerReadOutcome {
     /// Entries read, merged across instances and sorted oldest-first.
     pub entries: Vec<WriteLedgerEntry>,
 
-    /// Ledger files the directory listing named.
+    /// Ledger files the directory listing named, plus every directory entry the listing could
+    /// not read or `stat` (each may be a ledger file).
     pub files_expected: usize,
 
     /// Files opened and parsed without an I/O error.
@@ -749,7 +750,9 @@ pub struct LedgerReadOutcome {
 
     /// Files that could not be opened or read. A file that vanished between the listing
     /// and the lock counts here too: for an authority read the conservative reading of
-    /// "a file I was told about and did not see" is incomplete, not benign.
+    /// "a file I was told about and did not see" is incomplete, not benign. So does every
+    /// directory entry the listing could not read or `stat`
+    /// ([`WriteLedger::ledger_files_in`]): it may be a ledger file the read never opened.
     pub files_unreadable: usize,
 
     /// Lines discarded by the parser. Counts a torn trailing line, a syntactically
@@ -1078,6 +1081,30 @@ impl LedgerSyncProbe {
     }
 }
 
+/// What [`WriteLedger::ledger_files_in`] could see of one directory.
+#[derive(Debug, Default)]
+struct LedgerListing {
+    /// The regular `*.ledger` files listed.
+    files: Vec<PathBuf>,
+    /// Entries that could not be read or `stat`ed, any of which may be a ledger file.
+    unreadable: usize,
+}
+
+impl LedgerListing {
+    /// The files, for a caller whose answer is wrong when a file is missing from it: `Err` when
+    /// any entry of `dir` could not be read or `stat`ed.
+    fn complete(self, dir: &Path) -> Result<Vec<PathBuf>> {
+        if self.unreadable > 0 {
+            return Err(ProxyError::CacheError(format!(
+                "write-ledger directory {:?} has {} entries that could not be read or stat'ed, \
+                 so its listing is incomplete",
+                dir, self.unreadable
+            )));
+        }
+        Ok(self.files)
+    }
+}
+
 /// What [`WriteLedger::read_shard_prefix`] read from one shard.
 #[derive(Debug, Default)]
 pub(crate) struct ShardPrefixRead {
@@ -1089,13 +1116,21 @@ pub(crate) struct ShardPrefixRead {
     pub(crate) lines_read: u64,
     /// Header lines read and passed over.
     pub(crate) lines_skipped: u64,
-    /// A file could not be opened, locked or read, or a line was neither an entry nor a header:
-    /// the caller evicts nothing from the shard.
+    /// A directory entry could not be read or `stat`ed, a file could not be opened, locked or
+    /// read, or a line was neither an entry nor a header: the caller evicts nothing from the
+    /// shard.
     pub(crate) incomplete: bool,
     /// The read stopped at its quota with entries left in some file: the shard has candidates
     /// the read did not reach.
     pub(crate) more: bool,
 }
+/// A ledger file that [`WriteLedger::ledger_files_in`] removes after its `readdir` named it and
+/// before it `stat`s it, in this test process: the window a compaction or the reaper removes a
+/// file in.
+#[cfg(test)]
+static REMOVE_BEFORE_LEDGER_STAT: std::sync::Mutex<Vec<PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// Every ledger file an authority read opened, in this test process.
 #[cfg(test)]
 static AUTHORITY_FILES_READ: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
@@ -1709,16 +1744,17 @@ impl WriteLedger {
     /// Every `{instance}.ledger` file on the volume, shard and legacy flat alike: the same set
     /// [`Self::all_ledger_files`] lists, from `std::fs` so the activation gate can take it on the
     /// blocking pool. `1 + B + S` `readdir`s and no file opens. `Err` when a directory could not
-    /// be listed.
+    /// be listed, or an entry in a ledger directory could not be read or `stat`ed: a short set
+    /// would drop an id from the participants.
     ///
     /// Taken once per activation verdict and shared between § 16.6.6 B7's read
     /// ([`Self::latest_append_secs_in`]) and B8/B9's stat ([`Self::latest_modified_in`]).
     pub(crate) fn ledger_files_blocking(cache_dir: &Path) -> Result<Vec<PathBuf>> {
         let root = cache_dir.join("metadata").join(LEDGER_DIR);
-        let mut files = Self::ledger_files_in(&root)?;
+        let mut files = Self::ledger_files_in(&root)?.complete(&root)?;
         for bucket_dir in Self::subdirs_of(&root)? {
             for l1_dir in Self::subdirs_of(&bucket_dir)? {
-                files.extend(Self::ledger_files_in(&l1_dir)?);
+                files.extend(Self::ledger_files_in(&l1_dir)?.complete(&l1_dir)?);
             }
         }
         Ok(files)
@@ -1829,36 +1865,83 @@ impl WriteLedger {
         evidence
     }
 
-    /// One directory's `*.ledger` files, or `Err` if it could not be listed.
+    /// One directory's `*.ledger` files, as far as the directory could be read, or `Err` if it
+    /// could not be listed at all.
     ///
-    /// `is_file()` excludes the shard directories themselves, and `extension() == "ledger"`
-    /// excludes every sibling the layout puts beside a ledger file: `.lock`, `.ledger.torn`,
-    /// `.ledger.tmp` and `.ledger.mark` all report a final extension that is not `ledger`.
-    fn ledger_files_in(dir: &Path) -> Result<Vec<PathBuf>> {
-        let mut files = Vec::new();
-        if !dir.exists() {
-            return Ok(files);
-        }
-        let read_dir = std::fs::read_dir(dir).map_err(|e| {
-            ProxyError::CacheError(format!(
-                "Failed to read write-ledger directory {:?}: {}",
-                dir, e
-            ))
-        })?;
+    /// A directory that does not exist holds no ledger file, so `NotFound` from the `readdir` is
+    /// an empty, complete listing. Every other error the listing meets is counted in
+    /// [`LedgerListing::unreadable`]: a `readdir` entry that could not be read, and a `*.ledger`
+    /// entry that could not be `stat`ed. Each may be a ledger file, so a listing with any is short
+    /// by files nobody can name, and a caller that treats the ledger as an authority must not
+    /// read it as complete.
+    /// A `*.ledger` entry that `stat` answers `NotFound`, removed between the `readdir` and the
+    /// `stat` by a compaction or the reaper, is gone and is skipped, as a vanished `readdir`
+    /// entry is: it is not counted, and not listed.
+    /// A `stat` error that was skipped without a count made one transient `EACCES` or `ESTALE`
+    /// on the shared volume a short read that reported itself complete.
+    ///
+    /// `extension() == "ledger"` is tested on the name before any `stat`, and excludes every
+    /// sibling the layout puts beside a ledger file: `.lock`, `.ledger.torn`, `.ledger.tmp` and
+    /// `.ledger.mark` all report a final extension that is not `ledger`, so a failure to `stat`
+    /// one of those is not counted. An entry that `stat`s as something other than a regular file
+    /// (a directory named `*.ledger`) is not a ledger file and is skipped.
+    fn ledger_files_in(dir: &Path) -> Result<LedgerListing> {
+        let mut listing = LedgerListing::default();
+        let read_dir = match std::fs::read_dir(dir) {
+            Ok(r) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(listing),
+            Err(e) => {
+                return Err(ProxyError::CacheError(format!(
+                    "Failed to read write-ledger directory {:?}: {}",
+                    dir, e
+                )))
+            }
+        };
         for entry in read_dir {
             let entry = match entry {
                 Ok(e) => e,
                 Err(e) => {
-                    warn!("Failed to read write-ledger directory entry: {}", e);
+                    warn!(
+                        "Failed to read a write-ledger directory entry in {:?}: {}. The \
+                         listing is incomplete.",
+                        dir, e
+                    );
+                    listing.unreadable += 1;
                     continue;
                 }
             };
             let path = entry.path();
-            if path.is_file() && path.extension().is_some_and(|ext| ext == LEDGER_EXT) {
-                files.push(path);
+            if !path.extension().is_some_and(|ext| ext == LEDGER_EXT) {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                let mut victims = REMOVE_BEFORE_LEDGER_STAT
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if let Some(at) = victims.iter().position(|v| *v == path) {
+                    victims.remove(at);
+                    std::fs::remove_file(&path).unwrap();
+                }
+            }
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => listing.files.push(path),
+                Ok(_) => {}
+                // Gone between the `readdir` and the `stat`: a compaction or the reaper removed
+                // it, as the `readdir` arm above treats a vanished directory. Not a file nobody
+                // can name.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    warn!(
+                        "Could not stat write-ledger entry {:?}: {}. The listing of {:?} is \
+                         incomplete.",
+                        path, e, dir
+                    );
+                    listing.unreadable += 1;
+                }
             }
         }
-        Ok(files)
+        Ok(listing)
     }
 
     /// Immediate subdirectories of `dir`.
@@ -1906,7 +1989,7 @@ impl WriteLedger {
         let mut files = Vec::new();
         for bucket_dir in Self::subdirs_of(&root)? {
             for l1_dir in Self::subdirs_of(&bucket_dir)? {
-                files.extend(Self::ledger_files_in(&l1_dir)?);
+                files.extend(Self::ledger_files_in(&l1_dir)?.complete(&l1_dir)?);
             }
         }
         Ok(files)
@@ -1915,9 +1998,12 @@ impl WriteLedger {
     /// Every **legacy** flat ledger file, `_write_ledger/{instance}.ledger`.
     ///
     /// Non-empty means at least one participant has not been converted, which is what
-    /// [`Self::migrate_legacy_ledgers`] acts on and what the staged fold retains for.
+    /// [`Self::migrate_legacy_ledgers`] acts on and what the staged fold retains for. `Err` when
+    /// an entry of the ledger root could not be read or `stat`ed: a count short by a legacy file
+    /// would let the fold install figures that miss its entries.
     async fn legacy_ledger_files(&self) -> Result<Vec<PathBuf>> {
-        Self::ledger_files_in(&self.ledger_dir())
+        let root = self.ledger_dir();
+        Self::ledger_files_in(&root)?.complete(&root)
     }
 
     /// How many unconverted legacy flat files exist: **one** `readdir` of the ledger root.
@@ -2450,9 +2536,13 @@ impl WriteLedger {
         l1: &str,
         cap: usize,
     ) -> Result<LedgerReadOutcome> {
-        let files = Self::ledger_files_in(&Self::shard_dir(&self.cache_dir, bucket, l1))?;
-        #[allow(unused_mut)]
-        let mut outcome = Self::read_files_for_authority(files, cap).await;
+        let listing = Self::ledger_files_in(&Self::shard_dir(&self.cache_dir, bucket, l1))?;
+        let unlisted = listing.unreadable;
+        let mut outcome = Self::read_files_for_authority(listing.files, cap).await;
+        // An entry the listing could not read or stat may be one of this shard's ledger files,
+        // so it is a file this read was asked to cover and did not see.
+        outcome.files_expected += unlisted;
+        outcome.files_unreadable += unlisted;
         #[cfg(test)]
         self.sync_probe().fault_authority_read(&mut outcome);
         Ok(outcome)
@@ -2480,7 +2570,16 @@ impl WriteLedger {
         want_bytes: u64,
         want_ranges: u64,
     ) -> Result<ShardPrefixRead> {
-        let files = Self::ledger_files_in(&Self::shard_dir(&self.cache_dir, bucket, l1))?;
+        let listing = Self::ledger_files_in(&Self::shard_dir(&self.cache_dir, bucket, l1))?;
+        if listing.unreadable > 0 {
+            // A ledger file the listing could not see may hold the shard's oldest entries.
+            return Ok(ShardPrefixRead {
+                files: listing.files.len() + listing.unreadable,
+                incomplete: true,
+                ..Default::default()
+            });
+        }
+        let files = listing.files;
         tokio::task::spawn_blocking(move || {
             Self::read_prefix_blocking(files, want_bytes, want_ranges)
         })
@@ -2871,9 +2970,12 @@ impl WriteLedger {
         Self::retire_in_files(files, retire).await.0
     }
 
-    /// One compaction unit's files: `{bucket}/{l1}/*.ledger`.
+    /// One compaction unit's files: `{bucket}/{l1}/*.ledger`, as far as the directory could be
+    /// read. A file the listing could not see is not returned, which is the safe direction for
+    /// both callers: compaction and the staging pass's retire remove only the identities they
+    /// name from the files they are given, so a missed file keeps its entries until a later pass.
     pub(crate) fn shard_ledger_files_of(&self, bucket: &str, l1: &str) -> Result<Vec<PathBuf>> {
-        Self::ledger_files_in(&Self::shard_dir(&self.cache_dir, bucket, l1))
+        Ok(Self::ledger_files_in(&Self::shard_dir(&self.cache_dir, bucket, l1))?.files)
     }
     /// Remove the header-only per-shard files `{bucket}/{l1}/{instance}.ledger`, with their
     /// `.ledger.lock`, of the ids `is_retired` names given each file's mtime. Returns how many
@@ -2908,10 +3010,11 @@ impl WriteLedger {
                 continue;
             };
             for l1_dir in l1_dirs {
-                let Ok(files) = Self::ledger_files_in(&l1_dir) else {
+                // A file the listing could not see is not reaped this time.
+                let Ok(listing) = Self::ledger_files_in(&l1_dir) else {
                     continue;
                 };
-                for path in files {
+                for path in listing.files {
                     let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
                         continue;
                     };
@@ -4374,6 +4477,131 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tempfile::TempDir;
+
+    /// W1040 (a): a `*.ledger` entry in a shard directory that cannot be `stat`ed makes the
+    /// shard's authority read incomplete, the shard's prefix read incomplete, and the
+    /// whole-volume listings fail.
+    ///
+    /// The fixture is a symlink to itself, which `stat` answers with `ELOOP` whoever runs the
+    /// test, root included, so it stands in for a transient `EACCES` or `ESTALE` on the shared
+    /// volume without depending on permissions.
+    ///
+    /// RED SIDE: the listing skipped the entry without counting it, so the read was complete.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn an_unstatable_ledger_entry_makes_the_shard_read_incomplete() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let shard_dir = WriteLedger::shard_dir(dir, "bucket", "ab");
+        std::fs::create_dir_all(&shard_dir).unwrap();
+        std::fs::write(
+            shard_dir.join("host:1.ledger"),
+            "{\"schema\":3,\"max_seq_ever\":5}\n",
+        )
+        .unwrap();
+        let looped = shard_dir.join("peer:2.ledger");
+        std::os::unix::fs::symlink(&looped, &looped).unwrap();
+        // The listing must meet the entry, and its stat must fail with something other than
+        // NotFound, or the read below never reaches the case under test.
+        let listed: Vec<PathBuf> = std::fs::read_dir(&shard_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert!(
+            listed.contains(&looped),
+            "fixture precondition: the readdir must name the unstatable entry, got {listed:?}"
+        );
+        let err = std::fs::metadata(&looped)
+            .expect_err("fixture precondition: the entry's stat must fail");
+        assert_ne!(
+            err.kind(),
+            std::io::ErrorKind::NotFound,
+            "fixture precondition: the entry's stat must fail other than NotFound"
+        );
+        let ledger = WriteLedger::new(dir.to_path_buf(), "host:1".to_string());
+        let read = ledger
+            .read_shard_for_authority("bucket", "ab", 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            read.files_read, 1,
+            "fixture precondition: the readable ledger file beside the entry was read"
+        );
+        assert!(
+            !read.is_complete(),
+            "A SHARD LISTING THAT COULD NOT stat AN ENTRY WAS READ AS COMPLETE: \
+             files_expected={} files_read={} files_unreadable={}",
+            read.files_expected,
+            read.files_read,
+            read.files_unreadable
+        );
+        assert_eq!(
+            (read.files_unreadable, read.files_expected),
+            (1, 2),
+            "the unstatable entry counts as one unreadable file of the two the shard may hold"
+        );
+        let prefix = ledger
+            .read_shard_prefix("bucket", "ab", 1, 0)
+            .await
+            .unwrap();
+        assert!(
+            prefix.incomplete,
+            "the staging pass's prefix read of the same shard was not refused"
+        );
+        assert!(
+            WriteLedger::ledger_files_blocking(dir).is_err(),
+            "the activation gate's whole-volume listing returned a short set as complete"
+        );
+        assert!(
+            ledger.ledger_instances().await.is_err(),
+            "the participant listing returned a short set as complete"
+        );
+    }
+
+    /// W1041: a `*.ledger` file removed after the `readdir` named it and before its `stat` is
+    /// gone, not unreadable: the listing is complete and names the files that remain.
+    ///
+    /// RED SIDE: every `stat` error counted as unreadable, so the listing was incomplete, the
+    /// fold retained the shard and the activation gate's whole-volume listing failed.
+    ///
+    /// Vacuity trap: a file already gone before the `readdir` never reaches the `stat`; the
+    /// fixture asserts the `readdir` names the victim, and that the hook removed it.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_ledger_file_removed_before_its_stat_is_skipped_not_unreadable() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let shard_dir = WriteLedger::shard_dir(dir, "bucket", "ab");
+        std::fs::create_dir_all(&shard_dir).unwrap();
+        let keep = shard_dir.join("host:1.ledger");
+        let victim = shard_dir.join("peer:2.ledger");
+        for f in [&keep, &victim] {
+            std::fs::write(f, "{\"schema\":3,\"max_seq_ever\":5}\n").unwrap();
+        }
+        let listed: Vec<PathBuf> = std::fs::read_dir(&shard_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert!(
+            listed.contains(&victim),
+            "fixture precondition: the readdir must name the victim, got {listed:?}"
+        );
+        REMOVE_BEFORE_LEDGER_STAT
+            .lock()
+            .unwrap()
+            .push(victim.clone());
+        let listing = WriteLedger::ledger_files_in(&shard_dir).unwrap();
+        assert!(
+            !victim.exists(),
+            "fixture precondition: the hook removed the victim between the readdir and the stat"
+        );
+        assert_eq!(
+            (listing.unreadable, listing.files.clone()),
+            (0, vec![keep.clone()]),
+            "A LEDGER FILE REMOVED BEFORE ITS stat WAS COUNTED UNREADABLE"
+        );
+        assert!(WriteLedger::ledger_files_blocking(dir).is_ok());
+    }
 
     fn entry(key: &str, start: u64, end: u64, size: u64, secs_ago: u64) -> WriteLedgerEntry {
         WriteLedgerEntry {

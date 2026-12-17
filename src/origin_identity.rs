@@ -247,8 +247,8 @@ fn is_cacheable_s3_host(raw: &str, lowered: &str, labels: &str, suffix: &str) ->
         [ap, "s3-accesspoint", region] | [ap, "s3-accesspoint", "dualstack", region] => {
             !ap.is_empty() && is_region_label(region)
         }
-        // <mrap>.accesspoint.s3-global
-        [mrap, "accesspoint", "s3-global"] => !mrap.is_empty(),
+        // <alias>.mrap.accesspoint.s3-global: the Multi-Region Access Point hostname S3 uses
+        [alias, "mrap", "accesspoint", "s3-global"] => !alias.is_empty(),
         // <bucket>.s3-accelerate[.dualstack]: no-dot bucket names only.
         [bucket, "s3-accelerate"] | [bucket, "s3-accelerate", "dualstack"] => !bucket.is_empty(),
         _ => {
@@ -897,7 +897,7 @@ mod tests {
             "myap-123456789012.s3-accesspoint.us-east-1.amazonaws.com",
             "s3-accesspoint.us-east-1.amazonaws.com",
             // MRAP, and its base domain.
-            "mfzwi23gnjvgw.accesspoint.s3-global.amazonaws.com",
+            "mfzwi23gnjvgw.mrap.accesspoint.s3-global.amazonaws.com",
             "accesspoint.s3-global.amazonaws.com",
             // A dotted bucket name, which the regional form permits.
             "my.company.logs.s3.us-east-1.amazonaws.com",
@@ -951,6 +951,9 @@ mod tests {
             // The extractors do not lowercase, so an uppercase virtual-hosted host keys
             // path-only and must not share the partition identity.
             "MYBUCKET.S3.US-EAST-1.AMAZONAWS.COM",
+            // The three-label MRAP shape S3 never sends, and a four-label one with no alias.
+            "mfzwi23gnjvgw.accesspoint.s3-global.amazonaws.com",
+            ".mrap.accesspoint.s3-global.amazonaws.com",
         ] {
             assert_eq!(
                 origin_identity(host),

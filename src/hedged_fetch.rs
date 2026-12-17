@@ -232,7 +232,6 @@ enum ArmResult {
 /// Two pinned futures driven by `tokio::select!` inside a loop, with per-arm
 /// "finished" flags. A flat `select!` would drop the losing branch on first
 /// completion, breaking the no-status fallback (Req 5.4).
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn race_first_byte(
     s3_client: &(dyn S3ClientApi + Send + Sync),
     ctx: S3RequestContext,
@@ -249,8 +248,11 @@ pub(crate) async fn race_first_byte(
     let original_ip = ips[0];
     let hedge_ip = ips[1];
     let original_ctx = ctx.clone();
-    let hedge_ctx = ctx;
-
+    // A caller's reservation covers one copy of a buffered body. The hedge arm can collect a
+    // second copy while the original arm collects the first, so it reserves its own while it
+    // collects (`S3Client::reserve_buffered_collection`); a refusal fails the hedge arm only.
+    let mut hedge_ctx = ctx;
+    hedge_ctx.body_reserved_by_caller = None;
     // --- Original arm future (with optional first-byte timeout) ---
     let original_fut = async {
         let result = s3_client
@@ -661,6 +663,7 @@ mod tests {
             request_size: None,
             operation_type: None,
             allow_streaming: true,
+            body_reserved_by_caller: None,
         }
     }
 

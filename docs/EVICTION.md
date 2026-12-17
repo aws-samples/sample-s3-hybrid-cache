@@ -119,8 +119,7 @@ Cached data has one eviction algorithm, TinyLFU. `eviction_algorithm: "lru"` is 
 behaves as `"tinylfu"`, and logs a deprecation warning at startup; see the
 [eviction configuration](CONFIGURATION.md#eviction-configuration).
 
-**TinyLFU (decayed frequency).** The RAM cache and the disk cache score victims with the same
-function:
+**TinyLFU (decayed frequency).** The disk cache scores victims with this function:
 
 ```text
 decayed_frequency(access_count, idle_secs) = access_count >> min(idle_secs / 3600, 63)
@@ -128,8 +127,7 @@ decayed_frequency(access_count, idle_secs) = access_count >> min(idle_secs / 360
 
 - A range's access count halves for each hour it sits idle. Ranges are ordered by
   `(decayed_frequency, last_accessed)`: lowest decayed frequency first, with the oldest
-  `last_accessed` breaking ties. In the RAM cache this score alone picks the victim. On disk it
-  is the third sort key, after expiry and compressed size (see
+  `last_accessed` breaking ties. It is the third sort key, after expiry and compressed size (see
   [Range-level granularity](#range-level-granularity)).
 - A range that was read often but is now idle is shielded from a single one-hit read or scan:
   its decayed frequency stays above that of a range read once, so the one-hit range scores
@@ -282,7 +280,9 @@ score.
 
 When a pass collects candidates, it checks each range's `last_accessed` timestamp and skips
 ranges cached within the last 60 seconds, unless the object has passed its expiry. New ranges
-get time to gather access statistics before they compete for space. A pass that falls short
+get time to gather access statistics before they compete for space. A cache hit moves
+`last_accessed` once the proxy's next 30-second statistics flush and the consolidation cycle after
+it have run. A pass that falls short
 because of the window reports those bytes as
 `cache.eviction_last_result.protected_by_admission_window_bytes`, apart from the shortfall it
 cannot explain ([Metrics reference](METRICS_REFERENCE.md)).
@@ -404,6 +404,22 @@ Each range keeps its own access statistics in the metadata file:
 
 The `.meta` file is deleted only when all its ranges have been evicted and no range file was
 left behind by a failed unlink. Empty parent directories are then removed recursively.
+Other removals, an invalidation for example, leave their empty directories in place.
+The size fold removes those: on each visit of a shard it removes a
+leaf directory under `ranges/` or `metadata/` that has been empty for at least an hour, then the
+shard's directory if that is empty (`cache.empty_shard_dirs_removed_total`).
+The size fold also visits every shard that has a record under `metadata/_shard_state/checkpoints/`,
+including one whose cached data is all gone, for example because its bucket was removed. Such a
+shard records 0 bytes. Once no write-ledger directory, write-cache credit or removal debit names
+it, the fold deletes the shard's records under `metadata/_shard_state/`: its checkpoint, its
+ledger-repair and orphan-rotation records, their claims, its tail partition and its eviction
+claim (`cache.shard_state_reaped_total`). While a proxy holds the shard's eviction claim, the
+fold keeps all of them and deletes them on a later visit, once the claim is released or its lease
+has lapsed.
+A write-cache credit file that a stopped proxy left naming such a shard no longer holds the
+shard's records back: the shard's next staged fold visit covers its credits once it has read the
+shard's write-ledger directory in full and found no file of that proxy there, and the next proxy
+start's cleanup removes the file.
 
 Metadata lock files are not deleted with the object. Each is a shared slot in a fixed set, so
 removing one would remove a file that holders of other keys are locking. Because `flock` binds
@@ -483,6 +499,15 @@ the next one for when that shard ages past it. A proxy restart, a rolling restar
 or a pass another proxy has just completed therefore does not trigger a new pass. A volume that
 cannot show every shard was scanned inside the interval is scanned: one no pass has reached yet,
 one with a shard that has never been scanned, and one whose shard records cannot be read.
+At the end of each pass the proxy writes the stalest scan age, the size histogram and the byte
+total of every shard record to one file, `metadata/_shard_state/st_size_aggregate.json`. The
+scan-age check above, each read cache eviction pass's size histogram and the readiness check
+behind `write_cache.staged_authority_activation_blocker` read that file instead of every shard
+record while it is less than two fold intervals old. The interval is the shorter of this
+proxy's and the one the file records. If the file is older, is dated more than 60 seconds
+ahead of this proxy's clock, or cannot be read, they read the shard records. When the readiness check finds
+nothing holding the epoch back, the proxy reads every shard record again before it moves the
+epoch to `1`.
 
 The fold leaves out two things on purpose:
 
@@ -579,7 +604,11 @@ The proxy keeps a compact append-only record of the objects it has staged, under
 cache, so its cost follows what is staged and not yet reclaimed rather than everything the cache
 holds. That set is smaller, because an object that has been read graduates out of the write
 cache and its record is dropped on a later maintenance pass. Splitting the records by shard also
-confines a lost or unreadable file: only that shard's figure stops refreshing.
+confines a lost or unreadable file, or a directory entry the proxy cannot `stat`: only that
+shard's figure stops refreshing. A record file directly under `metadata/_write_ledger/` that the
+proxy cannot `stat` stops every shard's figure refreshing instead. While any record file cannot
+be `stat`ed, `write_cache.staged_authority_epoch` cannot move from `0` to `1`, and
+`s3-proxy retire-instance` refuses.
 
 Every record is a hint. Before anything is deleted, the candidate is re-checked against the
 object's authoritative metadata, and skipped if the object has since been read (graduated out
@@ -590,7 +619,8 @@ A pass works through the cache shards together. It splits the shortfall between 
 proportion to each shard's staged bytes and reads each shard's records only as far as its share
 needs. It groups neighboring shards into chunks and deletes up to 32 objects at a time, in
 batches of up to 64 objects or 64 MiB plus one object. After each batch it records what it removed,
-so the staged figure reflects the removals. A pass removes only the records for objects it
+so the staged figure reflects the removals. After each chunk it recomputes the staged figure of
+the chunk's shards, reading their checkpoints and no others. A pass removes only the records for objects it
 reclaimed, and only in the shards it reclaimed from; the rest are left for the next pass, including
 any another proxy appended while it ran.
 
@@ -775,9 +805,9 @@ recomputed,
 whatever its age, and so do the consolidation cycle's checks that start a pass. That figure can
 understate by up to what was staged since, so a pass can start late by that interval. Before the
 proxy has recomputed any figure, these checks start no pass by size. `/metrics` shows the same
-last figure. Before the first one, it shows the event-maintained counter. At epoch 1 graduations
-are not debited from that counter, which raises it, while declined credits and rolling
-validation scans can lower it, so its error can run in either direction. At epoch 1 no decision
+last figure. Before the first one, it shows the event-maintained counter. Declined credits and rolling
+validation scans can lower that counter and a proxy that stops with unflushed events can move it
+either way, so its error can run in either direction. At epoch 1 no decision
 reads that counter. A single failed pass only delays reclamation to a later pass. Several in a
 row point to a persistent cause.
 

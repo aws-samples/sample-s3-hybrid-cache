@@ -57,8 +57,6 @@ const FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 fn create_test_cache_manager(temp_dir: &TempDir, max_cache_size: u64) -> CacheManager {
     CacheManager::new_with_shared_storage(
         temp_dir.path().to_path_buf(),
-        false, // RAM cache disabled
-        0,     // max_ram_cache_size
         max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,                           // compression_threshold
@@ -79,7 +77,6 @@ fn create_test_cache_manager(temp_dir: &TempDir, max_cache_size: u64) -> CacheMa
         1_048_576,               // compression_batch_size
         false,                   // evaluate_conditions_from_cache
         FLUSH_INTERVAL,          // ram_cache_flush_interval
-        64,                      // ram_cache_shard_count
         Duration::from_secs(5),  // upstream_first_byte_timeout
     )
 }

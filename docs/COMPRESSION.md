@@ -117,14 +117,6 @@ bytes per block.
 The reader takes the block size from each frame's header, on both the buffered and the streamed
 read paths. It therefore decodes frames of either block size, and one range file can hold both.
 
-### RAM cache compression optimization
-
-When the proxy promotes a range from the disk cache to the RAM cache, it stores the disk frame
-unchanged, compressed or store-mode, and never decompresses and recompresses it. Every promotion
-path does this. The RAM cache's size checks use the
-frame's size, so a compressible object takes its compressed size in RAM. For example, a 100 MiB log
-file that compresses to 25 MiB on disk counts as 25 MiB against `cache.max_ram_cache_size`.
-
 ### Multipart uploads
 
 Each part of a multipart upload takes the same decision as a single PUT. Each part's metadata

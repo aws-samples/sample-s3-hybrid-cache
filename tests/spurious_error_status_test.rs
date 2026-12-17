@@ -15,6 +15,7 @@
 //! Every test drives the real `HttpProxy::handle_request` over a loopback
 //! connection, so the request goes through the same dispatch a client's does.
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::collections::HashMap;

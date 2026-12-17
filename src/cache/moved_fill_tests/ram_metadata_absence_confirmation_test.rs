@@ -56,7 +56,7 @@
 //! construction. The BEFORE reading asserts that verdict, and `resident_ranges` asserts the
 //! resident document is the one-range snapshot at the moment the assertion is taken — not a
 //! re-read of the extended disk document, which is the way this test could pass for a
-//! timing reason. `MetadataCacheEntry::touch` updates `last_accessed` only, so reading the
+//! timing reason. `MetadataCache::get` moves the entry in the LRU order only, so reading the
 //! entry does not extend its `loaded_at`-anchored freshness window.
 //!
 //! # The covered branch is guarded too, and that guard is not a discriminator
@@ -112,7 +112,7 @@ struct Fixture {
 
 async fn disk_instance(cache_dir: &Path) -> DiskCacheManager {
     // Compression off so `.bin` size arithmetic never depends on a ratio.
-    let manager = DiskCacheManager::new(cache_dir.to_path_buf(), false, 1024, false, 1_048_576);
+    let manager = DiskCacheManager::new(cache_dir.to_path_buf(), false, false, 1_048_576);
     manager
         .initialize()
         .await
@@ -125,7 +125,7 @@ impl Fixture {
         let dir = TempDir::new().unwrap();
         let cache_dir: PathBuf = dir.path().to_path_buf();
 
-        let reader = Arc::new(CacheManager::new_with_defaults(cache_dir.clone(), false, 0));
+        let reader = Arc::new(CacheManager::new_with_defaults(cache_dir.clone()));
         let reader_disk = Arc::new(RwLock::new(disk_instance(&cache_dir).await));
         let range_handler = RangeHandler::new(reader.clone(), reader_disk);
         let peer = disk_instance(&cache_dir).await;
@@ -309,7 +309,7 @@ async fn range_lookup_confirms_absence_against_shared_storage_before_reporting_a
     // The divergence window must still be open, or the assertion below could pass because
     // the resident entry went stale and was re-read from disk — a timing pass, not a
     // verdict. Asserted immediately before the reading, and reading the entry does not
-    // extend its freshness (`touch` moves `last_accessed`, `is_stale` reads `loaded_at`).
+    // extend its freshness (`get` moves the LRU order, its age check reads `loaded_at`).
     assert_eq!(
         f.resident_ranges(SUBJECT_KEY).await,
         Some(1),

@@ -10,7 +10,7 @@ This page lists the configuration fields of Hybrid Cache for Amazon S3, with the
 - [Write cache configuration](#write-cache-configuration)
 - [Cache rules](#cache-rules)
 - [Cache expiration scenarios](#cache-expiration-scenarios)
-- [RAM-disk cache coherency](#ram-disk-cache-coherency)
+- [Eviction activity window](#eviction-activity-window)
 - [Cache hit performance tuning](#cache-hit-performance-tuning)
 - [Range request optimization](#range-request-optimization)
 - [Eviction configuration](#eviction-configuration)
@@ -51,6 +51,7 @@ Some fields are accepted and have no effect. A config that sets one still loads,
 - `metrics.include_cache_stats`, `metrics.include_compression_stats` and `metrics.include_connection_stats`, when set to `false`.
 - `health.check_interval` and `cache.initialization.parallel_scan`, `scan_timeout` and `progress_logging` (environment variables `PARALLEL_SCAN`, `SCAN_TIMEOUT` and `PROGRESS_LOGGING`; flags `--parallel-scan`, `--no-parallel-scan`, `--scan-timeout`, `--progress-logging` and `--no-progress-logging`), which share one warning logged when any is set to a value other than the default.
 - `cache.ram_cache_flush_threshold`, `cache.ram_cache_flush_on_eviction`, `cache.metadata_cache.stale_handle_max_retries`, `cache.shared_storage.consolidation_size_threshold`, `cache.shared_storage.tail_floor_bytes`, `cache.shared_storage.max_cached_objects`, `cache.shared_storage.lock_refresh_interval`, `cache.shared_storage.metadata_lock_timeout_ms`, `server.https_mode` and `compression.content_aware`, when present.
+- `cache.ram_cache_enabled`, `cache.max_ram_cache_size`, `cache.ram_cache_shard_count` and `cache.ram_cache_verification_interval` when present, the environment variable `RAM_CACHE_ENABLED` when set, and the flag `--ram-cache-enabled` when supplied, each with its own warning. A cache rule's `ram_cache_eligible` key is accepted and ignored the same way, and the rule's other fields apply.
 - `cache.shared_storage.recovery_max_concurrent`, when present, and `cache.shared_storage.orphan_recovery_enabled`, `orphan_recovery_interval`, `orphan_scan_timeout` and `orphan_max_per_cycle`, which share one warning logged when any is set to a non-default value. Public 2.8.4 honoured these five ([Configuration fields that are now ignored](UPGRADING.md#configuration-fields-that-are-now-ignored)).
 
 `cache.shared_storage.validation_frequency` is validated and has no effect, without a warning ([Validation scan](#validation-scan)). `cache.shared_storage.consolidation_size_threshold` (100 KiB to 10 MiB), `cache.shared_storage.tail_floor_bytes` (4 KiB to 1 GiB) and `dashboard.max_log_entries` (10 to 10,000) have no effect but are still range-checked, and a value outside the range fails startup.
@@ -115,9 +116,19 @@ representative load.
 
 A request holds its permit until its response body has finished streaming to the client or
 the connection drops. A write whose client disconnects keeps it until the proxy has finished
-the write with S3 and updated the cache. A background cache commit holds a share of it until
-the commit completes. The field therefore bounds concurrent transfers, and many large, slow transfers
-reach it sooner than their request rate suggests.
+the write with S3 and updated the cache. A streamed GET miss's cache write, whole-object or
+ranged, holds a GET-miss commit backlog slot instead of a share of the permit, so its request's
+permit is released when its response finishes. The backlog has 600 slots, or
+`server.max_concurrent_requests` if that is lower. While every slot is held, further streamed
+misses are served from S3 without being cached, counted in
+[`get_miss_commit_backlog_full_total`](METRICS_REFERENCE.md#cache-tee-backpressure). Three kinds of
+range the proxy fetches into memory instead are cached by a background store that takes a slot of
+the same backlog. They are a partly cached range's missing parts, page widening's fetch of a
+suffix whose object size is unknown, and a re-fetch of a missing range file. While every slot is
+held, such a range is served without being cached, counted in
+[`buffered_fill_backlog_full_total`](METRICS_REFERENCE.md#cache-tee-backpressure). The field
+therefore bounds concurrent transfers, and many large, slow transfers reach it sooner than their
+request rate suggests.
 
 A request over the limit is rejected at once with HTTP 503 `SlowDown` and a `Retry-After`
 header; it is never queued. AWS SDKs retry 503 responses with backoff.
@@ -130,6 +141,8 @@ These figures are derived from the code, not measured:
 
 - A hit on a range file written with 4 MiB LZ4 blocks holds about 8.25 MiB of decoder state on top of the hit figure above. The proxy writes 64 KiB blocks and reads the larger ones; see [Compression](COMPRESSION.md).
 - A hit served from several cached ranges in turn reads each of them the same way, so it is expected to hold about 3.9 MiB too.
+- A streamed cache miss whose cache write outlives its response holds a GET-miss commit backlog slot until its commit finishes. At most 600 such writes, or `max_concurrent_requests` if lower, run at once, so together they hold up to that many × 46 MiB ([What this limit actually covers](#what-this-limit-actually-covers)).
+- The background store of a range fetched into memory ([What this limit actually covers](#what-this-limit-actually-covers)) holds a backlog slot until it finishes, and the range's bytes until it has written them to the cache volume. It shares the buffer the range was fetched into rather than copying it. A partly cached range's missing parts are written one after another under one slot, so a part not yet written stays in memory while the parts before it wait to publish. The range is at most 8 MiB, or the bucket rule's `page_size` for a widened suffix, so each backlog slot holds at most the larger of 46 MiB and `page_size`. Tests show that a missing part's store shares its buffer and that a store releases its bytes once written. The other stores' sharing is not tested, the per-slot figure is derived and the total is not measured.
 
 Size three memory budgets together. They add up, none covers another, and nothing enforces a
 combined ceiling:
@@ -139,10 +152,8 @@ combined ceiling:
    [`server.max_inflight_buffer_bytes`](#in-flight-memory-ceiling), apart from S3's answers to
    writes already sent, which it counts but never refuses. At its default of `0` this budget
    has no bound.
-3. The RAM cache: `cache.max_ram_cache_size`, default 512 MiB (`536870912`).
-
-Size the instance from its measured peak resident memory under representative load.
-
+3. The metadata cache: on the order of 100-200 MiB at the default [`cache.metadata_cache.max_entries`](#metadata-cache).
+Memory that none of these use is left to the operating system's page cache, which keeps hot range files in memory. Size the instance from its measured peak resident memory under representative load.
 ### In-flight memory ceiling
 
 ```yaml
@@ -153,23 +164,45 @@ server:
 **`max_inflight_buffer_bytes`** (`u64`, default `0`, which disables it) caps the bytes held
 at once by the request and response bodies that the proxy buffers whole instead of
 streaming. Almost all of them are responses: range merges, page widening, buffered range
-serving, the recovery and tee fallbacks, and S3's answers to uploads and other writes, each at
-most 8 MiB. S3's answer to a `DeleteObjects` request, up to about 4 MiB, is held while the
+serving, the recovery and tee fallbacks, and S3's answers to uploads and other writes, each asking
+S3 for at most 8 MiB, or the bucket rule's `page_size` for page widening. Each counts from before it is
+filled until its last byte has been sent to the client. S3's answer to a `DeleteObjects` request, up to about 4 MiB, is held while the
 result is replayed to the connection. Every upload streams, so a request body counts only on
 the small verbs other than GET and PUT, such as a `DeleteObjects` POST, which a fixed 1 MiB
 bound covers. Streamed transfers do not count; [Memory impact](#memory-impact) bounds them.
 
 A request whose buffered body would take the total over the ceiling is rejected with HTTP
 503 `SlowDown` and `Retry-After`, as for `max_concurrent_requests`, before any upstream
-connection opens. S3's answer to a write the proxy has already sent is counted but never
+connection opens. A `page_widening` read is the first exception: when its Page would take the
+total over the ceiling, it is served as the client sent it, without widening, and counted in
+[`page_widening_served_unwidened_total`](METRICS_REFERENCE.md#inflight_memory). The second is a
+hedged second request to S3 for a missing part of a buffered range: it counts only while its
+answer is collected, so it can be refused after S3 has answered, and the client's request
+carries on with the first request's answer.
+A widened suffix counts the whole `page_size` even for a smaller object, and a widened read of
+an object of known size counts its largest Page, cut short at the object's end. A buffered
+range that S3 answers with more bytes than were asked for, such as the whole object, counts
+every byte S3 sent. When those bytes do not fit, the proxy refuses them after S3 has answered
+and asks S3 for the client's own range. The client receives 503 `SlowDown` only if that
+answer does not fit either. With the
+ceiling below a rule's `page_size`, its reads are widened only if the object's size is known
+and the Pages fit. That covers an object no larger than the ceiling, and a read inside a
+larger object's last Page when that Page fits. When the cache rules load, the proxy logs a
+warning naming the rule, its `page_size` and the ceiling, and logs it again only when the set
+of such rules changes. Set the ceiling to at least the largest `page_size` your
+rules use. S3's answer to a write the proxy has already sent is counted but never
 refused, so `reserved_bytes` can exceed `ceiling_bytes` while such answers are held. A request
 that re-fetches the same range internally counts once, at the
-larger of the two sizes. Startup validation rejects a non-zero value below 1 MiB
+larger of the two sizes, and a range assembled from cached and fetched parts counts once, at
+its own length. While it copies the parts into one buffer it also holds the parts, uncounted:
+about twice its length, more where a fetched part overlaps a cached one. No test measures this. A background cache write that keeps part of a buffered range after its response
+is sent counts toward the GET-miss commit backlog instead ([Memory impact](#memory-impact)).
+Startup validation rejects a non-zero value below 1 MiB
 (`1048576`), the bound on a single buffered request body.
 
-To size it on an instance with `M` bytes of RAM, start at `M / 4 - cache.max_ram_cache_size`
+To size it on an instance with `M` bytes of RAM, start at `M / 8`
 and adjust against `inflight_memory.peak_reserved_bytes` under real traffic. With 4 GiB of
-RAM and the default 512 MiB RAM cache, that gives 512 MiB:
+RAM, that gives 512 MiB:
 
 ```yaml
 server:
@@ -362,9 +395,6 @@ server:
 cache:
   cache_dir: "./tmp/cache"
   max_cache_size: 10737418240     # 10 GiB (default)
-  ram_cache_enabled: true         # default false
-  max_ram_cache_size: 536870912   # 512 MiB (default)
-  ram_cache_shard_count: 8        # default 8, range 1-256
   eviction_algorithm: "tinylfu"   # the only algorithm
 ```
 
@@ -372,29 +402,11 @@ cache:
 
 **`cache_dir`** is the root of the cache on disk, normally the cache volume's mount point. Its layout is described in [Cache directory structure](CACHE_INTERNALS.md#cache-directory-structure).
 
-**`ram_cache_shard_count`** (`usize`, default `8`, range `1–256`)
-
-Splits the RAM cache into this many shards, each with its own lock, so requests for keys in different shards do not contend. Each shard holds `max_ram_cache_size / effective_shard_count`, which is 64 MiB at the defaults. An entry larger than one shard is served from disk instead of the RAM cache.
-
-More shards lower lock contention when hundreds of requests hit distinct keys at once. Fewer shards give each shard more room, which suits workloads dominated by a few large objects. Each shard evicts on its own, so with an uneven key distribution the RAM cache can hold less than `max_ram_cache_size` in total.
-
-#### RAM sizing and the admission ceiling
-
-The RAM cache admits any single entry up to 64 MiB (`67108864` bytes). This admission ceiling is fixed, not a configuration field, and applies to every entry, whether or not [page-aligned range caching](CACHE_READ_PATHS.md#page-aligned-range-caching) is enabled. To keep every shard at least that large, the proxy clamps the effective shard count:
-
-```text
-effective_shard_count = min(ram_cache_shard_count, max(1, max_ram_cache_size / 67108864))
-```
-
-When the clamp lowers the shard count below `ram_cache_shard_count`, the proxy logs a startup warning that suggests a larger `max_ram_cache_size`. The default 512 MiB with 8 shards needs no clamp; a 256 MiB cache with 8 configured shards runs 4.
-
-An admitted entry can still be evicted: a 64 MiB shard holds few large entries, so it can evict a hot one while other shards sit idle. To keep `N` hot entries of up to 64 MiB resident, set `max_ram_cache_size` to at least `N × 67108864`.
-
 **`eviction_algorithm`** takes `"tinylfu"`, the default and only algorithm, a simplified frequency-recency hybrid. `"lru"` is accepted as another name for it and logs a startup warning; set `"tinylfu"` or remove the field.
 
 ### Metadata cache
 
-A RAM cache of parsed `.meta` files, separate from the RAM cache of object data, so HEAD
+A RAM cache of parsed `.meta` files, so HEAD
 requests and GET freshness checks can skip a disk read. See
 [RAM metadata cache](CACHE_INTERNALS.md#ram-metadata-cache) for how it stays consistent
 across a fleet.
@@ -416,7 +428,7 @@ re-reads, not S3 re-fetches; S3 freshness is governed by the TTLs.
 
 **`max_entries`** (`usize`, default `100000`, range 100-1000000): entry cap. Each entry
 holds one object's parsed metadata, roughly 1-2 KiB, so the default cap uses on the order of
-100-200 MiB. It is a separate budget from `max_ram_cache_size`.
+100-200 MiB.
 
 A value outside either range is used as configured and logs a startup warning.
 
@@ -438,7 +450,7 @@ cache:
 
 **`cache.trust_unverified_ranges`** (`bool`, default `false`) applies to every bucket. A range whose cached metadata or pending journal entry records no file identity may hold another object version's bytes, and every range a 2.x release cached is such a range. At `false` the proxy refuses such a range, fetches it from S3 and caches it again with an identity, counted in [`atomic_metadata.unverified_ranges_refused`](METRICS_REFERENCE.md#atomic_metadata). It also discards a part layout that carries no version mark, as every layout a 2.x release or 3.0.0 recorded does, and fetches each of its parts from S3 once. See [Cache integrity](../SECURITY.md#cache-integrity).
 
-Set `true` only where objects are never overwritten in place outside the proxy, to keep a cache volume that a 2.x release populated warm after upgrading. `true` serves those ranges, but not part layouts: a part layout the proxy has not checked is still fetched from S3 once. It also serves ranges that a 2.x release from public 1.9.7 may have stored from an error reply. An S3 XML error reply is still refused. A non-XML error body, such as an intermediary's HTML error page or an S3-compatible origin's JSON error, is served as object data. Every other check stays on. Ranges that record a file identity are still checked, fills of another version are still dropped, and the RAM cache still checks the cache volume's metadata. A range with no identity that starts at an object's first byte and ends before its last is still fetched again.
+Set `true` only where objects are never overwritten in place outside the proxy, to keep a cache volume that a 2.x release populated warm after upgrading. `true` serves those ranges, but not part layouts: a part layout the proxy has not checked is still fetched from S3 once. It also serves ranges that a 2.x release from public 1.9.7 may have stored from an error reply. An S3 XML error reply is still refused. A non-XML error body, such as an intermediary's HTML error page or an S3-compatible origin's JSON error, is served as object data. Every other check stays on. Ranges that record a file identity are still checked, and fills of another version are still dropped. A range with no identity that starts at an object's first byte and ends before its last is still fetched again.
 
 ## Time-to-live (TTL) configuration
 
@@ -474,7 +486,7 @@ A client that sends a HeadObject before each download, as the AWS CRT transfer c
 
 ### PUT TTL
 
-`put_ttl` (default `1h`) is how long an object in the write cache stays valid before its first GET. It is shorter than `get_ttl` by default because an uploaded object may never be read. The first GET within `put_ttl` makes one conditional request to S3 to learn the object's `Last-Modified`, serves the cached bytes and moves the entry onto `get_ttl`; see [TTL transition on first read](#how-write-caching-works). Later reads do not extend it. An object not read within `put_ttl` stays cached, and its next GET revalidates it with S3 before serving it. The write cache stores objects on disk only, not in the RAM cache.
+`put_ttl` (default `1h`) is how long an object in the write cache stays valid before its first GET. It is shorter than `get_ttl` by default because an uploaded object may never be read. The first GET within `put_ttl` makes one conditional request to S3 to learn the object's `Last-Modified`, serves the cached bytes and moves the entry onto `get_ttl`; see [TTL transition on first read](#how-write-caching-works). Later reads do not extend it. An object not read within `put_ttl` stays cached, and its next GET revalidates it with S3 before serving it.
 
 ### Incomplete upload TTL
 
@@ -522,7 +534,10 @@ The `CompleteMultipartUpload` body is bounded by `max_complete_body_bytes`; see
 **TTL transition on first read.** The first GET of an object in the write cache clears its
 `is_write_cached` flag and sets its expiry to `get_ttl` from that moment. This happens once:
 later reads do not extend it, and the object then follows the read cache's expiry rules
-([Rules are re-evaluated on each read](#rules-are-re-evaluated-on-each-read)). An object
+([Rules are re-evaluated on each read](#rules-are-re-evaluated-on-each-read)). A proxy that
+loaded the key's metadata into memory before another proxy wrote the object can make the
+transition on a later GET, within `metadata_cache.refresh_interval` (default 5 s), rather than
+on its first; that first GET is still judged against the written version. An object
 never read expires after `put_ttl`: its next read revalidates it with S3, and eviction reclaims
 it before unexpired data.
 
@@ -685,7 +700,9 @@ The file holds an optional `$schema` reference plus an ordered `rules` array. Ea
 }
 ```
 
-**Optional per-rule fields**: `get_ttl`, `head_ttl`, `put_ttl`, `read_cache_enabled`, `write_cache_enabled`, `compression_enabled`, `ram_cache_eligible`, `evaluate_conditions_from_cache`, `page_widening`, `page_size`, `hedging_enabled`, `hedge_trigger_after`, `hedge_max_per_request`
+**Optional per-rule fields**: `get_ttl`, `head_ttl`, `put_ttl`, `read_cache_enabled`, `write_cache_enabled`, `compression_enabled`, `evaluate_conditions_from_cache`, `page_widening`, `page_size`, `hedging_enabled`, `hedge_trigger_after`, `hedge_max_per_request`
+
+A rule may also carry `ram_cache_eligible`, which is accepted and ignored: the rules file still loads, the rule's other fields apply, and the proxy logs one warning naming the key.
 
 **`get_ttl` and `head_ttl` are independent per rule.** Neither is derived from or clamped to the other. A rule setting `get_ttl: "0s"` without `head_ttl` leaves HEAD requests for matching keys answerable from cache for the resolved `head_ttl` (default 60s). A prefix that must reach S3 on every read, so that S3 evaluates IAM for each request, needs both `get_ttl` and `head_ttl` at `"0s"`, because each covers a different request class. The example also sets `evaluate_conditions_from_cache: false`, so that a lone `If-Match` or `If-Range` GET is forwarded as the client sent it:
 
@@ -695,7 +712,7 @@ The file holds an optional `$schema` reference plus an ordered `rules` array. Ea
 
 See [Zero TTL revalidation](CACHING.md#zero-ttl-revalidation) for what each field closes.
 
-**`page_widening` / `page_size` (page-aligned range caching / range read widening).** `page_widening` (bool, default `false`) enables widening a small ranged GET for matching keys into a fixed-size, page-aligned fetch; `page_size` (bytes, default `16777216` = 16 MiB when `page_widening` is enabled without specifying it) sets the page size `P`. `page_size` must be `> 0` and `<= 67108864` (64 MiB) for any rule enabling `page_widening`, validated at startup and on hot reload; an out-of-range value invalidates the rule set (see [Validation](#validation)). Off by default and never enabled globally: only an explicit rule enables it, since amplification is workload-dependent.
+**`page_widening` / `page_size` (page-aligned range caching / range read widening).** `page_widening` (bool, default `false`) enables widening a small ranged GET for matching keys into a fixed-size, page-aligned fetch; `page_size` (bytes, default `16777216` = 16 MiB when `page_widening` is enabled without specifying it) sets the page size `P`. `page_size` must be `> 0` and `<= 67108864` (64 MiB) for any rule enabling `page_widening`, validated at startup and on hot reload; an out-of-range value invalidates the rule set (see [Validation](#validation)). Off by default and never enabled globally: only an explicit rule enables it, since amplification is workload-dependent. With [`server.max_inflight_buffer_bytes`](#in-flight-memory-ceiling) set, a widened read counts its Page against the ceiling, and one the ceiling cannot hold is served without widening.
 
 **Check eligibility before enabling.** Widening applies only when `range` is absent from the request's SigV4 `SignedHeaders`. The AWS CLI and every official AWS SDK sign `Range`, so enabling this for a CLI/SDK workload has no effect and produces no error: requests fall through to the ordinary range path and increment `page_cache.skipped_signed_range`. Read [Eligibility: which clients can use this](CACHE_READ_PATHS.md#eligibility-which-clients-can-use-this) first, then [Page-aligned range caching](CACHE_READ_PATHS.md#page-aligned-range-caching) for the mechanism.
 
@@ -774,11 +791,6 @@ For the key `my-bucket/reports/q3.csv`:
 
 The first rule supplies `get_ttl` and the second supplies `compression_enabled`; the result combines both.
 
-Two invariants are applied after resolution:
-
-- `get_ttl == 0s` forces `ram_cache_eligible = false` (RAM cache bypasses revalidation, which would serve stale data).
-- `read_cache_enabled == false` forces `ram_cache_eligible = false`.
-
 ### Hot reload and error resilience
 
 The proxy re-reads `cache_rules.json` on a staleness threshold (`bucket_settings_staleness_threshold`, default 60s), whether or not the file changed. Once the threshold has elapsed, the next request re-reads the file and recompiles the rule set, with no restart. A request waits at most 100 ms for that read, so a slow read takes effect on a later request. An edit that lands while a read is already in flight is picked up by the following read, at most about twice the threshold later. Within the threshold the in-memory rule set is reused without touching disk. The pattern set is compiled once per successful load, never per request.
@@ -833,23 +845,15 @@ multipart, and incomplete-upload cleanup) live in
 
 For the fields that drive them, see [Time-to-live (TTL) configuration](#time-to-live-ttl-configuration).
 
-## RAM-disk cache coherency
-
-These fields bound how long the RAM cache serves bytes without checking them against the cache volume. [RAM-disk cache coherency](CACHE_INTERNALS.md#ram-disk-cache-coherency) describes the mechanism.
-
+## Eviction activity window
 ```yaml
 cache:
-  ram_cache_verification_interval: "1s"   # default 1s, range 0-60s
   ram_cache_flush_interval: "10s"         # default 10s, range 10-600s
 ```
-
 | Field | Default | Range | Meaning |
 |---|---|---|---|
-| `ram_cache_verification_interval` | `1s` | `0s` to `60s` | How long a RAM cache hit is served without comparing its ETag with the object's `.meta` file. `0s` checks every hit |
-| `ram_cache_flush_interval` | `10s` | `10s` to `600s` | Eviction keeps an entry that a peer accessed within twice this interval. It does not set how often RAM cache hits are written to disk |
-
-Past `ram_cache_verification_interval`, the next hit reads the `.meta` file once. On a mismatch, or if the object is gone, the proxy drops the key's RAM ranges and serves from disk; if the read fails, it serves the RAM copy. The check confirms only that the RAM copy matches the cache volume, so `get_ttl` still governs revalidation with S3, and it is separate from `metadata_cache.refresh_interval`, which bounds the RAM copy of metadata. The access statistics behind eviction are written from RAM to disk every 5 seconds, in batches of up to 10,000 entries; neither figure is configurable, and no `/metrics` field counts these writes or the verification reads.
-
+| `ram_cache_flush_interval` | `10s` | `10s` to `600s` | Eviction keeps an entry that a peer accessed within twice this interval, and rebuilds its view of that activity every half of it. It sets no flush |
+A value outside the range falls back to `10s` with a startup warning. The access statistics behind eviction are written from RAM to disk every 30 seconds, at each proxy's own offset within the period, chosen when it starts, and sooner when 10,000 distinct entries are waiting. Neither figure is configurable. The [`cache_hit_buffer`](METRICS_REFERENCE.md#cache_hit_buffer) section of `/metrics` counts these writes.
 ## Cache hit performance tuning
 
 ### Full-object check threshold
@@ -868,7 +872,7 @@ cache:
   disk_streaming_threshold: 1048576  # 1 MiB (default)
 ```
 
-A cached range at or above this size is streamed from disk in chunks instead of being read into memory whole. RAM cache hits are served from memory whatever this setting. Lower it when memory is short and many large ranges are served at once.
+A cached range at or above this size is streamed from disk in chunks instead of being read into memory whole. Lower it when memory is short and many large ranges are served at once.
 
 ### Compression batch size
 
@@ -886,7 +890,7 @@ cache:
   # max_metadata_file_bytes: 4194304  # 4 MiB (default)
 ```
 
-The largest `.meta` file the proxy reads. A larger file is treated as corrupt without being read, so an oversized file is not loaded. The cap applies to range lookups in the disk cache, validation against HEAD, range invalidation, and the RAM-hit recorder's extent read. Every other `.meta` read ignores the cap, including the lookup that serves a GET or HEAD when an object's metadata is not in the RAM metadata cache, the HEAD-entry lookup, the RAM-hit ETag check, TTL refresh, the write cache, eviction and journal consolidation. A typical `.meta` file is about 2 KiB. Leave this field unset; the default is 4 MiB. A value below 64 KiB (65536) is raised to 64 KiB with a startup warning, because a cap below a real `.meta` size turns every read of that object into a miss and a rewrite.
+The largest `.meta` file the proxy reads. A larger file is treated as corrupt without being read, so an oversized file is not loaded. The cap applies to range lookups in the disk cache, validation against HEAD and range invalidation. Every other `.meta` read ignores the cap, including the lookup that serves a GET or HEAD when an object's metadata is not in the RAM metadata cache, the HEAD-entry lookup, TTL refresh, the write cache, eviction and journal consolidation. A typical `.meta` file is about 2 KiB. Leave this field unset; the default is 4 MiB. A value below 64 KiB (65536) is raised to 64 KiB with a startup warning, because a cap below a real `.meta` size turns every read of that object into a miss and a rewrite.
 
 ### Metadata I/O concurrency
 
@@ -895,7 +899,7 @@ cache:
   # metadata_io_concurrency: 32  # (default)
 ```
 
-The most blocking metadata reads run at once by range lookups in the disk cache, validation against HEAD, range invalidation, and the RAM-hit recorder's extent read. Further such reads wait their turn. Each of the proxy's disk cache handles holds its own limit, so the total for one proxy can exceed it. Every other `.meta` read takes no part in the limit, including the lookup that serves a GET or HEAD on a RAM metadata-cache miss. Lower it, for example to 16, on a constrained NFS mount; raise it, for example to 64, on a local SSD cache with many cores. A value of 0 is raised to 1 with a startup warning.
+The most blocking metadata reads run at once by range lookups in the disk cache, validation against HEAD and range invalidation. Further such reads wait their turn. Each of the proxy's disk cache handles holds its own limit, so the total for one proxy can exceed it. Every other `.meta` read takes no part in the limit, including the lookup that serves a GET or HEAD on a RAM metadata-cache miss. Lower it, for example to 16, on a constrained NFS mount; raise it, for example to 64, on a local SSD cache with many cores. A value of 0 is raised to 1 with a startup warning.
 
 ### Partial range commit ratio
 
@@ -968,8 +972,8 @@ cache:
 
 | Field | Meaning |
 |---|---|
-| `lock_acquire_wait_budget` | How long a metadata lock acquisition waits before the request fails; see [Metadata lock timing](#metadata-lock-timing) |
-| `lock_max_retries` | How many attempts a retrying metadata lock acquisition makes |
+| `lock_acquire_wait_budget` | How long a range fill, eviction or cleanup waits for a metadata lock before giving up; see [Metadata lock timing](#metadata-lock-timing) |
+| `lock_max_retries` | How many times an operation that retries a metadata lock, such as a PUT cached on write or an invalidation, retries before giving up |
 | `consolidation_interval` | How often each proxy applies the journals to the `.meta` files. Each cycle applies whatever the journals hold |
 | `validation_max_duration`, `validation_threshold_warn`, `validation_threshold_error` | The validation scan's time budget and logging thresholds; see [Validation scan](#validation-scan) |
 | `shard_fold_interval`, `shard_fold_max_duration` | The shortest interval between size folds, and the time budget of one pass; see [Size fold cadence](#size-fold-cadence) |
@@ -1001,11 +1005,11 @@ Two fields bound a metadata lock acquisition, in different ways:
 | Field | Bounds | Default |
 |---|---|---|
 | `lock_acquire_wait_budget` | How long a budgeted acquisition waits | `5s` (range `1s` to `300s`) |
-| `lock_max_retries` | How many attempts a retrying acquisition makes, with exponential backoff | `5` (range 1 to 20) |
+| `lock_max_retries` | How many times a retrying acquisition retries, which with its backoff also bounds how long it waits | `5` (range 1 to 20) |
 
-The `.meta` write, eviction and cleanup paths use the budget. Both kinds of acquisition poll with non-blocking attempts, so no thread waits in the kernel while a peer holds the lock. When the budget runs out, the request fails with a retryable contention error and nothing on disk has changed; a client retry normally succeeds. A sustained non-zero `cache.metadata_lock_wait_budget_expired_total` means requests are failing rather than waiting, and the budget is short for how long locks are held on your volume.
+Range fills, multipart uploads cached on write, eviction and cleanup use the budget. A PUT cached on write, a whole-object cache write, the invalidations after a write, removing a cached HEAD response and repairing an entry whose ETag marks an empty object retry instead. They wait 100 ms before the first retry, doubling to at most 5 s. The default 5 retries give up after about 3.1 s and 20 after about 76 s, plus the time the attempts themselves take. Each proxy queues its own waiters for one lock and grants it to them in arrival order. Only the waiter whose turn it is tries the lock, with non-blocking attempts, so no thread waits in the kernel while another proxy holds it. A retrying operation passes its turn on between attempts. When the budget or the retries run out, the waiting operation gives up and nothing on disk has changed. A cache write that gives up, such as a range fill, is not cached and the client's response is unaffected. The invalidation that follows a write or DELETE through the proxy is retried in the background until it lands. If removing a cached HEAD response gives up, the proxy logs a warning and does not retry it. A sustained non-zero `atomic_metadata.metadata_lock_wait_budget_expired_total` means budgeted operations are giving up rather than waiting, and the budget is short for how long locks are held on your volume. `cache.metadata_lock_retry_exhausted_total` counts the retrying operations that gave up.
 
-The proxy never takes a lock by deciding that its holder is dead, and no field enables that. A `flock` cannot go stale: the kernel releases it when the holding process exits, and the NFS server releases it when the holder's lease expires, whatever the budget. Neither EFS nor FSx states its lease duration, so tune the budget against the hold time you can measure, `metadata_lock_hold_time_ms_total` divided by `metadata_lock_acquisitions_successful`. A lock released at lease expiry can also lose one metadata update; [Journal-based metadata writes](SHARED_STORAGE.md#journal-based-metadata-writes) explains when.
+The proxy never takes a lock by deciding that its holder is dead, and no field enables that. A `flock` cannot go stale: the kernel releases it when the holding process exits, and the NFS server releases it when the holder's lease expires, whatever the budget. Neither EFS nor FSx states its lease duration, so size the budget from the waits you can measure. A range fill waits behind every fill of the same object queued before it, so during one large download a fill can wait many times the mean hold time, `metadata_lock_hold_time_ms_total` divided by `metadata_lock_acquisitions_successful`. A rising `atomic_metadata.metadata_lock_wait_budget_expired_total` with a short mean hold time means fills of one object are queuing for its lock. A lock released at lease expiry can also lose one metadata update; [Journal-based metadata writes](SHARED_STORAGE.md#journal-based-metadata-writes) explains when.
 
 `lock_timeout`, the `LOCK_TIMEOUT` environment variable and the `--lock-timeout` flag are accepted as other names for `lock_acquire_wait_budget`. `eviction_lock_timeout` is a separate field for the fleet's eviction lock, which is also a `flock` and is never broken.
 
@@ -1312,7 +1316,20 @@ ending with that suffix. Exact matches take precedence; among suffix matches the
 wins. The proxy load-balances across the listed IPs for both kinds. An exact entry gets its
 distributor at startup. A hostname matched by a suffix entry gets its own distributor, holding
 that entry's IPs, on its first request, so the first connection to each such hostname goes to
-the entry's first listed IP and later ones round-robin.
+the entry's first listed IP and later ones round-robin. An exact key covers that one hostname,
+so virtual-hosted requests to buckets under it need a `*.` key as well. A bare `*` key is a
+catch-all: it matches every hostname that no other key matches. A name under `localhost` that
+no key matches resolves to the loopback address.
+
+**Letter case and a trailing dot**: matching ignores both, in the keys and in the
+requested hostname, so `S3.US-WEST-2.AMAZONAWS.COM.` matches the key
+`s3.us-west-2.amazonaws.com`. A suffix key matches only hostnames that end with the
+suffix after its dot, so `*.mrap.example` does not match `mrap.example` itself. Two keys that
+differ only in case or a trailing dot keep one entry, the one already written in lower case
+or else the one that sorts first, and the proxy logs a warning naming both. A suffix key of
+dots alone, such as `*.`, matches no hostname: the proxy ignores it and logs a warning naming
+it at startup. Every spelling of one hostname shares one IP distributor and one
+connection-pool metrics key, the hostname in lower case without the trailing dot.
 
 **Registration cap**: each hostname a suffix entry matches takes one
 [`max_registered_endpoints`](#connection-pooling) slot, from the same pool as
@@ -1756,7 +1773,6 @@ the configuration file.
 | `HTTPS_PORT` | `server.https_port` | `HTTPS_PORT=443` |
 | `MAX_CONCURRENT_REQUESTS` | `server.max_concurrent_requests` | `MAX_CONCURRENT_REQUESTS=1000` |
 | `CACHE_DIR` | `cache.cache_dir` | `CACHE_DIR=/var/cache/s3-proxy` |
-| `RAM_CACHE_ENABLED` | `cache.ram_cache_enabled` | `RAM_CACHE_ENABLED=true` |
 | `WRITE_CACHE_ENABLED` | `cache.write_cache_enabled` | `WRITE_CACHE_ENABLED=true` |
 | `PARALLEL_SCAN` | `cache.initialization.parallel_scan` (no effect) | `PARALLEL_SCAN=true` |
 | `PROGRESS_LOGGING` | `cache.initialization.progress_logging` (no effect) | `PROGRESS_LOGGING=true` |
@@ -1796,7 +1812,7 @@ The [example configurations](examples/) are complete YAML files you can start th
 |---|---|
 | [Development](examples/config-development.yaml) | Local cache, debug logging, unprivileged ports, dashboard on loopback |
 | [Production](examples/config-production.yaml) | Standard ports, the TLS proxy listener, a cache volume shared by a fleet, OTLP export |
-| [Large cache](examples/config-high-performance.yaml) | 1 TiB disk cache and 10 GiB RAM cache, long-lived connections, slower dashboard polling |
+| [Large cache](examples/config-high-performance.yaml) | 1 TiB disk cache, long-lived connections, slower dashboard polling |
 
 ```bash
 s3-proxy --config docs/examples/config-development.yaml  # Start with the development profile
@@ -1808,7 +1824,7 @@ The [annotated example configuration](../config/config.example.yaml) shows every
 
 ### High memory usage
 
-- Lower `cache.max_ram_cache_size` or `server.max_concurrent_requests`.
+- Lower `server.max_concurrent_requests`.
 - Set `server.max_inflight_buffer_bytes` to bound buffered bodies ([In-flight memory ceiling](#in-flight-memory-ceiling)).
 - Lower `connection_pool.max_idle_per_ip`, or `max_idle_per_host` with IP distribution off.
 - Turn the dashboard off if you do not use it: `dashboard.enabled: false`.
@@ -1826,8 +1842,8 @@ The [annotated example configuration](../config/config.example.yaml) shows every
 
 ### Slow performance
 
-- Keep `keepalive_enabled` at its default, `true`, and set `ram_cache_enabled: true` (default `false`) if memory allows.
-- Raise `max_idle_per_ip`, and `max_ram_cache_size` if memory allows.
+- Keep `keepalive_enabled` at its default, `true`.
+- Raise `max_idle_per_ip`.
 - Check `range_merge_gap_threshold` against the latency to the origin ([Range merging](#range-merging)).
 
 ### Connection issues

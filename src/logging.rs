@@ -1045,7 +1045,6 @@ impl LoggerManager {
     }
 
     /// Create an access log entry from HTTP request/response data
-    #[allow(clippy::too_many_arguments)]
     pub fn create_access_log_entry(
         &self,
         method: &str,
@@ -3091,7 +3090,6 @@ mod log_lifecycle_property_tests {
         // Make the subdirectory read-only (removes write permission)
         // This prevents deletion of files inside it on Unix
         let mut perms = std::fs::metadata(&readonly_dir).unwrap().permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
         {
             perms.set_readonly(true);
         }
@@ -3121,7 +3119,10 @@ mod log_lifecycle_property_tests {
                 // If rotate_logs itself errors (e.g. permission setup was a no-op),
                 // restore permissions and discard.
                 let mut perms = std::fs::metadata(&readonly_dir).unwrap().permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
+                #[expect(
+                    clippy::permissions_set_readonly_false,
+                    reason = "test cleanup: restores write access so the temporary directory can be deleted"
+                )]
                 {
                     perms.set_readonly(false);
                 }
@@ -3132,7 +3133,10 @@ mod log_lifecycle_property_tests {
 
         // Restore permissions so tempfile can clean up the directory
         let mut perms = std::fs::metadata(&readonly_dir).unwrap().permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "test cleanup: restores write access so the temporary directory can be deleted"
+        )]
         {
             perms.set_readonly(false);
         }

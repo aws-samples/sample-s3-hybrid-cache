@@ -264,12 +264,11 @@ impl S3ClientApi for Origin {
 // ── The cache ────────────────────────────────────────────────────────────────
 
 /// A config with the confounds off: no download coordination (the waiter path would replace
-/// the inline revalidation), no RAM range tier (a RAM hit answers before the disk read), and
+/// the inline revalidation), and
 /// the full-object shortcut skipped so the range-specific lookup is the one under test.
 fn config(streaming_threshold: u64, get_ttl: Duration) -> Arc<Config> {
     let mut config = Config::default();
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.full_object_check_threshold = 1;
     config.cache.disk_streaming_threshold = streaming_threshold;
     config.cache.get_ttl = get_ttl;
@@ -861,7 +860,6 @@ async fn item3_a_peer_overwrite_inside_the_ram_window_is_served_as_one_labelled_
     bounded(async {
         let mut c = Config::default();
         c.cache.download_coordination.enabled = false;
-        c.cache.ram_cache_enabled = false;
         c.cache.full_object_check_threshold = 1;
         let fixture = Fixture::new(Arc::new(c)).await;
         let key = "test-bucket/scn1/item3.bin";
@@ -888,7 +886,7 @@ async fn item3_a_peer_overwrite_inside_the_ram_window_is_served_as_one_labelled_
             fixture
                 .cache_manager
                 .get_metadata_cache()
-                .peek(key)
+                .get(key)
                 .await
                 .map(|m| m.object_metadata.etag)
                 .as_deref(),

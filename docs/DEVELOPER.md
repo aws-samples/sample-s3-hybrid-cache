@@ -84,8 +84,6 @@ configuration:
 
 - Victims are scored by `decayed_frequency(access_count, idle_secs)` in `src/cache.rs`: the
   access count halves for every `TINYLFU_HALF_LIFE_SECS` of idle time.
-- The RAM cache picks its victim with `shard_find_tinylfu_victim` in `src/ram_cache.rs`, reading
-  each entry's `access_count` and `last_accessed` atomics at eviction time.
 - The disk cache orders candidates with `CacheManager::byte_dimension_priority` in
   `src/cache.rs`: expired ranges first, then larger compressed size, then the decayed
   frequency, then `last_accessed`.
@@ -96,8 +94,7 @@ configuration:
 This is not the full TinyLFU algorithm from the research paper: it has no Count-Min Sketch, no
 doorkeeper Bloom filter for admission, and no window and main segments (W-TinyLFU). A hot entry
 that is idle keeps a higher score than a one-hit read, so a one-time scan does not flush the
-cache, and the bookkeeping is two atomics per entry. In the RAM cache the score ignores entry
-size, and victim selection scans the shard, O(entries in the shard) where LRU is O(1). GDSF
+cache, and the bookkeeping is two atomics per entry. GDSF
 (Greedy Dual Size Frequency) was considered for its size-aware byte hit rate and rejected as
 harder to implement and tune.
 
@@ -141,41 +138,50 @@ lists when a part request is and is not cached.
 ### RAM metadata cache
 
 `src/metadata_cache.rs` keeps `NewCacheMetadata` objects in RAM for both HEAD and GET. Each
-`MetadataCacheEntry` records `loaded_at` and `last_accessed` beside the metadata.
+entry records `loaded_at` beside the metadata, and its links in the recency list.
 
 - **One `.meta` for HEAD and GET, with independent TTLs.** HEAD freshness uses
   `head_expires_at` and GET freshness the object-level `expires_at`. A HEAD expiry does not delete
   the file, because the ranges may still be valid, and a GET expiry does not affect HEAD validity.
 - **LRU, not TinyLFU.** Metadata entries are all about the same size (about 1 to 2 KB), so
-  frequency scoring adds nothing; eviction pops the front of `lru_order`.
+  frequency scoring adds nothing. Eviction removes the head of a doubly linked recency list and
+  a hit moves its entry to the tail, each in a constant number of steps.
+- **One `std::sync::Mutex`, never held across an `.await`.** A `tokio::sync` lock released while
+  tasks are queued on it is granted to the first of them whether or not it is running, so every
+  hit would wait for tasks the runtime had not polled yet. The sections under the lock do no I/O,
+  so a synchronous lock fits; the methods stay `async` and complete on their first poll.
 - **No per-key lock on the request path.** `CacheManager::get_metadata_cached` checks the RAM
   cache and, on a miss, reads the `.meta` without a lock, so concurrent misses for one key each
   read the file.
-- **Stale file handle recovery for NFS.** The `.meta` reader retries `ESTALE` up to 3 times
-  (after 50, 100 and 150 ms). A read still stale after that is a cache miss, and the `.meta` is
-  not deleted.
+- **Stale file handles on NFS.** A HEAD's metadata cache miss reads the `.meta` once, and a stale
+  handle (`ESTALE`) sends the request to S3. A GET's failed first read is read again through the
+  retrying classifier (`CacheManager::probe_entry_for_append_md5`), as is the disk cache's range
+  lookup (`DiskCacheManager::get_metadata`). Each retries `ESTALE` up to 3 times (after 50, 100
+  and 150 ms) and counts it, and a read still stale after that is a cache miss; the `.meta` is
+  not deleted. A stat that meets `ESTALE` reads as no `.meta`, so that request is an ordinary
+  miss and is not counted.
 
 A hot entry's metadata is served from memory with no disk read. The costs are the memory for the
 metadata cache (see [Memory use](CACHE_INTERNALS.md#memory-use)) and up to one refresh interval
 of staleness.
 
-### RAM-disk cache coherency
-
-RAM cache hits do not update disk metadata by themselves, which would skew eviction, and direct
+### Cache-hit statistics and the journal
+Cache hits do not write disk metadata directly: direct
 metadata writes from several proxies on shared NFS storage would race. The proxy batches the
 updates through a journal:
 
-- Cache-hit updates (TTL refresh, access count) are buffered in RAM by `CacheHitUpdateBuffer`
-  (`src/cache_hit_update_buffer.rs`), recorded through `DiskCacheManager::record_range_access` for disk hits. RAM hits are queued for
-  one background task that records them into the buffer with `CacheHitUpdateBuffer::record_access_update`.
-- The buffer is flushed every 5 seconds to a per-proxy journal file under `metadata/_journals/`.
+- Cache-hit access-count updates are buffered in RAM by `CacheHitUpdateBuffer`
+  (`src/cache_hit_update_buffer.rs`), recorded through `DiskCacheManager::record_range_access`.
+- The buffer is flushed every 30 seconds, at an offset within the period that a hash of the
+  instance ID (`flush_phase`) chooses when the proxy starts, to a per-proxy journal file under
+  `metadata/_journals/`.
 - `JournalConsolidator` applies journal entries to the metadata files under each key's slot
   lock; the entry types are `JournalOperation` in `src/journal_manager.rs`. It tries each key's
   lock once and skips a contended key until the next cycle.
 
-[RAM-disk cache coherency](CACHE_INTERNALS.md#ram-disk-cache-coherency) describes the mechanism
-in full. The costs are a delay before statistics reach the `.meta` (the 5-second buffer plus the
-consolidation interval), memory for pending updates up to the 10,000-entry buffer ceiling, and
+[Cache-hit statistics and the journal](CACHE_INTERNALS.md#cache-hit-statistics-and-the-journal) describes the mechanism
+in full. The costs are a delay before statistics reach the `.meta` (up to 30 seconds in the buffer plus
+the consolidation interval), memory for pending updates up to the 10,000-entry buffer ceiling, and
 background I/O for consolidation.
 
 ### Coordinated cache initialization
@@ -196,7 +202,6 @@ Keys are path-only (no hostname) with no leading slash; `normalize_cache_key` st
 ```
 
 - Full object: `my-bucket/path/to/object.txt` (`CacheManager::generate_cache_key`)
-- Range in the RAM cache: `my-bucket/path/to/object.txt:range:0:8388607` (`generate_ram_range_key`)
 
 For a virtual-hosted or access-point request, `generate_cache_key` prefixes the bucket or
 access-point name taken from the `Host` header, so path-style and virtual-hosted requests for the
@@ -377,20 +382,6 @@ Until then, a GET for that part number goes to S3, even when a full-object GET h
 every byte of the object. Later requests for the part can be served from the cache; see
 [Part number cache](CACHE_READ_PATHS.md#part-number-cache).
 
-### TTL expiry in the RAM cache
-
-RAM range entries carry no expiry of their own: `shard_find_tinylfu_victim` scores entries by
-decayed frequency and recency only, so a live entry can be evicted before one whose object has
-expired. The disk cache does sort TTL-expired ranges first; see
-[Range-level granularity](EVICTION.md#range-level-granularity).
-
-### RAM cache eviction scan
-
-RAM victim selection scans every entry in the shard (O(entries in the shard)) on each eviction,
-so a very large number of entries per shard makes RAM eviction slower. Raising
-`ram_cache_shard_count` shortens each scan. Disk eviction reads a bounded prefix of a per-shard
-index instead; see [Eviction flow](EVICTION.md#eviction-flow).
-
 ## Testing strategy
 
 ### Running the suite
@@ -400,7 +391,15 @@ cargo test --release  # everything; always use --release
 cargo test --release --lib  # in-crate unit tests only
 cargo test --release --test group_readpath -- integration_test:: --skip s3_integration_test:: --skip download_coordination_integration_test::  # one test file inside a group
 cargo test --release -- --nocapture  # with test output
+cargo nextest run --release  # every test except the doctests, each in its own process
+cargo test --release --doc  # the doctests, which nextest does not run
 ```
+`cargo test --release` runs the whole suite. `cargo nextest run --release` runs the same tests with
+the settings in `.config/nextest.toml`, and the maintainers use it before each release. It runs tests
+from every binary in parallel, where `cargo test` runs one binary at a time, and it runs each test
+that has a timing budget with no other test beside it. Install it with
+`cargo install cargo-nextest --locked --version 0.9.152`, or download a pre-built binary from
+[the cargo-nextest installation guide](https://nexte.st/docs/installation/pre-built-binaries/).
 
 The integration tests build as a few dozen binaries, not one per file. `Cargo.toml` sets
 `autotests = false`, so a new `tests/*.rs` file is not built or run until it is registered, in
@@ -410,7 +409,8 @@ one of two ways:
   its subject. Its tests then run inside that group binary as `<stem>::<test>`.
 - Give it a `[[test]]` entry in `Cargo.toml`, with a comment giving the reason, when its verdict
   depends on state shared by the whole process (a `#[global_allocator]`, a global `tracing`
-  subscriber, a process-global counter) or on a timing budget.
+  subscriber, a process-global counter) or on a timing budget. A target with a timing budget also
+  goes in the `timing` group's filter in `.config/nextest.toml`.
 
 To run one file inside a group, filter on its stem:
 `cargo test --release --test group_<name> -- <stem>::`. A filter is a substring match, so a stem
@@ -487,7 +487,7 @@ Coverage is measured locally with [`cargo-llvm-cov`](https://github.com/taiki-e/
 
 ```bash
 rustup component add llvm-tools-preview
-cargo install cargo-llvm-cov --locked
+cargo install cargo-llvm-cov --locked --version 0.9.1
 cargo llvm-cov --release --workspace  # text summary in the terminal
 cargo llvm-cov --release --workspace --html  # browsable report under target/llvm-cov/html
 ```
@@ -615,7 +615,8 @@ tokio::select! {
 
 ### Before submitting
 
-1. Run all tests: `cargo test --release`
+1. Run all tests: `cargo test --release`, or `cargo nextest run --release` and then
+   `cargo test --release --doc`
 2. Run clippy: `cargo clippy --all-targets --all-features -- -D warnings`
 3. Format the code: `cargo fmt`
 4. Update the documentation

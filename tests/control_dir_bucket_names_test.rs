@@ -32,7 +32,7 @@ fn cache_root() -> PathBuf {
 }
 
 fn disk() -> DiskCacheManager {
-    DiskCacheManager::new(cache_root(), false, 0, true, 1024 * 1024)
+    DiskCacheManager::new(cache_root(), false, true, 1024 * 1024)
 }
 
 /// The first path component of `path` below `root`, if `path` is below it.
@@ -188,14 +188,11 @@ fn no_accepted_cache_key_places_an_underscore_or_dot_component_under_metadata_or
 async fn make_manager(cache_dir: PathBuf) -> Arc<CacheManager> {
     let mut config = Config::default();
     config.cache.cache_dir = cache_dir;
-    config.cache.ram_cache_enabled = false;
     config.cache.write_cache_enabled = true;
     config.cache.max_cache_size = 64 * 1024 * 1024;
     let c = &config.cache;
     let manager = Arc::new(CacheManager::new_with_shared_storage(
         c.cache_dir.clone(),
-        c.ram_cache_enabled,
-        c.max_ram_cache_size,
         c.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -216,7 +213,6 @@ async fn make_manager(cache_dir: PathBuf) -> Arc<CacheManager> {
         c.compression_batch_size,
         c.evaluate_conditions_from_cache,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     ));
     let disk_cache_manager = manager.create_configured_disk_cache_manager();

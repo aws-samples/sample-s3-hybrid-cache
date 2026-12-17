@@ -319,7 +319,6 @@ async fn harness_with(
     before_start(dir.path());
     let mut config = Config::default();
     config.cache.cache_dir = dir.path().to_path_buf();
-    config.cache.ram_cache_enabled = false;
     config.cache.write_cache_enabled = true;
     config.cache.read_cache_enabled = true;
     config.cache.download_coordination.enabled = false;
@@ -338,8 +337,6 @@ async fn harness_with(
     let config = Arc::new(config);
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         config.cache.cache_dir.clone(),
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         config.compression.threshold,
@@ -360,7 +357,6 @@ async fn harness_with(
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         config.cache.ram_cache_flush_interval,
-        config.cache.ram_cache_shard_count,
         config.connection_pool.upstream_first_byte_timeout,
     ));
     let ledger = Arc::new(InflightLedger::new(config.server.max_inflight_buffer_bytes));

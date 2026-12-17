@@ -42,6 +42,7 @@
 //! ranged reader re-fetches the whole object body from S3 on every pass while its
 //! bytes sit unread on disk.
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::collections::HashMap;

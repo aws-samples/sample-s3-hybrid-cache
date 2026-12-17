@@ -1896,6 +1896,11 @@ fn parse_complete_tail_lines(buf: &[u8], at_eof: bool) -> (Vec<TailRecord>, usiz
 /// The fleet-wide `st_size` histogram: every shard checkpoint's `histogram` array summed
 /// element-wise.
 ///
+/// Taken from the last `st_size` pass's aggregate while it is fresh
+/// ([`crate::st_size_fold::read_fresh_aggregate`]): the read-tier selection calls this on every
+/// pass, demand passes included, and the aggregate is one small read where the set is one per
+/// shard. The aggregate's histogram is the sum below over the set as that pass left it.
+///
 /// `None` when no checkpoint carries one, which is a cold or unfolded volume. Element-wise
 /// summing is only sound because [`crate::st_size_fold::histogram_class`]'s edges are **fixed**
 /// rather than derived from each shard's own distribution — that is the property this depends on
@@ -1906,7 +1911,15 @@ fn parse_complete_tail_lines(buf: &[u8], at_eof: bool) -> (Vec<TailRecord>, usiz
 /// volume mid-rotation. See [`DEFAULT_TAIL_PREFIX_DEPTH`] for what that costs and why it is
 /// clamped away.
 pub(crate) fn global_size_histogram(cache_dir: &std::path::Path) -> Option<Vec<u64>> {
-    let set = crate::staged_fold::read_shard_checkpoints(cache_dir);
+    if let Some(histogram) =
+        crate::st_size_fold::read_fresh_aggregate(cache_dir).and_then(|a| a.histogram)
+    {
+        return Some(histogram);
+    }
+    histogram_of_set(&crate::staged_fold::read_shard_checkpoints(cache_dir))
+}
+/// [`global_size_histogram`] over a set the caller holds.
+pub(crate) fn histogram_of_set(set: &crate::staged_fold::ShardCheckpointSet) -> Option<Vec<u64>> {
     let mut total = vec![0u64; crate::st_size_fold::HISTOGRAM_CLASSES];
     let mut any = false;
     for (_shard, checkpoint) in set.iter() {
@@ -1934,10 +1947,15 @@ pub(crate) fn global_size_histogram(cache_dir: &std::path::Path) -> Option<Vec<u
 /// The **lower** edge deliberately: it under-estimates the bytes a class holds, which
 /// over-estimates the rank needed to reach `target_bytes`, which asks for a deeper prefix. The
 /// error direction is one extra round of reads rather than a missed candidate.
-fn histogram_class_lower_edge(idx: usize) -> u64 {
+///
+/// Defined for any `idx`: an index past the last class counts as the open class, so a
+/// histogram of any length cannot shift by 64 bits or more. `CacheManager`'s tail-coverage
+/// ratio takes its edges from here too.
+pub(crate) fn histogram_class_lower_edge(idx: usize) -> u64 {
     if idx == 0 {
         0
     } else {
+        let idx = idx.min(crate::st_size_fold::HISTOGRAM_CLASSES - 1);
         1u64 << (8 + idx as u32)
     }
 }
@@ -2975,7 +2993,6 @@ impl CacheSizeTracker {
 
     /// Write validation metadata with write cache information
     /// Requirement 6.3: Track write cache size separately
-    #[allow(clippy::too_many_arguments)]
     pub async fn write_validation_metadata_with_write_cache(
         &self,
         scanned_size: u64,
@@ -3005,7 +3022,6 @@ impl CacheSizeTracker {
 
     /// The body of [`Self::write_validation_metadata_with_write_cache`], with
     /// [`ValidationMetadata::size_install_deferred`].
-    #[allow(clippy::too_many_arguments)]
     async fn write_validation_metadata_inner(
         &self,
         scanned_size: u64,
@@ -4091,13 +4107,16 @@ impl CacheSizeTracker {
                 |b| b.at_fold_epoch,
             )
         {
-            // At staged-authority epoch 1 the staged figure is the fold's. This scan's census is
-            // compared with the event-maintained counter, which graduation does not debit, so the
-            // difference includes the graduated bytes and is not drift.
+            // At staged-authority epoch 1 the staged fold, not this counter, is the write-cache
+            // figure, and no decision reads the counter. It carries errors this scan does not
+            // correct: graduations made before the upgrade, and a 3.0.8 peer's during a rolling
+            // upgrade, were never debited from it. So the difference is reported at INFO and not
+            // as drift, as 3.0.4 reports it (GitHub issue 29); a WARN would repeat on every scan.
             info!(
                 "Cache validation: write-cache census {} compared with the event-maintained \
-                 write_cache_size {} (staged authority epoch 1: the difference includes graduated \
-                 bytes, which that counter does not debit, so it is not reported as drift)",
+                 write_cache_size {} (staged authority epoch 1: the staged fold, not this \
+                 counter, is the write-cache figure, so the difference is not corrected or \
+                 reported as drift)",
                 format_bytes_human(census_staged_size),
                 format_bytes_human(tracked_staged_size)
             );
@@ -4971,7 +4990,6 @@ impl CacheSizeTracker {
     /// either blocking the pass indefinitely or writing unserialised.
     ///
     /// Spec: cache-eviction-at-scale § 6.2.
-    #[allow(clippy::too_many_arguments)]
     async fn install_rolling_progress(
         &self,
         cycle: &ShardVisitResult,
@@ -5059,7 +5077,6 @@ impl CacheSizeTracker {
     /// partition write because a record may only be dropped once the partition that supersedes
     /// it is durable. The cursor is last because advancing it past a shard whose results were
     /// lost skips that shard for a whole rotation.
-    #[allow(clippy::too_many_arguments)]
     async fn write_phase_locked(
         &self,
         cycle: &ShardVisitResult,
@@ -5395,7 +5412,6 @@ impl CacheSizeTracker {
     /// every async follow-up is done by the caller after this returns.
     ///
     /// Spec: cache-eviction-at-scale § 6.3.
-    #[allow(clippy::type_complexity)]
     async fn scan_metadata_with_shared_validator(
         self: &Arc<Self>,
     ) -> Result<(
@@ -5421,7 +5437,10 @@ impl CacheSizeTracker {
     /// The synchronous body of the full metadata scan. Runs on the blocking pool; performs
     /// only synchronous I/O and returns a plain result. See
     /// [`Self::scan_metadata_with_shared_validator`].
-    #[allow(clippy::type_complexity)]
+    #[expect(
+        clippy::type_complexity,
+        reason = "the scan's figures go to one caller, which destructures them at once; an alias would be used once"
+    )]
     fn scan_all_metadata_blocking(
         &self,
         runtime: &tokio::runtime::Handle,
@@ -10040,17 +10059,18 @@ mod write_cache_expiry_revival_tests {
         }
     }
 
-    /// GitHub issue 29, the WARN half. At staged-authority epoch 1 a full scan's census is
-    /// compared with the event-maintained write-cache counter, which graduation does not debit,
-    /// so its difference is the graduated bytes. The scan must not log it as drift at WARN. At
-    /// epoch 0 the WARN is unchanged.
+    /// GitHub issue 29, revisited. At staged-authority epoch 1 a full scan's census is compared
+    /// with the event-maintained write-cache counter without correcting it, and the comparison is
+    /// logged at INFO: the staged fold is the write-cache figure at that epoch, and the counter
+    /// carries errors no scan corrects, so a WARN would repeat on every full scan. At epoch 0 the
+    /// correcting WARN is unchanged.
     ///
     /// # RED SIDE
     ///
     /// With the epoch check removed from `perform_full_validation`, the epoch-1 scan logs
-    /// `write-cache drift corrected`.
+    /// `write-cache drift corrected`. With the comparison at `warn!`, the last assertion fails.
     #[tokio::test]
-    async fn an_epoch_1_full_scan_logs_no_write_cache_drift_warning() {
+    async fn an_epoch_1_full_scan_logs_the_write_cache_comparison_at_info_without_correcting() {
         let temp = tempfile::TempDir::new().unwrap();
         let dir = temp.path().to_path_buf();
         let manager = Arc::new(setup(&dir).await);
@@ -10094,7 +10114,7 @@ mod write_cache_expiry_revival_tests {
             epoch_0.contains("write-cache drift corrected"),
             "FIXTURE: an epoch-0 scan must log the drift it corrects; got: {epoch_0}"
         );
-        // Epoch 1: the same difference is the graduated bytes.
+        // Epoch 1: the same difference, compared and not corrected.
         crate::staged_fold::seed_shard_figure_for_tests(&dir, "test-bucket", "3f", 4_444_444, 9);
         assert!(
             crate::staged_authority::activate(&dir, "host:test").unwrap(),
@@ -10106,18 +10126,25 @@ mod write_cache_expiry_revival_tests {
             .expect("the full scan must finish inside 60 s")
             .unwrap();
         let epoch_1 = capture.take();
-        let warn_lines: Vec<&str> = epoch_1
+        let corrected: Vec<&str> = epoch_1
             .lines()
-            .filter(|l| l.contains("WARN") && l.contains("write-cache drift"))
+            .filter(|l| l.contains("write-cache drift corrected"))
             .collect();
-        println!("ISSUE-29 epoch 1 full scan WARN lines: {warn_lines:?}");
         assert!(
-            warn_lines.is_empty(),
-            "an epoch-1 full scan logged the graduated bytes as write-cache drift: {warn_lines:?}"
+            corrected.is_empty(),
+            "an epoch-1 full scan logged a write-cache correction: {corrected:?}"
+        );
+        let compared: Vec<&str> = epoch_1
+            .lines()
+            .filter(|l| l.contains("staged authority epoch 1"))
+            .collect();
+        assert!(
+            compared.iter().any(|l| l.contains("INFO")),
+            "THE EPOCH-1 COMPARISON WAS NOT LOGGED AT INFO; got: {epoch_1}"
         );
         assert!(
-            epoch_1.contains("staged authority epoch 1"),
-            "the scan must say what it compared at epoch 1; got: {epoch_1}"
+            !compared.iter().any(|l| l.contains("WARN")),
+            "THE EPOCH-1 COMPARISON WAS LOGGED AT WARN: {compared:?}"
         );
     }
 

@@ -14,9 +14,15 @@ struct BenchmarkConnectionPool {
 }
 
 struct MockConnection {
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "the mock mirrors a real connection's fields; the benchmark never reads this one"
+    )]
     id: usize,
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "the mock mirrors a real connection's fields; the benchmark never reads this one"
+    )]
     created_at: Instant,
     last_used: Instant,
     is_active: bool,

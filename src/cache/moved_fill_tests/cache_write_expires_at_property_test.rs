@@ -89,7 +89,7 @@ fn prop_cache_write_sets_expires_at(input: ArbitraryCacheWriteInput) -> TestResu
             Err(_) => return TestResult::discard(),
         };
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), false, 0, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), false, false, 1_048_576);
         if cache_manager.initialize().await.is_err() {
             return TestResult::discard();
         }
@@ -150,7 +150,7 @@ fn prop_cache_write_sets_expires_at(input: ArbitraryCacheWriteInput) -> TestResu
         }
 
         // Verify: object-level expires_at ≈ now + get_ttl
-        // store_range calls refresh_object_ttl(ttl) which sets expires_at = now + ttl
+        // expires_at ≈ now + get_ttl after store_range
         let expected_min = before_store + input.get_ttl;
         let expected_max = after_store + input.get_ttl + Duration::from_secs(2);
 

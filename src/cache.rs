@@ -1,13 +1,12 @@
 //! Cache Module
 //!
 //! Provides intelligent caching for S3 objects, ranges, and metadata.
-//! Supports both RAM and disk caching with compression, shared cache coordination,
+//! Supports disk caching with a RAM metadata cache, compression, shared cache coordination,
 //! and write-through caching for PUT operations.
 
 use crate::cache_types::safe_expiry;
 use crate::cache_types::CacheMetadata;
 use crate::compression::{CompressionAlgorithm, CompressionHandler};
-use crate::ram_cache::ShardedRamCache;
 use crate::{ProxyError, Result};
 
 use bytes::Bytes;
@@ -1985,7 +1984,10 @@ fn figure_with_addend(
 /// Test seam: hooks armed for one [`figure_with_addend`] read, keyed by cache directory so one
 /// test's seam cannot fire inside another test's decision.
 #[cfg(test)]
-#[allow(clippy::type_complexity)]
+#[expect(
+    clippy::type_complexity,
+    reason = "a test-only registry; a named alias would be used once"
+)]
 static PAIRED_READ_SEAM: std::sync::LazyLock<Mutex<HashMap<PathBuf, Box<dyn FnOnce() + Send>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -2669,19 +2671,6 @@ mod decayed_frequency_tests {
 /// Strips only the two known suffix grammars, from the end, so a colon that
 /// is part of the object key itself is left alone (compression-content-aware-fix
 /// spec, Requirement 2).
-///
-/// **Two `:range:` grammars exist and this function only recognizes one.**
-/// The disk-cache key uses a hyphen —
-/// `:range:{start}-{end}` — which is what [`is_range_suffix_body`] validates
-/// below. The RAM-cache range key produced by `generate_ram_range_key` uses a
-/// colon instead — `:range:{start}:{end}` — which this function will decline
-/// to strip (the colon isn't `<digits>-<digits>`). This is safe today: every
-/// caller of this function (`effective_compression`,
-/// `extract_path_from_cache_key` in this file and in `disk_cache.rs`) only
-/// ever receives object keys for compression/extension detection, never a RAM
-/// range key. If a future caller passes a RAM range key here, this function
-/// will fail to strip it — treat that as a bug in the new caller, not in this
-/// function (page-aligned-range-cache Task 10).
 pub(crate) fn strip_known_cache_key_suffixes(cache_key: &str) -> String {
     // `:range:<start>-<end>` is always the last suffix if present (range wraps part,
     // not the reverse).
@@ -2832,9 +2821,13 @@ pub fn extract_access_point_prefix(host: &str) -> Option<String> {
     if host.ends_with(".accesspoint.s3-global.amazonaws.com") {
         let prefix = host.strip_suffix(".accesspoint.s3-global.amazonaws.com")?;
         if !prefix.is_empty() {
-            // Avoid double-suffix when prefix already ends with .mrap
-            // (happens for path-style alias requests where the host was reconstructed
-            // from an alias that already contains the reserved suffix)
+            // A cacheable MRAP host is `<alias>.mrap.accesspoint.s3-global`, so its prefix
+            // already ends with `.mrap` and is returned as is. The suffix-appending line
+            // below is reached only by a host `is_cacheable_s3_host` refuses (for example
+            // `<label>.accesspoint.s3-global`), where `host_cache_namespace` still names
+            // the bucket for the access log and the leading segment of the cache keys
+            // (`generate_cache_key`, `generate_request_spelling_cache_key`). The host is always the one the client sent;
+            // no path-style host is reconstructed.
             if prefix.ends_with(".mrap") {
                 return Some(prefix.to_string());
             }
@@ -2847,9 +2840,10 @@ pub fn extract_access_point_prefix(host: &str) -> Option<String> {
     if host.contains(".s3-accesspoint.") && host.ends_with(".amazonaws.com") {
         let prefix = host.split(".s3-accesspoint.").next()?;
         if !prefix.is_empty() {
-            // Avoid double-suffix when prefix already ends with -s3alias
-            // (happens for path-style alias requests where the host was reconstructed
-            // from an alias that already contains the reserved suffix)
+            // A real regional access point host carries `<name>-<account id>`, which does
+            // not end in `-s3alias`, so the suffix is appended and keys it apart from the
+            // alias bucket. A client-sent host whose label already ends in `-s3alias` is
+            // returned unchanged so it is not suffixed twice. No host is reconstructed.
             if prefix.ends_with("-s3alias") {
                 return Some(prefix.to_string());
             }
@@ -3023,7 +3017,7 @@ pub struct CacheSizes {
     /// Total bytes held on the shared cache volume, over **both** populations the cache
     /// occupies: `total_size + in_progress_part_bytes`, i.e. `ranges/` plus
     /// `mpus_in_progress/`. Exactly [`Self::read_cache_size`] + [`Self::write_cache_size`],
-    /// which are disjoint. [`CacheStatistics::ram_cache_size`] is **not** part of it.
+    /// which are disjoint.
     ///
     /// **Derivation changed at cache-eviction-at-scale § 16.6.2.** It was the persisted
     /// `total_size` verbatim; it is now that figure plus in-progress multipart part bytes,
@@ -3139,14 +3133,6 @@ pub struct CacheStatistics {
     /// 0 means no limit is configured.
     pub max_cache_size_limit: u64,
     pub write_cache_percent: f32,
-    /// RAM-resident range bytes on **this instance only**, counting promoted copies of
-    /// bytes that are also on disk. Not comparable across instances, and not additive
-    /// with the disk figures in [`CacheSizes`].
-    ///
-    /// Unlike those, this one **is** maintained on the stored statistics, so
-    /// [`CacheManager::get_statistics`] returns a real value for it.
-    pub ram_cache_size: u64,
-    pub ram_cache_hit_rate: f32,
     pub compression_ratio: f32,
     pub cache_hits: u64,
     pub cache_misses: u64,
@@ -3167,30 +3153,6 @@ pub struct CacheStatistics {
     // Write cache metrics - Requirement 11.4
     /// Number of incomplete multipart uploads evicted due to TTL
     pub incomplete_uploads_evicted: u64,
-
-    // RAM cache coherency metrics
-    /// Number of pending disk metadata updates from RAM cache hits
-    pub pending_disk_updates: u64,
-    /// Total number of batch flushes performed
-    pub batch_flush_count: u64,
-    /// Total number of cache keys updated via batch flush
-    pub batch_flush_keys_updated: u64,
-    /// Total number of ranges updated via batch flush
-    pub batch_flush_ranges_updated: u64,
-    /// Average batch flush duration in milliseconds
-    pub batch_flush_avg_duration_ms: f64,
-    /// Number of batch flush errors
-    pub batch_flush_errors: u64,
-    /// Total number of RAM cache verification checks performed
-    pub ram_verification_checks: u64,
-    /// Number of RAM cache entries invalidated due to verification failure
-    pub ram_verification_invalidations: u64,
-    /// Number of verification checks that found disk cache missing
-    pub ram_verification_disk_missing: u64,
-    /// Number of verification checks that failed due to I/O errors
-    pub ram_verification_errors: u64,
-    /// Average verification check duration in milliseconds
-    pub ram_verification_avg_duration_ms: f64,
 }
 
 impl Default for CacheStatistics {
@@ -3202,8 +3164,6 @@ impl Default for CacheStatistics {
             sizes: None,
             max_cache_size_limit: 0,
             write_cache_percent: 0.0,
-            ram_cache_size: 0,
-            ram_cache_hit_rate: 0.0,
             compression_ratio: 1.0,
             cache_hits: 0,
             cache_misses: 0,
@@ -3218,18 +3178,6 @@ impl Default for CacheStatistics {
             bytes_served_from_cache: 0,
             // Write cache metrics - Requirement 11.4
             incomplete_uploads_evicted: 0,
-            // RAM cache coherency metrics
-            pending_disk_updates: 0,
-            batch_flush_count: 0,
-            batch_flush_keys_updated: 0,
-            batch_flush_ranges_updated: 0,
-            batch_flush_avg_duration_ms: 0.0,
-            batch_flush_errors: 0,
-            ram_verification_checks: 0,
-            ram_verification_invalidations: 0,
-            ram_verification_disk_missing: 0,
-            ram_verification_errors: 0,
-            ram_verification_avg_duration_ms: 0.0,
         }
     }
 }
@@ -3252,11 +3200,11 @@ impl Default for WriteCacheSizeTracker {
 
 /// Cache eviction algorithms.
 ///
-/// **`TinyLFU` is the only variant.** The LRU variant and its machinery (the RAM tier's
-/// recency queue and sampled per-hit reorder, and the disk range sort's recency arm) were
+/// **`TinyLFU` is the only variant.** The LRU variant and its machinery (the removed RAM range
+/// cache's recency queue and sampled per-hit reorder, and the disk range sort's recency arm) were
 /// deleted under cache-eviction-at-scale R10.1 once nothing could select them: the config
 /// spelling `"lru"` resolves to `TinyLFU` in `From<config::EvictionAlgorithm>`. The enum is
-/// kept rather than collapsed so the constructor signatures and `RamCacheStats` stay stable.
+/// kept rather than collapsed so the constructor signatures stay stable.
 ///
 /// **`Default` is `TinyLFU`, matching [`crate::config::EvictionAlgorithm`]'s default.** The two
 /// enums are converted into each other at `http_proxy.rs`'s startup wiring, so a disagreement
@@ -3279,39 +3227,6 @@ pub enum CacheEvictionAlgorithm {
     /// The default since 3.0.0 (R10.5).
     #[default]
     TinyLFU,
-}
-
-/// RAM cache entry for in-memory caching
-#[derive(Debug)]
-pub struct RamCacheEntry {
-    pub cache_key: String,
-    pub data: Arc<Bytes>,
-    pub metadata: CacheMetadata,
-    pub created_at: SystemTime,
-    pub last_accessed: AtomicU64, // unix millis
-    pub access_count: AtomicU64,
-    pub compressed: bool,
-    pub compression_algorithm: crate::compression::CompressionAlgorithm,
-    /// Unix millis of the last time this entry's `metadata.etag` was confirmed
-    /// against the shared `.meta`. Initialized to `created_at` at promotion
-    /// time (the promotion read established both). Updated in place, without
-    /// a write lock, by `ShardedRamCache::touch_verified_at` — mirrors the
-    /// existing `last_accessed` atomic-update pattern.
-    ///
-    /// Spec: ram-tier-effectiveness Requirement 4.
-    pub verified_at: AtomicU64,
-}
-
-/// Lightweight read-view returned by `ShardedRamCache::get()` — no whole-entry clone.
-#[derive(Debug, Clone)]
-pub struct RamCacheRead {
-    pub data: Arc<Bytes>,
-    pub metadata: CacheMetadata,
-    pub compressed: bool,
-    pub compression_algorithm: crate::compression::CompressionAlgorithm,
-    /// Unix millis of the last verification against the shared `.meta`. See
-    /// `RamCacheEntry::verified_at`. Spec: ram-tier-effectiveness Requirement 4.
-    pub verified_at_ms: u64,
 }
 
 /// Represents a single range as an independent eviction candidate.
@@ -3573,7 +3488,10 @@ struct AuthorHooks {
     /// Called before each chunk publish with `(path, bytes, attempt)`. `Some` replaces the
     /// publish's result; `None` lets the real publish run.
     #[cfg(test)]
-    #[allow(clippy::type_complexity)]
+    #[expect(
+        clippy::type_complexity,
+        reason = "a test-only hook signature; a named alias would be used once"
+    )]
     publish: Option<
         Arc<
             dyn Fn(
@@ -3719,7 +3637,6 @@ struct ExecutorHooks {
     /// failed (the accumulator keeps its delta, as `SizeAccumulator::flush` does on error) and
     /// skips the real flush, `true` runs the real one.
     #[cfg(test)]
-    #[allow(clippy::type_complexity)]
     flush: Option<Arc<dyn Fn(u64, u32) -> bool + Send + Sync>>,
     /// The executor's instance name in place of `hostname:pid`, so one test process can run two
     /// executors that a lease tells apart.
@@ -3728,7 +3645,10 @@ struct ExecutorHooks {
     /// Called after a chunk's lease is claimed and before the done-marker is re-read under it,
     /// with the done-marker path.
     #[cfg(test)]
-    #[allow(clippy::type_complexity)]
+    #[expect(
+        clippy::type_complexity,
+        reason = "a test-only hook signature; a named alias would be used once"
+    )]
     after_claim: Option<Arc<dyn Fn(&std::path::Path) + Send + Sync>>,
     /// This executor models another process: it does not settle this process's held leases
     /// (fix 2).
@@ -5674,8 +5594,12 @@ fn write_new_metadata_file(
         })?;
     }
 
-    // Write to temporary file, synced before the rename publishes it.
-    crate::disk_cache::write_synced(&metadata_tmp_path, metadata_json).map_err(|e| {
+    // Write to temporary file, synced before the rename publishes it. Retried once if the size
+    // fold removed the directory after the `create_dir_all` above.
+    crate::disk_cache::retry_after_dir_removed(metadata_file_path.parent(), || {
+        crate::disk_cache::write_synced(&metadata_tmp_path, &metadata_json)
+    })
+    .map_err(|e| {
         crate::disk_cache::note_disk_full(&e, "store_new_metadata.meta_tmp");
         ProxyError::CacheError(format!("Failed to write metadata tmp file: {}", e))
     })?;
@@ -6154,9 +6078,10 @@ fn stamp_write_marker_locked(
         cache_key: cache_key.to_string(),
     })
     .map_err(|e| ProxyError::CacheError(format!("Failed to serialize write marker: {}", e)))?;
-    std::fs::write(&path, doc).map_err(|e| {
-        ProxyError::CacheError(format!("Failed to write write marker {:?}: {}", path, e))
-    })
+    crate::disk_cache::retry_after_dir_removed(path.parent(), || std::fs::write(&path, &doc))
+        .map_err(|e| {
+            ProxyError::CacheError(format!("Failed to write write marker {:?}: {}", path, e))
+        })
 }
 
 /// Stamp a fresh token as the key's marker, for a removal that leaves the marker alone but
@@ -6174,6 +6099,22 @@ pub(crate) fn stamp_fresh_write_marker_locked(
     stamp_write_marker_locked(meta_path, cache_key, &WriteToken::fresh(), meta_lock)
 }
 
+/// Test seam: stamp a fresh token as `meta_path`'s marker without a `CacheManager` or the slot
+/// lock, for a test that drives a store directly and has no manager to stamp through.
+#[cfg(test)]
+pub(crate) fn stamp_write_marker_for_test(meta_path: &Path, cache_key: &str) -> WriteToken {
+    let token = WriteToken::fresh();
+    let path = write_marker_path(meta_path);
+    std::fs::create_dir_all(path.parent().expect("marker directory"))
+        .expect("create the marker directory");
+    let doc = serde_json::to_string(&WriteMarker {
+        token: token.0.clone(),
+        cache_key: cache_key.to_string(),
+    })
+    .expect("serialize the marker");
+    std::fs::write(&path, doc).expect("write the marker");
+    token
+}
 /// The marker's token, or `None` when it is absent or unreadable.
 pub(crate) fn read_write_marker(meta_path: &Path) -> Option<WriteMarker> {
     let text = std::fs::read_to_string(write_marker_path(meta_path)).ok()?;
@@ -6668,6 +6609,48 @@ pub fn fail_next_append_md5_probe_read_for_tests(cache_key: &str) {
     PROBE_READ_FAILURE_SEAM_USED.store(true, std::sync::atomic::Ordering::Release);
 }
 
+/// Test seam: the next locked `.meta` read of an invalidation of a key
+/// ([`CacheManager::read_and_unlink_ranges_blocking`]) fails with `EIO`, as a `.meta` that
+/// exists and does not read would. One-shot, per key, process-wide.
+#[cfg(test)]
+pub(crate) mod invalidation_meta_read_failure {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static ARMED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    static FIRED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    /// Fail the next locked `.meta` read of an invalidation of `cache_key`.
+    pub(crate) fn fail_next(cache_key: &str) {
+        ARMED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_or_insert_with(HashSet::new)
+            .insert(cache_key.to_string());
+    }
+    pub(crate) fn take(cache_key: &str) -> bool {
+        let armed = ARMED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+            .is_some_and(|keys| keys.remove(cache_key));
+        if armed {
+            FIRED
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_or_insert_with(HashSet::new)
+                .insert(cache_key.to_string());
+        }
+        armed
+    }
+    /// Whether an injected failure for `cache_key` has been taken.
+    pub(crate) fn fired(cache_key: &str) -> bool {
+        FIRED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|keys| keys.contains(cache_key))
+    }
+}
+
 fn take_injected_probe_read_failure(cache_key: &str) -> bool {
     if !PROBE_READ_FAILURE_SEAM_USED.load(std::sync::atomic::Ordering::Acquire) {
         return false;
@@ -6899,8 +6882,8 @@ pub(crate) mod write_stamp_retry_panic {
     }
 }
 
-/// Test-only gate a stamping invalidation passes after its unconditional fill-visibility and
-/// RAM clears and before its slot-lock hold, so a test can let a fill record inside its
+/// Test-only gate a stamping invalidation passes after its unconditional in-memory clears and
+/// before its slot-lock hold, so a test can let a fill record inside its
 /// own publish hold in that window. One-shot per key.
 #[cfg(test)]
 pub(crate) mod stamp_pre_hold_gate {
@@ -7079,13 +7062,12 @@ pub(crate) fn reap_write_marker_if_stale(
 
 /// The capturing proxy's in-memory copies of a key that a fill must clear after it removed
 /// the key's cached version for another version it read from S3
-/// ([`CacheManager::remove_other_version_locked`]): the RAM metadata copy, the RAM range
-/// entries, the fill-visibility record, and the staged-entry gauge when the removed object was
+/// ([`CacheManager::remove_other_version_locked`]): the RAM metadata copy, the fill-visibility
+/// record, and the staged-entry gauge when the removed object was
 /// staged. Peers' RAM metadata copies expire within their `refresh_interval`, as after a
 /// HEAD-detected change.
 pub(crate) struct VersionChangeSink {
     metadata_cache: Arc<crate::metadata_cache::MetadataCache>,
-    ram_cache: Option<Arc<ShardedRamCache>>,
     fill_visibility_tracker: Arc<crate::fill_visibility_tracker::FillVisibilityTracker>,
     write_cache_manager: Arc<
         tokio::sync::RwLock<
@@ -7104,12 +7086,6 @@ impl VersionChangeSink {
     async fn clear(&self, cache_key: &str, was_staged: bool) {
         self.fill_visibility_tracker.invalidate(cache_key);
         self.metadata_cache.invalidate(cache_key).await;
-        if let Some(ram_cache) = &self.ram_cache {
-            // The RAM tier's keys for this object, as `remove_from_ram_cache_unified` names them.
-            let _ = ram_cache
-                .invalidate_by_prefix(&format!("{}:range:", cache_key))
-                .await;
-        }
         if was_staged {
             if let Some(wcm) = self.write_cache_manager.read().await.as_ref() {
                 wcm.read().await.decrement_staged_entries();
@@ -7678,7 +7654,17 @@ fn capture_fill_witness_once(
             if let Some(parent) = path.parent() {
                 created_dirs = create_dirs_recording(cache_dir, parent);
             }
-            create(&path)
+            match create(&path) {
+                // The size fold removed a directory this call found or made, before the
+                // create: make it again, once (`st_size_fold::remove_empty_shard_dirs`).
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(parent) = path.parent() {
+                        created_dirs.extend(create_dirs_recording(cache_dir, parent));
+                    }
+                    create(&path)
+                }
+                other => other,
+            }
         }
         other => other,
     };
@@ -7727,8 +7713,11 @@ fn capture_fill_witness_once(
 /// What `CacheManager::delete_object_entry_locked` found and removed under the slot lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ObjectEntryRemoval {
-    /// No `.meta`, or one that could not be read or removed.
+    /// No `.meta`, or an unparseable one that could not be removed.
     NothingRemoved,
+    /// A `.meta` the read under the slot lock failed on with an error other than not-found.
+    /// Nothing was removed, and the document may still list the version the caller removes.
+    Unreadable,
     /// An unparseable `.meta` was removed. It named nothing this proxy could debit.
     Unparseable,
     /// A valid `.meta` was processed: its ranges unlinked and debited. `meta_removed` is
@@ -7747,7 +7736,7 @@ enum ObjectEntryRemoval {
 
 /// What `CacheManager::read_and_unlink_ranges_blocking` found under the slot lock.
 enum LockedEntryRead {
-    /// Nothing further to do: absent, unreadable, or unparseable (and removed or not).
+    /// Nothing further to do here: absent, unreadable, or unparseable (and removed or not).
     Done(ObjectEntryRemoval),
     /// A valid document whose range files were unlinked; the `.meta` is still in place.
     Parsed {
@@ -7956,15 +7945,16 @@ impl ObjectEntryRemoval {
     /// Whether the caller's "deleted" arm runs (the HEAD-cache invalidation and early
     /// return). A valid document counts even when its own unlink failed, as before.
     fn removed_something(self) -> bool {
-        !matches!(self, ObjectEntryRemoval::NothingRemoved)
+        !matches!(
+            self,
+            ObjectEntryRemoval::NothingRemoved | ObjectEntryRemoval::Unreadable
+        )
     }
 }
 
 /// Cache manager for handling all caching operations
 pub struct CacheManager {
     cache_dir: PathBuf,
-    ram_cache_enabled: bool,
-    max_ram_cache_size: u64,
     get_ttl: std::time::Duration,
     head_ttl: std::time::Duration,
     put_ttl: std::time::Duration,
@@ -8005,11 +7995,6 @@ pub struct CacheManager {
     // Cache hit update buffer for journal-based cache-hit updates (initialized when shared_storage is enabled)
     cache_hit_update_buffer:
         Arc<tokio::sync::RwLock<Option<Arc<crate::cache_hit_update_buffer::CacheHitUpdateBuffer>>>>,
-    // The bounded queue RAM-cache hits are recorded through, and its one drain task. Created on
-    // the first RAM hit, inside the runtime. See `queue_stored_range_access`.
-    ram_access_tx: std::sync::OnceLock<tokio::sync::mpsc::Sender<RamAccessRecord>>,
-    // RAM-hit access records dropped because the queue was full (or its drain task had ended)
-    ram_access_records_dropped: AtomicU64,
     // Hybrid metadata writer for atomic metadata writes (initialized when shared_storage is enabled)
     hybrid_metadata_writer: Arc<
         tokio::sync::RwLock<
@@ -8083,29 +8068,9 @@ pub struct CacheManager {
     compression_enabled_global: bool,
     // Bucket-level settings manager for per-bucket/prefix cache configuration
     bucket_settings_manager: Arc<crate::bucket_settings::BucketSettingsManager>,
-    // RAM cache flush interval for cross-instance access visibility (Req 19)
-    // Used by cross_instance_activity_window to determine the journal scan window (2× this value)
+    // `cache.ram_cache_flush_interval`: eviction's cross-instance activity window is twice it
+    // (`cross_instance_activity_window`) and the activity set is rebuilt every half of it
     pub(crate) ram_cache_flush_interval: std::time::Duration,
-    // Sharded RAM cache — extracted from CacheManagerInner so reads don't need the global lock.
-    // None when ram_cache_enabled is false or max_ram_cache_size is 0.
-    ram_cache: Option<Arc<ShardedRamCache>>,
-    // How long a RAM range hit may be served without re-verifying its etag
-    // against the shared `.meta`. `0` verifies on every hit. Sourced from
-    // `config.cache.ram_cache_verification_interval`.
-    // Spec: ram-tier-effectiveness Requirement 4.
-    ram_cache_verification_interval: std::time::Duration,
-    // Per-object-key coalescing locks for RAM verification (Requirement 4.7):
-    // concurrent RAM hits on the same key past the interval perform at most
-    // one `.meta` read between them. Keyed by cache_key (object-level, not
-    // range-level) because the etag identifies the object version, not a
-    // specific cached range.
-    //
-    // Bounded by `reap_stale_ram_verify_states`, which drops states past the interval
-    // that nobody holds; before that nothing removed an entry.
-    ram_verify_locks:
-        Arc<tokio::sync::RwLock<HashMap<String, Arc<tokio::sync::Mutex<RamVerifyState>>>>>,
-    // Map size at which the next reap runs; see `reap_stale_ram_verify_states`.
-    ram_verify_prune_at: std::sync::atomic::AtomicUsize,
     // Bucket segment -> the origin its cache directory's marker records. Populated on
     // first touch and never invalidated for the process's lifetime.
     //
@@ -8159,12 +8124,6 @@ pub struct CacheManager {
     /// can make the refresher's first read slow and observe whether a PUT waits on it.
     #[cfg(test)]
     put_usage_read_delay_ms: std::sync::atomic::AtomicU64,
-    /// RAM-tier admissions this process declined because the key's resolved
-    /// `ram_cache_eligible` was `false`: a disk-hit promotion, a full-object store, a
-    /// write-cache store, or a streamed disk-serve promotion. Page-widening promotions are
-    /// counted separately by `page_cache.ram_page_promotion_skipped`. Per-instance, since
-    /// process start. Published as `cache.ram_cache_eligibility_skips_total`.
-    ram_eligibility_skips: std::sync::atomic::AtomicU64,
     /// Streamed GET-miss fills this instance has committed but the consolidator has not yet
     /// folded into a `.meta`. One per process, shared with every `DiskCacheManager` built by
     /// [`Self::create_configured_disk_cache_manager`] and with the journal consolidator.
@@ -8181,65 +8140,6 @@ pub struct CacheManager {
     // Use Arc<Mutex<>> for thread-safe interior mutability
     inner: Arc<Mutex<CacheManagerInner>>,
 }
-
-/// Outcome of reading the shared `.meta` to verify a RAM entry's etag.
-/// Spec: ram-tier-effectiveness Requirement 4, criteria 2a-2d.
-#[derive(Debug, Clone, PartialEq)]
-pub enum RamVerifyDiskCheck {
-    /// The `.meta` exists and parsed; carries its current etag. The extents it lists are not
-    /// known, so only the etag is compared.
-    Found(String),
-    /// The `.meta` exists and parsed: its etag, its object's length, and the extents a read may
-    /// serve from it. A RAM copy is served only while its extent is covered (R13.3). What
-    /// [`CacheManager::get_metadata_etag_for_ram_verify`] returns.
-    Listed {
-        etag: String,
-        content_length: u64,
-        servable: Vec<(u64, u64)>,
-    },
-    /// The `.meta` does not exist. Not a match — treated as a miss
-    /// (criterion 2c): another instance may have deleted the object.
-    Absent,
-    /// The `.meta` could not be read or parsed due to a transient failure.
-    /// Fails open (criterion 2d): a transient error is not evidence of
-    /// staleness.
-    IoError,
-}
-
-/// Whether `servable` (a `.meta`'s servable extents) covers the RAM entry `range_cache_key`:
-/// `{key}:range:{start}:{end}` names its extent; any other key is a whole-object copy.
-fn ram_hit_covered(range_cache_key: &str, content_length: u64, servable: &[(u64, u64)]) -> bool {
-    let extent = match range_cache_key.rsplit_once(":range:") {
-        Some((_, tail)) => {
-            let Some((s, e)) = tail.split_once(':') else {
-                return false;
-            };
-            match (s.parse::<u64>(), e.parse::<u64>()) {
-                (Ok(s), Ok(e)) if s <= e => (s, e),
-                _ => return false,
-            }
-        }
-        None if content_length == 0 => return true,
-        None => (0, content_length - 1),
-    };
-    let mut sorted = servable.to_vec();
-    sorted.sort_unstable();
-    let mut next = extent.0;
-    for (s, e) in sorted {
-        if s > next {
-            break;
-        }
-        if e >= next {
-            if e >= extent.1 {
-                return true;
-            }
-            next = e + 1;
-        }
-    }
-    false
-}
-/// Smallest `ram_verify_locks` size at which a reap of stale states runs.
-const RAM_VERIFY_LOCKS_PRUNE_FLOOR: usize = 1_024;
 
 /// How often the background task behind [`CacheManager::put_capacity_usage`] re-reads the
 /// whole-cache figure. the staleness a PUT's capacity check accepts on a healthy volume.
@@ -8371,264 +8271,6 @@ impl CacheDelayBudget {
     }
 }
 
-/// Per-key coalescing state for RAM verification (Requirement 4.7).
-struct RamVerifyState {
-    last_checked: std::time::Instant,
-    last_result: RamVerifyDiskCheck,
-}
-
-/// Capacity of the queue RAM-cache hits are recorded through: the most hits that can wait for
-/// the drain task at once. A hit arriving while it is full is dropped and counted
-/// (`cache_hit_buffer.ram_records_dropped_total`), so a flood of RAM hits costs one `try_send`
-/// each and at most this many queued records, never a task per hit.
-pub(crate) const RAM_ACCESS_QUEUE_CAPACITY: usize = 4096;
-/// The drain task re-reads a Page's stored extents from the `.meta` at most once per key per
-/// this window when the RAM metadata cache does not hold the key. A read that finds no `.meta`,
-/// or one that does not parse, is memoised as no extents for the same window.
-const RAM_PAGE_EXTENT_MEMO_TTL: Duration = Duration::from_secs(5);
-/// Distinct keys the drain task's extent memo holds. At the cap, entries older than
-/// [`RAM_PAGE_EXTENT_MEMO_TTL`] go first, then one pseudo-randomly chosen entry per new key.
-const RAM_PAGE_EXTENT_MEMO_MAX_KEYS: usize = 1024;
-
-/// One RAM-cache hit waiting to be recorded as an access of the stored ranges it was served from.
-pub(crate) enum RamAccessRecord {
-    /// The stored ranges are known on the response path.
-    Stored {
-        cache_key: String,
-        stored: Vec<(u64, u64)>,
-    },
-    /// A page-widening Page held in RAM under its own bounds; the drain task resolves the stored
-    /// ranges with [`resolve_page_extents`].
-    Page {
-        cache_key: String,
-        start: u64,
-        end: u64,
-    },
-}
-
-/// The stored ranges a RAM Page `start..=end` counts as reading: the one whose bounds equal the
-/// Page's if it exists, otherwise every stored range overlapping it. The second set can include
-/// an overlapping extent the disk page path's merge would not have read; it never misses one
-/// that it would.
-pub(crate) fn resolve_page_extents(ranges: &[(u64, u64)], start: u64, end: u64) -> Vec<(u64, u64)> {
-    if ranges.iter().any(|&(s, e)| s == start && e == end) {
-        return vec![(start, end)];
-    }
-    ranges
-        .iter()
-        .filter(|&&(s, e)| s <= end && e >= start)
-        .copied()
-        .collect()
-}
-
-/// The drain task's memo of a Page key's stored extents, keyed by cache key, each entry valid for
-/// [`RAM_PAGE_EXTENT_MEMO_TTL`] from when it was read.
-#[derive(Default)]
-struct PageExtentMemo {
-    entries: HashMap<String, (std::time::Instant, Vec<(u64, u64)>)>,
-    /// No entry expires before this instant, so a full memo skips its expiry sweep until then.
-    next_expiry: Option<std::time::Instant>,
-    /// xorshift64 state choosing the eviction victim; 0 means not yet seeded.
-    rng: u64,
-}
-
-impl PageExtentMemo {
-    fn get(&mut self, key: &str, now: std::time::Instant) -> Option<Vec<(u64, u64)>> {
-        let (read_at, ranges) = self.entries.get(key)?;
-        if now.duration_since(*read_at) < RAM_PAGE_EXTENT_MEMO_TTL {
-            return Some(ranges.clone());
-        }
-        self.entries.remove(key);
-        None
-    }
-    fn next_random(&mut self) -> u64 {
-        if self.rng == 0 {
-            self.rng = 0x9E37_79B9_7F4A_7C15;
-        }
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        self.rng
-    }
-    fn insert(&mut self, key: String, ranges: Vec<(u64, u64)>, now: std::time::Instant) {
-        if self.entries.len() >= RAM_PAGE_EXTENT_MEMO_MAX_KEYS && !self.entries.contains_key(&key) {
-            if self.next_expiry.is_some_and(|at| now >= at) {
-                self.entries.retain(|_, (read_at, _)| {
-                    now.duration_since(*read_at) < RAM_PAGE_EXTENT_MEMO_TTL
-                });
-                self.next_expiry = self
-                    .entries
-                    .values()
-                    .map(|(read_at, _)| *read_at + RAM_PAGE_EXTENT_MEMO_TTL)
-                    .min();
-            }
-            if self.entries.len() >= RAM_PAGE_EXTENT_MEMO_MAX_KEYS {
-                // One pseudo-randomly chosen entry, not the oldest: under a cycle over more keys
-                // than the cap, the oldest is the key needed next, so oldest-first would miss
-                // every record. Not the first in table order either: that is the lowest occupied
-                // slot, so one key with a low home slot would be evicted on every insert. The
-                // pick walks at most MAX_KEYS table entries, once per new key at the cap, and
-                // that key already cost a `.meta` read.
-                let index = self.next_random() as usize % self.entries.len();
-                if let Some(victim) = self.entries.keys().nth(index).cloned() {
-                    self.entries.remove(&victim);
-                }
-            }
-        }
-        let expiry = now + RAM_PAGE_EXTENT_MEMO_TTL;
-        self.next_expiry = Some(self.next_expiry.map_or(expiry, |at| at.min(expiry)));
-        self.entries.insert(key, (now, ranges));
-    }
-}
-
-/// A Page key's stored extents from its `.meta`, or from `tracker` where `get_metadata_cached`
-/// would answer from it: no `.meta`, or a HEAD-only `.meta` of the same version as a tracked
-/// fill. Empty when neither has ranges or the `.meta` cannot be read or parsed, or is larger
-/// than `max_metadata_file_bytes`.
-///
-/// The read holds a permit from `metadata_io_semaphore` and goes through
-/// [`crate::disk_cache::read_and_parse_metadata_blocking`] on a blocking thread, the classifier
-/// `DiskCacheManager::get_metadata` uses, so an oversized `.meta` is rejected from its `stat`
-/// without being read.
-async fn read_page_extents(
-    paths: &crate::disk_cache::DiskCacheManager,
-    max_metadata_file_bytes: u64,
-    metadata_io_semaphore: &tokio::sync::Semaphore,
-    tracker: &crate::fill_visibility_tracker::FillVisibilityTracker,
-    cache_key: &str,
-) -> Vec<(u64, u64)> {
-    use crate::disk_cache::MetadataReadOutcome;
-    let extents = |m: &crate::cache_types::NewCacheMetadata| -> Vec<(u64, u64)> {
-        m.ranges.iter().map(|r| (r.start, r.end)).collect()
-    };
-    let path = paths.get_new_metadata_file_path(cache_key);
-    let Ok(_permit) = metadata_io_semaphore.acquire().await else {
-        return Vec::new();
-    };
-    let outcome = match tokio::task::spawn_blocking(move || {
-        crate::disk_cache::read_and_parse_metadata_blocking(&path, max_metadata_file_bytes)
-    })
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(_) => return Vec::new(),
-    };
-    let disk = match outcome {
-        MetadataReadOutcome::Parsed(disk) => *disk,
-        MetadataReadOutcome::Missing => {
-            return tracker
-                .lookup(cache_key)
-                .map_or_else(Vec::new, |m| extents(&m));
-        }
-        MetadataReadOutcome::TransientMiss | MetadataReadOutcome::Corrupt { .. } => {
-            return Vec::new();
-        }
-    };
-    if disk.ranges.is_empty() && tracker.holds(cache_key) {
-        return tracker
-            .lookup_over_disk_meta(cache_key, &disk)
-            .map_or_else(Vec::new, |m| extents(&m));
-    }
-    extents(&disk)
-}
-
-/// The one long-lived task that records queued RAM-cache hits into the hit buffer. Ends when the
-/// cache manager, which holds the only sender, is dropped.
-///
-/// A Page record's stored extents come from the RAM metadata cache (`peek`, no staleness
-/// refresh), else from [`read_page_extents`] at most once per key per
-/// [`RAM_PAGE_EXTENT_MEMO_TTL`], including a read that found nothing. That falls back to this
-/// instance's fill-visibility tracker for a key with no `.meta` or a HEAD-only one, with
-/// `get_metadata_cached`'s identity rule but not its settings gates. A record
-/// arriving before the hit buffer is installed is discarded, as the spawned recorder it replaces
-/// did. `meta_reads`, when given, counts the `.meta` reads (tests).
-///
-/// Each `.meta` read applies `max_metadata_file_bytes` and holds a permit from
-/// `metadata_io_semaphore`; [`CacheManager::ram_access_sender`] passes the manager's configured
-/// cap and a semaphore of its configured `metadata_io_concurrency` permits. The
-/// `DiskCacheManager` built here only computes `.meta` paths.
-#[allow(clippy::too_many_arguments)] // Each is a distinct handle the task owns; the drain holds no CacheManager.
-async fn drain_ram_access_records(
-    mut rx: tokio::sync::mpsc::Receiver<RamAccessRecord>,
-    buffer_slot: Arc<
-        tokio::sync::RwLock<Option<Arc<crate::cache_hit_update_buffer::CacheHitUpdateBuffer>>>,
-    >,
-    metadata_cache: Arc<crate::metadata_cache::MetadataCache>,
-    cache_dir: PathBuf,
-    fill_visibility_tracker: Arc<crate::fill_visibility_tracker::FillVisibilityTracker>,
-    max_metadata_file_bytes: u64,
-    metadata_io_semaphore: Arc<tokio::sync::Semaphore>,
-    meta_reads: Option<Arc<AtomicU64>>,
-) {
-    let paths = crate::disk_cache::DiskCacheManager::new(cache_dir, true, 1024, true, 1_048_576);
-    let mut memo = PageExtentMemo::default();
-    while let Some(record) = rx.recv().await {
-        let Some(buffer) = buffer_slot.read().await.clone() else {
-            continue;
-        };
-        let (key, stored) = match record {
-            RamAccessRecord::Stored { cache_key, stored } => (cache_key, stored),
-            RamAccessRecord::Page {
-                cache_key,
-                start,
-                end,
-            } => {
-                let ranges: Vec<(u64, u64)> = match metadata_cache.peek(&cache_key).await {
-                    Some(metadata) => metadata.ranges.iter().map(|r| (r.start, r.end)).collect(),
-                    None => {
-                        let now = std::time::Instant::now();
-                        match memo.get(&cache_key, now) {
-                            Some(ranges) => ranges,
-                            None => {
-                                if let Some(reads) = &meta_reads {
-                                    reads.fetch_add(1, AtomicOrdering::Relaxed);
-                                }
-                                let ranges = read_page_extents(
-                                    &paths,
-                                    max_metadata_file_bytes,
-                                    &metadata_io_semaphore,
-                                    &fill_visibility_tracker,
-                                    &cache_key,
-                                )
-                                .await;
-                                memo.insert(cache_key.clone(), ranges.clone(), now);
-                                ranges
-                            }
-                        }
-                    }
-                };
-                let stored = resolve_page_extents(&ranges, start, end);
-                (cache_key, stored)
-            }
-        };
-        for (start, end) in stored {
-            if let Err(e) = buffer.record_access_update(&key, start, end, 1).await {
-                debug!(
-                    "Failed to record RAM-hit range access: key={}, range={}-{}, error={}",
-                    key, start, end, e
-                );
-            }
-        }
-    }
-}
-
-/// A RAM range hit carrying enough information to serve a response
-/// entirely from RAM — bytes, validators, and the verification bookkeeping
-/// needed to decide whether those validators are still trustworthy.
-/// Spec: ram-tier-effectiveness Requirement 4, criterion 3.
-#[derive(Debug, Clone)]
-pub struct RamRangeHit {
-    pub data: Bytes,
-    pub etag: String,
-    pub last_modified: String,
-    pub content_length: u64,
-    /// Unix millis of the last time this entry was confirmed fresh.
-    pub verified_at_ms: u64,
-    /// The RAM cache key for this entry — pass to `CacheManager::ram_touch_verified`
-    /// after a successful verification.
-    pub range_cache_key: String,
-}
-
 /// Inner cache manager state that needs to be mutable
 struct CacheManagerInner {
     statistics: CacheStatistics,
@@ -8664,15 +8306,11 @@ impl CacheManager {
     /// Create a new cache manager
     pub fn new(
         cache_dir: PathBuf,
-        ram_cache_enabled: bool,
-        max_ram_cache_size: u64,
         compression_threshold: usize,
         compression_enabled: bool,
     ) -> Self {
         Self::new_with_ttl(
             cache_dir,
-            ram_cache_enabled,
-            max_ram_cache_size,
             compression_threshold,
             compression_enabled,
             std::time::Duration::from_secs(315360000), // ~10 years (infinite caching)
@@ -8682,16 +8320,12 @@ impl CacheManager {
     /// Create a new cache manager with configurable default TTL
     pub(crate) fn new_with_ttl(
         cache_dir: PathBuf,
-        ram_cache_enabled: bool,
-        max_ram_cache_size: u64,
         compression_threshold: usize,
         compression_enabled: bool,
         get_ttl: std::time::Duration,
     ) -> Self {
         Self::new_with_eviction_and_ttl(
             cache_dir,
-            ram_cache_enabled,
-            max_ram_cache_size,
             CacheEvictionAlgorithm::default(), // TinyLFU since 3.0.0 (R10.5)
             compression_threshold,
             compression_enabled,
@@ -8702,8 +8336,6 @@ impl CacheManager {
     /// Create a new cache manager with unified eviction algorithm and TTL
     pub(crate) fn new_with_eviction_and_ttl(
         cache_dir: PathBuf,
-        ram_cache_enabled: bool,
-        max_ram_cache_size: u64,
         eviction_algorithm: CacheEvictionAlgorithm,
         compression_threshold: usize,
         compression_enabled: bool,
@@ -8711,8 +8343,6 @@ impl CacheManager {
     ) -> Self {
         Self::new_with_all_ttls(
             cache_dir,
-            ram_cache_enabled,
-            max_ram_cache_size,
             eviction_algorithm,
             compression_threshold,
             compression_enabled,
@@ -8724,11 +8354,8 @@ impl CacheManager {
     }
 
     /// Create a new cache manager with all TTL configurations
-    #[allow(clippy::too_many_arguments)]
     pub fn new_with_all_ttls(
         cache_dir: PathBuf,
-        ram_cache_enabled: bool,
-        max_ram_cache_size: u64,
         eviction_algorithm: CacheEvictionAlgorithm,
         compression_threshold: usize,
         compression_enabled: bool,
@@ -8739,8 +8366,6 @@ impl CacheManager {
     ) -> Self {
         Self::new_with_shared_storage(
             cache_dir,
-            ram_cache_enabled,
-            max_ram_cache_size,
             10 * 1024 * 1024 * 1024, // Default 10GB max cache size
             eviction_algorithm,
             compression_threshold,
@@ -8761,17 +8386,13 @@ impl CacheManager {
             1_048_576,                                     // Default 1 MiB compression batch size
             false,                              // Default: don't evaluate conditions from cache
             std::time::Duration::from_secs(10), // Default 10s flush interval (Req 19)
-            64,                                 // Default 64 shards
             std::time::Duration::from_secs(5),  // Default 5s upstream_first_byte_timeout
         )
     }
 
     /// Create a new cache manager with all TTL configurations and shared storage config
-    #[allow(clippy::too_many_arguments)]
     pub fn new_with_shared_storage(
         cache_dir: PathBuf,
-        ram_cache_enabled: bool,
-        max_ram_cache_size: u64,
         max_cache_size: u64,
         eviction_algorithm: CacheEvictionAlgorithm,
         compression_threshold: usize,
@@ -8792,36 +8413,8 @@ impl CacheManager {
         compression_batch_size: usize,
         evaluate_conditions_from_cache: bool,
         ram_cache_flush_interval: std::time::Duration,
-        ram_cache_shard_count: usize,
         upstream_first_byte_timeout: std::time::Duration,
     ) -> Self {
-        // Create ShardedRamCache if enabled with the specified eviction algorithm.
-        // Warn if per-shard capacity is small — objects larger than the per-shard limit are
-        // silently dropped. Each shard gets max_ram_cache_size / shard_count bytes.
-        let sharded_ram_cache: Option<Arc<ShardedRamCache>> =
-            if ram_cache_enabled && max_ram_cache_size > 0 {
-                let per_shard = max_ram_cache_size as usize / ram_cache_shard_count;
-                const WARN_THRESHOLD: usize = 1024 * 1024; // 1 MiB
-                if per_shard < WARN_THRESHOLD {
-                    tracing::warn!(
-                    "RAM cache per-shard capacity is only {} bytes ({} shards, {} bytes total). \
-                        Objects larger than {} bytes will be silently dropped from RAM cache. \
-                        Consider lowering ram_cache_shard_count or increasing max_ram_cache_size.",
-                    per_shard,
-                    ram_cache_shard_count,
-                    max_ram_cache_size,
-                    per_shard,
-                );
-                }
-                Some(Arc::new(ShardedRamCache::new(
-                    max_ram_cache_size as usize,
-                    ram_cache_shard_count,
-                    eviction_algorithm.clone(),
-                )))
-            } else {
-                None
-            };
-
         let write_cache_tracker = WriteCacheSizeTracker {
             max_percent: write_cache_percent,
             ..WriteCacheSizeTracker::default()
@@ -8835,10 +8428,7 @@ impl CacheManager {
         let inner = CacheManagerInner {
             statistics,
             write_cache_tracker,
-            compression_handler: CompressionHandler::new(
-                compression_threshold,
-                compression_enabled,
-            ),
+            compression_handler: CompressionHandler::new(compression_enabled),
         };
 
         // Initialize BucketSettingsManager with global defaults from config
@@ -8849,7 +8439,6 @@ impl CacheManager {
             read_cache_enabled,
             write_cache_enabled,
             compression_enabled,
-            ram_cache_enabled,
             evaluate_conditions_from_cache,
             upstream_first_byte_timeout,
         };
@@ -8865,8 +8454,6 @@ impl CacheManager {
 
         Self {
             cache_dir: cache_dir.clone(),
-            ram_cache_enabled,
-            max_ram_cache_size,
             get_ttl,
             head_ttl,
             put_ttl,
@@ -8884,8 +8471,6 @@ impl CacheManager {
             write_cache_manager: Arc::new(tokio::sync::RwLock::new(None)), // Will be initialized in initialize()
             journal_consolidator: Arc::new(tokio::sync::RwLock::new(None)), // Will be initialized in create_configured_disk_cache_manager()
             cache_hit_update_buffer: Arc::new(tokio::sync::RwLock::new(None)), // Will be initialized in create_configured_disk_cache_manager()
-            ram_access_tx: std::sync::OnceLock::new(), // Created on the first RAM hit
-            ram_access_records_dropped: AtomicU64::new(0),
             hybrid_metadata_writer: Arc::new(tokio::sync::RwLock::new(None)), // Will be initialized in create_configured_disk_cache_manager()
             journal_components: std::sync::OnceLock::new(), // Populated once, on the first create_configured_disk_cache_manager()
             staging_eviction_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -8907,10 +8492,6 @@ impl CacheManager {
             compression_threshold,
             compression_enabled_global: compression_enabled,
             ram_cache_flush_interval,
-            ram_cache: sharded_ram_cache,
-            ram_cache_verification_interval: std::time::Duration::from_secs(1), // default; overridden by config in http_proxy.rs
-            ram_verify_locks: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-            ram_verify_prune_at: std::sync::atomic::AtomicUsize::new(RAM_VERIFY_LOCKS_PRUNE_FLOOR),
             origin_markers: Arc::new(dashmap::DashMap::new()),
             origin_claims_in_flight: Arc::new(dashmap::DashMap::new()),
             put_usage: tokio::sync::watch::Sender::new(None),
@@ -8919,7 +8500,6 @@ impl CacheManager {
             staged_excess_since_secs: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             put_usage_read_delay_ms: std::sync::atomic::AtomicU64::new(0),
-            ram_eligibility_skips: std::sync::atomic::AtomicU64::new(0),
             fill_visibility_tracker: Arc::new(
                 crate::fill_visibility_tracker::FillVisibilityTracker::new(consolidation_interval),
             ),
@@ -8930,13 +8510,6 @@ impl CacheManager {
             fill_leases: Arc::new(FillLeaseRegistry::default()),
             inner: Arc::new(Mutex::new(inner)),
         }
-    }
-
-    /// Set the RAM verification interval (Requirement 4). Called by the
-    /// production builder from `config.cache.ram_cache_verification_interval`
-    /// before Arc-wrapping, mirroring `set_partial_range_commit_ratio`.
-    pub fn set_ram_cache_verification_interval(&mut self, interval: std::time::Duration) {
-        self.ram_cache_verification_interval = interval;
     }
 
     /// Set the metadata read limits from `cache.max_metadata_file_bytes` and
@@ -9030,7 +8603,6 @@ impl CacheManager {
             crate::disk_cache::DiskCacheManager::new_with_shared_stats(
                 self.cache_dir.clone(),
                 self.compression_enabled_global,
-                self.compression_threshold,
                 self.write_cache_enabled,
                 self.compression_batch_size,
                 &inner.compression_handler,
@@ -9311,12 +8883,8 @@ impl CacheManager {
     }
 
     /// Create a new cache manager with default compression settings
-    pub fn new_with_defaults(
-        cache_dir: PathBuf,
-        ram_cache_enabled: bool,
-        max_ram_cache_size: u64,
-    ) -> Self {
-        Self::new(cache_dir, ram_cache_enabled, max_ram_cache_size, 1024, true) // 1KB threshold, compression enabled
+    pub fn new_with_defaults(cache_dir: PathBuf) -> Self {
+        Self::new(cache_dir, 1024, true) // 1KB threshold, compression enabled
     }
 
     /// Resolve bucket-level settings for a given path.
@@ -9644,8 +9212,6 @@ impl CacheManager {
         let cache_config = CacheConfig {
             cache_dir: self.cache_dir.clone(),
             max_cache_size,
-            ram_cache_enabled: self.ram_cache_enabled,
-            max_ram_cache_size: self.max_ram_cache_size,
             // Not consumed on this path: `cache_config` here only feeds
             // `CacheInitializationCoordinator`, which never reads `eviction_algorithm`.
             // The live algorithm is `self.eviction_algorithm`, converted from config in
@@ -9665,7 +9231,6 @@ impl CacheManager {
             range_merge_gap_threshold: 1024 * 1024, // Default 1MB
             eviction_buffer_percent: 5,
             ram_cache_flush_interval: self.ram_cache_flush_interval,
-            ram_cache_verification_interval: std::time::Duration::from_secs(1),
             incomplete_upload_ttl: self.incomplete_upload_ttl,
             initialization: crate::config::InitializationConfig::default(),
             cache_bypass_headers_enabled: true, // Default enabled
@@ -9679,7 +9244,6 @@ impl CacheManager {
             bucket_settings_staleness_threshold: std::time::Duration::from_secs(60), // Default 60s
             evaluate_conditions_from_cache: true, // Default: serve If-Match from cache when ETag matches
             trust_unverified_ranges: false,
-            ram_cache_shard_count: 8,                  // Default shard count
             max_complete_body_bytes: 10 * 1024 * 1024, // 10 MiB default
             disk_safety_free_space_floor: DISK_SAFETY_FREE_SPACE_FLOOR_BYTES,
             max_metadata_file_bytes: 4 * 1024 * 1024, // 4 MiB default
@@ -10044,26 +9608,6 @@ impl CacheManager {
     /// Request handlers forward these uncached rather than reach that fallback.
     pub fn is_shardable_cache_key(cache_key: &str) -> bool {
         crate::disk_cache::parse_cache_key(cache_key).is_ok()
-    }
-
-    /// Generate the key used for a RAM-cache range entry.
-    ///
-    /// This is a **distinct grammar** from the disk-cache range key, which
-    /// produces the disk-cache key `:range:{start}-{end}` (hyphen-separated,
-    /// validated by `is_range_suffix_body`). The RAM range key uses a colon
-    /// separator instead: `:range:{start}:{end}`. RAM range keys never pass
-    /// through [`strip_known_cache_key_suffixes`] — its callers only ever see
-    /// object keys, not RAM range keys — so the two grammars coexisting is
-    /// latent, not a live defect (page-aligned-range-cache Task 10).
-    ///
-    /// The three production sites that read or write a RAM range entry —
-    /// `load_range_data_with_cache`, `get_range_from_ram_cache_hit`, and
-    /// `promote_range_to_ram_cache_frame` — MUST build the key through this
-    /// helper so lookup and promotion agree by construction. A mismatch
-    /// between them would silently disable the RAM tier for ranges, with no
-    /// test failure to surface it (the miss just falls through to disk).
-    pub(crate) fn generate_ram_range_key(cache_key: &str, start: u64, end: u64) -> String {
-        format!("{}:range:{}:{}", cache_key, start, end)
     }
 
     /// Refresh cache TTL for conditional requests (304 Not Modified responses)
@@ -10871,7 +10415,7 @@ impl CacheManager {
     /// sharing the volume, a store or fill of the old version already in flight cannot
     /// publish a fresh entry over the expired one, and every read of the `.meta` sees the
     /// expiry. This proxy's in-memory copies are dropped before and after the hold; another
-    /// proxy's RAM copies stop serving at their next verification against the `.meta`.
+    /// proxy's metadata cache copy expires within its `refresh_interval`.
     ///
     /// A key with no `.meta` this can read has nothing to keep, and is invalidated as an
     /// acknowledged write is ([`Self::invalidate_acknowledged_write`]), which also removes a
@@ -10976,7 +10520,7 @@ impl CacheManager {
             )
             .await??;
         // Again after the hold, as the stamped invalidation does: a fill that published before
-        // the stamp may have recorded its visibility or RAM copy after the first clear.
+        // the stamp may have recorded its visibility after the first clear.
         self.clear_in_memory_tiers(cache_key).await;
         Ok(expired)
     }
@@ -11044,18 +10588,11 @@ impl CacheManager {
     }
 
     /// While the volume-stall breaker is open: clear this proxy's in-memory copies of
-    /// `cache_key` (the fill-visibility entry, the RAM metadata copy and the RAM ranges) without
-    /// touching the volume. The caller hands the shared-storage half to the stamp retry.
+    /// `cache_key` (the fill-visibility entry and the RAM metadata copy) without touching the
+    /// volume. The caller hands the shared-storage half to the stamp retry.
     async fn clear_in_memory_tiers(&self, cache_key: &str) {
         self.fill_visibility_tracker.invalidate(cache_key);
         self.metadata_cache.invalidate(cache_key).await;
-        if let Err(e) = self.remove_from_ram_cache_unified(cache_key).await {
-            debug!(
-                "Volume stalled: clearing the RAM copy failed, the stamp retry clears it: \
-                 cache_key={}, error={}",
-                cache_key, e
-            );
-        }
     }
 
     /// [`Self::hand_invalidation_to_retry`] for every key of one request at once: their
@@ -11121,11 +10658,6 @@ impl CacheManager {
     fn version_change_sink(&self) -> VersionChangeSink {
         VersionChangeSink {
             metadata_cache: Arc::clone(&self.metadata_cache),
-            ram_cache: if self.ram_cache_enabled {
-                self.ram_cache.clone()
-            } else {
-                None
-            },
             fill_visibility_tracker: Arc::clone(&self.fill_visibility_tracker),
             write_cache_manager: Arc::clone(&self.write_cache_manager),
         }
@@ -11173,20 +10705,6 @@ impl CacheManager {
         // this the copy outlived the drop until `refresh_interval`, since the HEAD-entry
         // invalidation that also clears it runs only after the locked removal below.
         self.metadata_cache.invalidate(cache_key).await;
-
-        // Remove from RAM cache if enabled - unified invalidation for both GET and HEAD entries.
-        // A stamping invalidation does not stop here on a RAM error: the stamp is what
-        // orders this write against older pending stores on every proxy, so it still runs, and
-        // the RAM error is returned at the end so the caller retries the whole invalidation.
-        let mut ram_result: Result<()> = Ok(());
-        if self.ram_cache_enabled {
-            let removed = self.remove_from_ram_cache_unified(cache_key).await;
-            if stamping {
-                ram_result = removed;
-            } else {
-                removed?;
-            }
-        }
 
         // There is deliberately NO composite-key branch here. Every key, whatever its shape,
         // is invalidated as ITSELF by the path below.
@@ -11372,11 +10890,6 @@ impl CacheManager {
                 // its own publish hold, so one that published before this stamp may have
                 // recorded after the unconditional invalidation above.
                 self.fill_visibility_tracker.invalidate(cache_key);
-                if self.ram_cache_enabled {
-                    // Same for a full-object fill's RAM copy, which is stored after its
-                    // publish hold (`store_response_with_headers_witnessed`).
-                    let _ = self.remove_from_ram_cache_unified(cache_key).await;
-                }
             }
             superseded = !remove;
             // The one async follow-up: the per-part eviction metric (Requirement 8.4). A drop here
@@ -11422,14 +10935,14 @@ impl CacheManager {
                         meta_removed: false,
                     })
             {
-                stamp_result.and(ram_result)?;
+                stamp_result?;
                 return Err(ProxyError::CacheError(format!(
                     "the invalidation could not unlink the .meta of the version it removes: \
                      cache_key={}",
                     cache_key
                 )));
             }
-            return stamp_result.and(ram_result);
+            return stamp_result;
         }
 
         // No metadata found - just invalidate HEAD cache if it exists
@@ -11440,8 +10953,20 @@ impl CacheManager {
             );
         }
 
+        // A `.meta` that could not be read under the lock may still list the version a
+        // stamping invalidation was called to remove, so it is an `Err` as an un-unlinked one
+        // is above: the caller hands the key to the stamp retry.
+        if stamping && removal == ObjectEntryRemoval::Unreadable {
+            stamp_result?;
+            return Err(ProxyError::CacheError(format!(
+                "the invalidation could not read the .meta of the version it removes: \
+                 cache_key={}",
+                cache_key
+            )));
+        }
+
         info!("Cache invalidation completed for key: {}", cache_key);
-        stamp_result.and(ram_result)
+        stamp_result
     }
 
     /// The in-memory sinks an invalidation debits, read before its locked closure so the
@@ -11471,8 +10996,9 @@ impl CacheManager {
     /// here through `sinks`' sync APIs, so nothing this function unlinks is left counted if
     /// the caller's future is dropped: the thread runs this to the end regardless.
     ///
-    /// Returns what was found and removed; see [`ObjectEntryRemoval`]. With nothing to
-    /// delete (absent or unreadable) the caller falls through to the HEAD-only invalidation.
+    /// Returns what was found and removed; see [`ObjectEntryRemoval`]. With nothing deleted
+    /// (absent or unreadable) the caller falls through to the HEAD-only invalidation, and a
+    /// stamping caller fails on an unreadable one.
     /// An unparseable `.meta` is removed without touching any range file, since it names
     /// none this proxy can read; those become orphans for the orphan rotation.
     ///
@@ -11743,8 +11269,28 @@ impl CacheManager {
         // Read UNDER the lock. The unlocked `exists()` in the caller is a cheap filter,
         // not the decision: the range list acted on below is this read, taken while no
         // other writer can republish the file.
-        let Ok(metadata_content) = std::fs::read_to_string(new_metadata_file_path) else {
-            return LockedEntryRead::Done(ObjectEntryRemoval::NothingRemoved);
+        let read = std::fs::read_to_string(new_metadata_file_path);
+        #[cfg(test)]
+        let read = if invalidation_meta_read_failure::take(cache_key) {
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        } else {
+            read
+        };
+        let metadata_content = match read {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return LockedEntryRead::Done(ObjectEntryRemoval::NothingRemoved);
+            }
+            // The document is there and may list the version this removal is for, so it is
+            // not reported as absent.
+            Err(e) => {
+                warn!(
+                    "Invalidation could not read the metadata file under the slot lock: \
+                     cache_key={}, path={:?}, error={}",
+                    cache_key, new_metadata_file_path, e
+                );
+                return LockedEntryRead::Done(ObjectEntryRemoval::Unreadable);
+            }
         };
         let Ok(mut new_metadata) =
             serde_json::from_str::<crate::cache_types::NewCacheMetadata>(&metadata_content)
@@ -11945,25 +11491,6 @@ impl CacheManager {
             }
         }
 
-        // Note: `ram_cache_hit_rate` is deliberately NOT written here. It reports the
-        // RAM tier's own hit rate and is sourced from `ShardedRamCache::stats()` by
-        // `update_ram_cache_hit_statistics` and `get_cache_size_stats`. This exit
-        // point has no RAM-tier view (reading it needs an async hop, and the `inner`
-        // mutex is held here), so it previously wrote the OVERALL hit rate into the
-        // RAM-tier field. The overall rate is derived by consumers from
-        // `cache_hits`/`cache_misses` and needs no field.
-        //
-        // A third writer, `update_ram_cache_statistics`, was DELETED by
-        // `DEADCODE-SWEEP` (2026-09-28) and its absence is the reason the RAM figures
-        // in `inner.statistics` are HIT-GATED rather than refreshed unconditionally.
-        // It was the only function that would have copied `ShardedRamCache::stats()`
-        // into `ram_cache_size`/`ram_cache_hit_rate` on any schedule of its own, and
-        // it had zero callers in `src/`, `tests/` or `examples/` — so those two fields
-        // only ever move when a RAM hit or an explicit size-stats read happens to walk
-        // past them. That is a fact about the design, not an accident of the deletion:
-        // do not reintroduce an unconditional refresher without deciding whether the
-        // `block_in_place` hop it needs belongs on whatever path would call it.
-
         inner.statistics.last_updated = SystemTime::now();
     }
 
@@ -12021,351 +11548,36 @@ impl CacheManager {
         inner.statistics.last_updated = SystemTime::now();
     }
 
-    /// Load range data with RAM cache support.
+    /// Load a stored range's bytes from the cache volume.
     ///
-    /// Checks the RAM range tier first, falls back to disk, and promotes on a disk
-    /// hit. Returns `(data, is_ram_hit)`.
-    ///
-    /// # Production entry points, and what bounds staleness on each
-    ///
-    /// Enumerated 2026-09-01 for `get-ttl-zero-enforcement` R4.1 (task 15), searching
-    /// `src/`, `tests/` and `examples/` separately. **The RAM arm below is gated on
-    /// the global `self.ram_cache_enabled` only** — not on the per-key
-    /// `ram_cache_eligible`, and not on `get_ttl` — so what bounds a RAM-derived
-    /// serve here is entirely a property of the caller. There are two production
-    /// sites and four distinct paths into them:
-    ///
-    /// | Path | Bound between this lookup and bytes reaching a client |
-    /// |---|---|
-    /// | `get_cached_range_data` → `serve_full_object_from_cache` | Live-TTL gate exists in `handle_get_head_request` (`check_object_expiration`). Branch-by-branch confirmation of which serve returns sit downstream of it is NOT complete — see the caveat below |
-    /// | `get_cached_range_data` → `serve_range_from_cache_buffered` | As above, in `handle_range_request` |
-    /// | `extract_bytes_from_cached_range_tiered` → `merge_range_segments` → page widening (`load_page_from_cache`) | **Stored expiry only.** `find_page_overlap` looks up with `RangeLookupPurpose::FreshServe` and applies no live-TTL gate; `try_widened_range_request` does call `check_object_expiration`, but only when a `.meta` already exists |
-    /// | ...the same path's **journal-fallback** arm | **Neither mechanism.** Journal records carry no expiry and the arm hardcodes `StoredFreshness::Fresh` |
-    ///
-    /// The third and fourth rows are pre-existing and owned by
-    /// the page widening freshness feature, not by this spec. They are recorded
-    /// here because this function is where they converge, and because a reader
-    /// checking "is this lookup bounded?" cannot answer it from this function's body.
-    ///
-    /// **Caveat, stated rather than papered over**: `handle_get_head_request` has four
-    /// independent cache-serve returns and `handle_range_request` has five, and the
-    /// first full-object serve return sits *earlier in the file* than that function's
-    /// `check_object_expiration` call — so they are in different branches and file
-    /// order is not evidence of ordering. Confirming rows 1 and 2 properly needs a
-    /// branch-structure read of those two functions. Do not upgrade this table to a
-    /// claim without doing it.
-    ///
-    /// There is no other production entry: this is an inherent `impl CacheManager`
-    /// method on no trait, nothing spawns it, and it has no differently-named wrapper.
-    /// The only indirection is `merge_range_segments`. Page widening's single-extent
-    /// Page load reaches the same body through `load_range_data_without_promotion`,
-    /// which differs only in not promoting a disk hit.
-    pub async fn load_range_data_with_cache(
+    /// `range` is a stored extent the caller resolved from the key's `.meta` (or its pending
+    /// journal), so the read follows that listing; `DiskCacheManager::load_range_data` checks
+    /// the extent's file identity before decoding. Hot extents are served from memory by the
+    /// operating system's page cache.
+    pub async fn load_range_data(
         &self,
         cache_key: &str,
         range: &Range,
         range_handler: &crate::range_handler::RangeHandler,
-    ) -> Result<(Bytes, bool)> {
-        self.load_range_data_tiered(cache_key, range, range_handler, true)
-            .await
-    }
-
-    /// As `load_range_data_with_cache`, except that a disk hit is NOT promoted to RAM.
-    ///
-    /// For a caller that promotes the returned bytes itself, or deliberately not at all.
-    /// Two callers, both page widening:
-    ///
-    /// - The single-extent Page load (`load_page_from_cache` in `http_proxy.rs`): the
-    ///   extent's bounds are the Page's bounds, so the disk-hit promotion here and
-    ///   `promote_page_to_ram` wrote the same key and the second replaced the first.
-    /// - `RangeHandler::merge_range_segments_without_promotion`, used for a Page
-    ///   assembled from several extents (on a disk hit and on a cold fill). Promoting
-    ///   each extent under its own key held the Page's bytes in RAM twice, once as the
-    ///   Page and once as its extents.
-    ///
-    /// The promotion that remains is the page path's own, which carries its known-ETag
-    /// gate (page-aligned-range-cache Requirement 7.6), its `max_ram_cache_size` check
-    /// and the `page_cache.ram_page_promotions` count. The RAM lookup is unchanged.
-    pub(crate) async fn load_range_data_without_promotion(
-        &self,
-        cache_key: &str,
-        range: &Range,
-        range_handler: &crate::range_handler::RangeHandler,
-    ) -> Result<(Bytes, bool)> {
-        self.load_range_data_tiered(cache_key, range, range_handler, false)
-            .await
-    }
-
-    async fn load_range_data_tiered(
-        &self,
-        cache_key: &str,
-        range: &Range,
-        range_handler: &crate::range_handler::RangeHandler,
-        promote_on_disk_hit: bool,
-    ) -> Result<(Bytes, bool)> {
-        // Generate a unique cache key for this specific range
-        let range_cache_key = Self::generate_ram_range_key(cache_key, range.start, range.end);
-
-        // First tier: Check RAM cache if enabled
-        if self.ram_cache_enabled {
-            let ram_read = {
-                if let Some(ram_cache) = &self.ram_cache {
-                    ram_cache.get(&range_cache_key).await
-                } else {
-                    None
-                }
-            };
-
-            if let Some(ram_read) = ram_read {
-                // Requirement 4 (ram-tier-effectiveness), criterion 3b: a
-                // RAM-served response must not mix versions. `range.etag` is
-                // the current object version as the caller already resolved
-                // it (from a fresh disk/metadata-cache read, e.g.
-                // `get_cached_range_data`'s `cached_range`); comparing it
-                // against the RAM entry's OWN etag before trusting the RAM
-                // bytes is what the S5 defect showed was missing entirely —
-                // the RAM lookup previously ignored this field even though it
-                // was already loaded (`ram_read.metadata.etag`).
-                //
-                // An empty `range.etag` means "unknown to the caller" rather than
-                // "verified empty" — treated as trusted rather than as a forced
-                // mismatch, preserving today's behaviour for those callers.
-                //
-                // NAMED EXCEPTION, with its reachability established rather than
-                // asserted (`get-ttl-zero-enforcement` R4.1, task 14; 2026-09-01).
-                // The earlier version of this comment named the journal-fallback arm
-                // as an example and left the reader to assume it was the only one. It
-                // is not, and "documented as an exception" is worth nothing without
-                // the conditions, so:
-                //
-                // SOURCE 1 — `find_page_overlap`'s journal-fallback arm
-                // (`http_proxy.rs`), which builds `Range { etag:
-                // current_etag.unwrap_or_default() ... }`. `current_etag` is `None` in
-                // the COMMON case, not a rare one: `fill_page`'s own comment records
-                // that nothing upstream of it performs a HEAD on a cold widened
-                // request. Preconditions: `page_widening` enabled for the key (opt-in,
-                // off by default), shared-storage mode, an unconsolidated journal write
-                // covering the Page, and no range-conditional header.
-                //   The exposure is version mixing, and it is asymmetric in a way that
-                //   is easy to misread: `load_page_from_cache` SKIPS RAM promotion when
-                //   the etag is empty, so an empty-etag range never creates the RAM
-                //   entry it later trusts (a multi-extent Page's merge does not promote its
-                //   extents, and the disk-hit arm below refuses an empty etag for every
-                //   caller). This arm therefore
-                //   fires when an empty-etag
-                //   lookup hits a RAM entry planted earlier by an etag-BEARING path.
-                //   The entry exists and its version is unverifiable from here.
-                //
-                // SOURCE 2 — the metadata-backed path (`range_handler.rs`), which sets
-                // `etag: metadata.object_metadata.etag.clone()`. That is empty whenever
-                // the stored `ObjectMetadata` carries an empty etag. `ObjectMetadata::default()`
-                // leaves it empty, so anything built through `..Default::default()` without an
-                // etag inherits it, and a `.meta` written by an older binary that stored
-                // `UploadState::InProgress` multipart metadata carries an explicit
-                // `etag: String::new()` (no current code builds that state). Source 2 is
-                // therefore "exists in stored metadata", not "demonstrably served".
-                //
-                // NOT a source: `find_pending_journal_ranges` returns
-                // `cache_types::RangeSpec`, which has no etag field at all — the etag is
-                // always supplied by the converting caller, which is why only the two
-                // sites above matter.
-                //
-                // NOT GATED HERE, deliberately. Treating empty as a mismatch would
-                // disable the RAM tier for the whole journal-fallback path — a
-                // behaviour change on a hot read path, to close a VERSION-mixing gap
-                // (which `page-widening-freshness` owns) rather than the AUTHORIZATION
-                // gap this spec is about. The authorization half is closed upstream
-                // instead: `get_range_from_ram_cache_hit` now refuses a zero `get_ttl`
-                // outright, and `bucket_settings.rs` sets `ram_cache_eligible: false`
-                // for such keys, which gates `fill_page`'s RAM fast path.
-                //
-                // ONE RESIDUAL PATH IS NOT CLOSED BY EITHER, and is recorded so it is
-                // not rediscovered: `get_ttl: 0` + `page_widening` + a journal-only
-                // write with no `.meta` yet. `try_widened_range_request`'s
-                // `check_object_expiration` gate is conditional on a `.meta` existing,
-                // so with none it is skipped; `find_page_overlap` then supplies coverage
-                // from the journal with an empty etag; and this function's RAM arm is
-                // gated only on the global flag. Narrow — page widening is opt-in and
-                // the journal-only window is short — but real. Owner:
-                // `page-widening-freshness` R3, which is already scoped to cost the
-                // live-TTL check once per request on that path.
-                // The `==` is now quote-insensitive via the shared helper. The
-                // `is_empty()` short-circuit above it is UNCHANGED on purpose: it is a
-                // separate pre-existing hole owned by `page-widening-freshness` R3, and
-                // widening it here would be a different defect.
-                let ram_etag_matches = range.etag.is_empty()
-                    || crate::revalidation::etags_equal_ignoring_quotes(
-                        &range.etag,
-                        &ram_read.metadata.etag,
-                    );
-                if !ram_etag_matches {
-                    debug!(
-                        "RAM entry etag mismatch for {}-{} (ram={}, current={}) — invalidating RAM ranges and falling through to disk",
-                        range.start, range.end, ram_read.metadata.etag, range.etag
-                    );
-                    if let Err(e) = self.invalidate_ram_ranges(cache_key).await {
-                        warn!(
-                            "Failed to invalidate RAM ranges for {} after etag mismatch: {}",
-                            cache_key, e
-                        );
-                    }
-                } else {
-                    let compressed = ram_read.compressed;
-                    let entry_data = ram_read.data.clone();
-                    // Dispatch by the entry's algorithm tag: Lz4 frames are decoded,
-                    // legacy None-tagged (raw, unframed) bytes are returned verbatim.
-                    // Using decompress_data_with_fallback unconditionally would run
-                    // the LZ4 decoder on raw None bytes and error.
-                    // Spec: compression-followup-fixes Requirement 2.
-                    let algorithm = ram_read.compression_algorithm.clone();
-
-                    // RAM cache stores compressed data, decompress if needed.
-                    // The uncompressed arm clones the `Bytes` out of the `Arc` (a refcount
-                    // bump) instead of `.to_vec()`, which copied the whole range on every
-                    // RAM hit. Requirement: IMA 5.2
-                    let data = if compressed {
-                        debug!(
-                            "Decompressing RAM cache data for {}-{}",
-                            range.start, range.end
-                        );
-                        let inner = self.inner.lock().unwrap();
-                        Bytes::from(
-                            inner
-                                .compression_handler
-                                .decompress_with_algorithm(&entry_data, algorithm)?,
-                        )
-                    } else {
-                        entry_data.as_ref().clone()
-                    };
-
-                    debug!("Range cache hit (RAM) for {}-{}", range.start, range.end);
-                    self.update_ram_cache_hit_statistics();
-                    // `range` is the stored range every caller passes (a `.meta` extent), and
-                    // the disk tier below records the same bounds, so this read counts for
-                    // eviction exactly as a disk read of it would.
-                    self.queue_stored_range_access(cache_key, vec![(range.start, range.end)]);
-                    return Ok((data, true));
-                }
-            }
-        }
-
-        // Second tier: Load from disk cache using range_handler.
+    ) -> Result<Bytes> {
         // `Bytes::from(Vec<u8>)` takes ownership of the existing allocation, so this
         // conversion is O(1) and does not copy the range. Requirement: IMA 5.2
-        let range_data: Bytes = match range_handler
+        match range_handler
             .load_range_data_from_new_storage(cache_key, range)
             .await
         {
-            Ok(data) => Bytes::from(data),
+            Ok(data) => {
+                debug!("Range cache hit (disk) for {}-{}", range.start, range.end);
+                Ok(Bytes::from(data))
+            }
             Err(e) => {
-                // Record the disk cache miss before propagating the error
                 debug!(
                     "Disk cache miss for range {}-{}: {}",
                     range.start, range.end, e
                 );
-                return Err(e);
-            }
-        };
-
-        debug!(
-            "Range cache hit (disk) for {}-{}, promote_on_disk_hit={}",
-            range.start, range.end, promote_on_disk_hit
-        );
-
-        // Promote to RAM cache if enabled and bucket settings allow it.
-        //
-        // Not when the caller's etag is empty: the entry would carry an empty etag, which
-        // the RAM arm above cannot verify against any later known version (a known-etag
-        // lookup then reads it as a mismatch and drops every RAM range for the key). The
-        // page path's own promotion refuses an empty etag for the same reason
-        // (page-aligned-range-cache Requirement 7.6).
-        if promote_on_disk_hit && self.ram_cache_enabled && range.etag.is_empty() {
-            debug!(
-                "Skipping RAM cache promotion for range {}-{}: no known etag",
-                range.start, range.end
-            );
-        } else if promote_on_disk_hit && self.ram_cache_enabled {
-            let resolved = self.resolve_settings(cache_key).await;
-            if !resolved.ram_cache_eligible {
-                debug!(
-                    "Skipping RAM cache promotion for range {}-{}: ram_cache_eligible=false (source={:?})",
-                    range.start, range.end, resolved.source
-                );
-                self.record_ram_eligibility_skip();
-            } else {
-                // Load the raw on-disk frame bytes (no decompression) so the RAM entry
-                // mirrors the on-disk footprint (compression-content-aware-fix
-                // Requirement 9). The client-facing decompressed `range_data` above is
-                // unaffected by this.
-                match range_handler
-                    .load_range_frame_from_new_storage(cache_key, range)
-                    .await
-                {
-                    Ok((frame_data, _)) if frame_data.len() as u64 > self.max_ram_cache_size => {
-                        // Same bound as `promote_range_to_ram_cache_frame`.
-                        debug!(
-                            "Skipping RAM cache promotion for range {}-{}: frame size {} exceeds max_ram_cache_size {}",
-                            range.start, range.end, frame_data.len(), self.max_ram_cache_size
-                        );
-                    }
-                    Ok((frame_data, algorithm)) => {
-                        // The object's length, which a RAM range hit reports as
-                        // `Content-Range`'s instance length, from this instance's RAM
-                        // copy of the `.meta` when it names the extent's version. Unknown
-                        // (0), the entry still serves this tiered load, and the RAM-hit
-                        // serve declines it because 0 cannot cover the range.
-                        let object_size = match self.metadata_cache.peek(cache_key).await {
-                            Some(m)
-                                if crate::revalidation::etags_equal_ignoring_quotes(
-                                    &m.object_metadata.etag,
-                                    &range.etag,
-                                ) =>
-                            {
-                                m.object_metadata.content_length
-                            }
-                            _ => 0,
-                        };
-                        let now_ms = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64;
-                        let ram_entry = RamCacheEntry {
-                            cache_key: range_cache_key,
-                            data: Arc::new(Bytes::from(frame_data)),
-                            metadata: CacheMetadata {
-                                etag: range.etag.clone(),
-                                last_modified: range.last_modified.clone(),
-                                content_length: object_size,
-                                part_number: None,
-                                cache_control: None,
-                                access_count: 0,
-                                last_accessed: SystemTime::now(),
-                            },
-                            created_at: SystemTime::now(),
-                            last_accessed: AtomicU64::new(now_ms),
-                            access_count: AtomicU64::new(1),
-                            compressed: true,
-                            compression_algorithm: algorithm,
-                            verified_at: AtomicU64::new(now_ms),
-                        };
-
-                        if let Some(ref ram_cache) = self.ram_cache {
-                            // RAM cache put is best-effort; eviction from RAM only means
-                            // the entry will be served from disk on next access.
-                            let _ = ram_cache.put(ram_entry).await;
-                        }
-                    }
-                    Err(e) => {
-                        debug!(
-                            "Skipping RAM cache promotion for range {}-{}: failed to load on-disk frame: {}",
-                            range.start, range.end, e
-                        );
-                    }
-                }
+                Err(e)
             }
         }
-
-        Ok((range_data, false))
     }
 
     /// Atomically reserve write cache capacity using the new `try_reserve()` / `WriteReservation` pattern.
@@ -15113,7 +14325,7 @@ impl CacheManager {
         );
 
         // Consolidate journal entries before eviction to ensure recent accesses are reflected
-        // This applies pending TTL refresh and access updates to metadata files so eviction
+        // This applies pending access updates to metadata files so eviction
         // decisions use up-to-date access_count and last_accessed values
         // Skip this when called from the consolidation loop (we just finished consolidating)
         if !skip_pre_eviction_consolidation {
@@ -15993,7 +15205,14 @@ impl CacheManager {
         &self,
         lock: &EvictionLockHeld<'_>,
         next: u64,
-        #[allow(unused_variables)] hooks: &AuthorHooks,
+        #[cfg_attr(
+            not(test),
+            expect(
+                unused_variables,
+                reason = "read only by the cfg(test) hooks, so unused outside the test build"
+            )
+        )]
+        hooks: &AuthorHooks,
     ) -> Result<()> {
         #[cfg(test)]
         if let Some(h) = &hooks.before_generation {
@@ -16014,8 +15233,22 @@ impl CacheManager {
     async fn publish_authored_chunk(
         path: &std::path::Path,
         chunk: &crate::eviction_worklist::Chunk,
-        #[allow(unused_variables)] attempt: u32,
-        #[allow(unused_variables)] hooks: &AuthorHooks,
+        #[cfg_attr(
+            not(test),
+            expect(
+                unused_variables,
+                reason = "read only by the cfg(test) hooks, so unused outside the test build"
+            )
+        )]
+        attempt: u32,
+        #[cfg_attr(
+            not(test),
+            expect(
+                unused_variables,
+                reason = "read only by the cfg(test) hooks, so unused outside the test build"
+            )
+        )]
+        hooks: &AuthorHooks,
     ) -> Result<crate::eviction_worklist::PublishOutcome> {
         #[cfg(test)]
         if let Some(h) = &hooks.publish {
@@ -16550,7 +15783,6 @@ impl CacheManager {
     }
 
     /// Step 4 and 5 of [`Self::run_eviction_executor_pass`] for one claimed chunk.
-    #[allow(clippy::too_many_arguments)] // One claimed chunk's paths, identity and pass state.
     async fn execute_worklist_chunk(
         &self,
         chunk: &crate::eviction_worklist::Chunk,
@@ -16560,7 +15792,14 @@ impl CacheManager {
         progress_at: Option<&std::path::Path>,
         instance: &str,
         budget: &ExecutorBudget,
-        #[allow(unused_variables)] hooks: &ExecutorHooks,
+        #[cfg_attr(
+            not(test),
+            expect(
+                unused_variables,
+                reason = "read only by the cfg(test) hooks, so unused outside the test build"
+            )
+        )]
+        hooks: &ExecutorHooks,
         activity_oracle: &tokio::sync::Mutex<EvictionActivityOracle>,
         out: &mut ExecutorPass,
     ) -> Result<ChunkExecution> {
@@ -16698,7 +15937,6 @@ impl CacheManager {
                 return Ok(ChunkExecution::Aborted);
             }
 
-            #[allow(clippy::large_enum_variant)]
             enum Outcome {
                 Evicted(String, BatchEviction),
                 Active,
@@ -17057,12 +16295,12 @@ impl CacheManager {
                     // This test is also what makes eviction safe against a concurrent
                     // graduation, and it relies on an ordering in
                     // `refresh_write_cache_ttl`: that function writes the `.meta` with
-                    // the flag cleared BEFORE appending its `Graduation` journal entry.
-                    // So in the window where an entry has graduated but its entry has
-                    // not yet been consolidated, the `.meta` read here already reports
-                    // the flag clear, this site debits `total_size` only, and the
-                    // pending `Graduation` entry supplies the single `write_cache_size`
-                    // debit. Reverse that ordering and the same bytes are debited twice.
+                    // the flag and every range's membership cleared, and takes the
+                    // graduation's `write_cache_size` debit, under the slot lock this
+                    // eviction's `.meta` read also needs. So once an entry has graduated
+                    // the `.meta` read here reports it graduated, this site debits
+                    // `total_size` only, and the graduation's own debit is the single
+                    // `write_cache_size` debit.
                     //
                     // Note `bin_path` is ABSOLUTE here where `RangeSpec::file_path` is
                     // relative to `ranges/`. The legacy path arm is a `contains`, so it
@@ -17122,7 +16360,6 @@ impl CacheManager {
             let cleanup = tokio::task::spawn_blocking(move || {
                 let disk_cache = crate::disk_cache::DiskCacheManager::new(
                     cache_dir, true,      // compression_enabled
-                    4096,      // compression_threshold
                     false,     // write_cache_enabled
                     1_048_576, // compression_batch_size (default 1 MiB)
                 );
@@ -17531,7 +16768,6 @@ impl CacheManager {
     /// are shards with no partition. With `claim`, the first shard that needs a rebuild takes
     /// the tier's claim, and a refused claim rebuilds nothing while fresh shards are still
     /// recorded as fresh.
-    #[allow(clippy::too_many_arguments)] // One call per tier; a struct would only rename them.
     async fn rebuild_tail_shards_in_order(
         &self,
         order: Vec<(String, String)>,
@@ -18339,7 +17575,6 @@ impl CacheManager {
     /// which is the exact defect R3.6 was lifted out of `range-level-expiry` to fix.
     ///
     /// Spec: cache-eviction-at-scale § 5.3. Requirements: 3.7, 3.6, 1.3
-    #[allow(clippy::too_many_arguments)]
     fn best_fit_final_swap(
         &self,
         ordered: &[RangeEvictionCandidate],
@@ -18496,11 +17731,7 @@ impl CacheManager {
             if count == 0 {
                 continue;
             }
-            let per = if idx == 0 {
-                0
-            } else {
-                1u64 << (8 + idx as u32)
-            };
+            let per = crate::cache_size_tracker::histogram_class_lower_edge(idx);
             covered_bytes = covered_bytes.saturating_add(count.saturating_mul(per));
             remaining -= count;
         }
@@ -18908,7 +18139,6 @@ impl CacheManager {
         let disk_cache = crate::disk_cache::DiskCacheManager::new(
             self.cache_dir.clone(),
             true,      // compression_enabled
-            4096,      // compression_threshold
             false,     // write_cache_enabled (not needed for eviction)
             1_048_576, // compression_batch_size (default 1 MiB)
         );
@@ -19510,14 +18740,6 @@ impl CacheManager {
         // `write_cache_size := R + P`, C's equation.
         let write_cache_size = resident_staged_bytes.saturating_add(in_progress_part_bytes);
 
-        // Update with RAM cache size
-        if self.ram_cache_enabled {
-            if let Some(ram_stats) = self.ram_cache_stats().await {
-                stats.ram_cache_size = ram_stats.current_size;
-                stats.ram_cache_hit_rate = ram_stats.hit_rate;
-            }
-        }
-
         // `total_cache_size := total_size + P` — the bytes on the shared volume, over BOTH
         // populations the cache occupies. With `read_cache_size` the non-staged remainder of
         // the first, this is their exact sum:
@@ -19566,15 +18788,6 @@ impl CacheManager {
         //
         // Spec: cache-eviction-at-scale §§ 16.6.2, 16.6.11 departure 1.
         //
-        // `ram_cache_size` is deliberately NOT part of it. It counts promoted COPIES of
-        // bytes already on disk plus per-entry overhead, so adding it would double-count;
-        // and it is per-instance where these two are volume-wide, so including it made
-        // three proxies sharing one cache report three different "totals". Measured
-        // 2026-08-26, one instant, before that summand was dropped: the shared on-disk
-        // figure was identical at 20,767,307,686 on all three proxies while the reported
-        // totals were 20,801,829,502 / 20,955,894,211 / 21,049,285,813 — three answers
-        // for one cache, none of them its size. It is still exposed as its own gauge.
-        //
         // Spec: write-cache-accounting-and-eviction. Requirements: 8.3
         stats.sizes = Some(CacheSizes {
             total_cache_size: total_size.saturating_add(in_progress_part_bytes),
@@ -19613,7 +18826,6 @@ impl CacheManager {
         let disk_cache = crate::disk_cache::DiskCacheManager::new(
             self.cache_dir.clone(),
             true,      // compression enabled
-            1024,      // compression threshold
             true,      // write cache enabled
             1_048_576, // compression_batch_size (default 1 MiB)
         );
@@ -19672,85 +18884,6 @@ impl CacheManager {
         &self,
     ) -> Option<Arc<crate::cache_hit_update_buffer::CacheHitUpdateBuffer>> {
         self.cache_hit_update_buffer.read().await.clone()
-    }
-    /// Journals a read served from the RAM cache as one access of each stored range it came
-    /// from, as `DiskCacheManager::record_range_access` does for a disk read.
-    ///
-    /// Eviction scores a range by its `.meta` `access_count` and `last_accessed`, which move
-    /// only through the hit buffer's `AccessUpdate` entries, and the consolidator applies an
-    /// entry only when its bounds equal a stored range's. So `stored` names `.meta` ranges, not
-    /// the request's bounds.
-    ///
-    /// Constant work per hit: one `try_send` onto a queue of [`RAM_ACCESS_QUEUE_CAPACITY`]
-    /// records that one long-lived task drains into the hit buffer. The response never waits and
-    /// no task is spawned per hit. A hit arriving while the queue is full is dropped and counted
-    /// in [`Self::ram_access_records_dropped`], losing that one access count. A no-op outside a
-    /// Tokio runtime.
-    pub(crate) fn queue_stored_range_access(&self, cache_key: &str, stored: Vec<(u64, u64)>) {
-        if stored.is_empty() {
-            return;
-        }
-        self.queue_ram_access(RamAccessRecord::Stored {
-            cache_key: cache_key.to_string(),
-            stored,
-        });
-    }
-    /// As [`Self::queue_stored_range_access`], for a RAM entry whose bounds need not be a stored
-    /// range's: a page-widening Page can be assembled from several extents and is held in RAM
-    /// under the Page's bounds. The RAM page arm does not know those extents, so the drain task
-    /// resolves them with [`resolve_page_extents`], off the response path and without a `.meta`
-    /// read per hit.
-    pub(crate) fn queue_ram_page_access(&self, cache_key: &str, start: u64, end: u64) {
-        self.queue_ram_access(RamAccessRecord::Page {
-            cache_key: cache_key.to_string(),
-            start,
-            end,
-        });
-    }
-    fn queue_ram_access(&self, record: RamAccessRecord) {
-        let Some(tx) = self.ram_access_sender() else {
-            return;
-        };
-        if tx.try_send(record).is_err() {
-            self.ram_access_records_dropped
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-    /// The RAM-hit queue's sender, creating the queue and spawning its drain task on first use.
-    /// `None` outside a Tokio runtime.
-    fn ram_access_sender(&self) -> Option<&tokio::sync::mpsc::Sender<RamAccessRecord>> {
-        if let Some(tx) = self.ram_access_tx.get() {
-            return Some(tx);
-        }
-        let handle = tokio::runtime::Handle::try_current().ok()?;
-        Some(self.ram_access_tx.get_or_init(|| {
-            let (tx, rx) = tokio::sync::mpsc::channel(RAM_ACCESS_QUEUE_CAPACITY);
-            handle.spawn(drain_ram_access_records(
-                rx,
-                self.cache_hit_update_buffer.clone(),
-                self.metadata_cache.clone(),
-                self.cache_dir.clone(),
-                self.fill_visibility_tracker.clone(),
-                self.max_metadata_file_bytes,
-                Arc::new(tokio::sync::Semaphore::new(self.metadata_io_concurrency)),
-                None,
-            ));
-            tx
-        }))
-    }
-    /// RAM-cache hits whose access record was dropped since process start because the queue was
-    /// full (or its drain task had ended). Published as
-    /// `cache_hit_buffer.ram_records_dropped_total`.
-    pub(crate) fn ram_access_records_dropped(&self) -> u64 {
-        self.ram_access_records_dropped
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-    /// Records waiting in the RAM-hit queue.
-    #[cfg(test)]
-    pub(crate) fn ram_access_records_queued(&self) -> usize {
-        self.ram_access_tx
-            .get()
-            .map_or(0, |tx| tx.max_capacity() - tx.capacity())
     }
 
     /// Get metadata cache for RAM-based metadata caching
@@ -20523,12 +19656,7 @@ impl CacheManager {
         metadata
             .ranges
             .retain(|r| !paired.iter().any(|p| p.file_path == r.file_path));
-        if let Err(e) = self.invalidate_ram_ranges(cache_key).await {
-            debug!(
-                "RAM ranges not invalidated after retiring a part listing: key={}, error={}",
-                cache_key, e
-            );
-        }
+        self.invalidate_fill_visibility(cache_key);
         paired.len()
     }
 
@@ -20837,7 +19965,6 @@ impl CacheManager {
         let disk_cache = crate::disk_cache::DiskCacheManager::new(
             self.cache_dir.clone(),
             true,      // compression_enabled
-            1024,      // compression_threshold
             false,     // actively_remove_cached_data
             1_048_576, // compression_batch_size (default 1 MiB)
         );
@@ -21534,51 +20661,13 @@ impl CacheManager {
         }
     }
 
-    /// Remove cache entry from RAM cache - unified invalidation for both GET and HEAD entries
-    /// Requirements: 11.1, 11.3, 11.4
-    /// Invalidate every RAM range entry for a key.
+    /// Drop this instance's fill-visibility record of `cache_key`.
     ///
-    /// Exists because `DiskCacheManager::invalidate_all_ranges` cannot do it.
-    /// That method removes the `.bin` range files and the `.meta`, but it lives on
-    /// `DiskCacheManager`, which holds no handle on the RAM tier — so before this
-    /// wrapper existed, every caller that invalidated a stale object left the RAM
-    /// copy readable. `ShardedRamCache::get` has no expiry concept, so such an
-    /// entry survived until eviction or restart, and the widened range path
-    /// consults RAM *before* the ETag comparison, which made it servable.
-    ///
-    /// Call this alongside `invalidate_all_ranges` at every site that concludes a
-    /// cached object is stale. Safe to call while holding a `DiskCacheManager`
-    /// read guard: it touches only `self.ram_cache`.
-    ///
-    /// Demonstrated by `tests/ram_etag_invalidation_gap_test.rs`, which was red
-    /// before this existed.
-    pub async fn invalidate_ram_ranges(&self, cache_key: &str) -> Result<()> {
-        // Every stale-object site calls this beside its disk invalidation, and the
-        // fill-visibility entry is RAM state of this instance that names the stale bytes.
+    /// Called at every site that concludes a cached object is stale, beside its disk
+    /// invalidation: the record is per-instance memory that names the stale bytes, and
+    /// `DiskCacheManager::invalidate_all_ranges` cannot reach it.
+    pub fn invalidate_fill_visibility(&self, cache_key: &str) {
         self.fill_visibility_tracker.invalidate(cache_key);
-        self.remove_from_ram_cache_unified(cache_key).await
-    }
-
-    async fn remove_from_ram_cache_unified(&self, cache_key: &str) -> Result<()> {
-        if !self.ram_cache_enabled {
-            return Ok(());
-        }
-
-        if let Some(ram_cache) = &self.ram_cache {
-            // The RAM tier holds ranges only, keyed `{key}:range:{start}:{end}`, so the
-            // key's prefix is the whole of what it can hold. An exact-key invalidation
-            // would evict a range of some other object named `{key}:range:{start}:{end}`.
-            let range_prefix = format!("{}:range:", cache_key);
-            let removed = ram_cache.invalidate_by_prefix(&range_prefix).await?;
-            if removed > 0 {
-                debug!(
-                    "Unified RAM cache invalidation: removed {} range entries for key: {}",
-                    removed, cache_key
-                );
-            }
-        }
-
-        Ok(())
     }
 
     // ===== UNIFIED HEAD CACHE OPERATIONS =====
@@ -22060,19 +21149,14 @@ impl CacheManager {
         } = outcome
         {
             if object_changed {
-                // This instance's RAM copies of the old version, cleared the way the three
-                // stale-object invalidation sites clear them (`invalidate_ram_ranges`, which
-                // also drops the fill-visibility entry), plus the RAM metadata document, which
+                // This instance's in-memory copies of the old version: the fill-visibility
+                // entry, as the stale-object invalidation sites clear it, plus the RAM metadata
+                // document, which
                 // the merged ranges-empty document will not replace (`ram_admission_permitted`)
                 // and which would otherwise keep claiming coverage whose files are now gone
                 // until `refresh_interval`. Local hygiene only: another proxy's RAM is bounded
                 // by its own `refresh_interval`.
-                if let Err(e) = self.invalidate_ram_ranges(cache_key).await {
-                    warn!(
-                        "Failed to invalidate RAM ranges for {} after a HEAD-detected change: {}",
-                        cache_key, e
-                    );
-                }
+                self.invalidate_fill_visibility(cache_key);
                 self.metadata_cache.invalidate(cache_key).await;
             }
             let new_metadata = *new_metadata;
@@ -22527,7 +21611,6 @@ impl CacheManager {
     ///
     /// Returns the published document and whether the HEAD detected an object change; the
     /// caller clears this instance's RAM copies of the old version after the release.
-    #[allow(clippy::too_many_arguments)] // One blocking-thread transaction's owned inputs, no `&self`.
     fn update_metadata_head_fields_locked(
         handle: &tokio::runtime::Handle,
         cache_dir: &std::path::Path,
@@ -22785,7 +21868,10 @@ impl CacheManager {
         let json = serde_json::to_string_pretty(&metadata)
             .map_err(|e| ProxyError::CacheError(format!("Failed to serialize metadata: {}", e)))?;
 
-        std::fs::write(&temp_path, &json).map_err(|e| {
+        crate::disk_cache::retry_after_dir_removed(metadata_path.parent(), || {
+            std::fs::write(&temp_path, &json)
+        })
+        .map_err(|e| {
             crate::disk_cache::note_disk_full(&e, "head_only.meta_tmp");
             ProxyError::CacheError(format!("Failed to write temp metadata: {}", e))
         })?;
@@ -22931,7 +22017,7 @@ impl CacheManager {
             cache_key
         );
 
-        // First, invalidate from MetadataCache (RAM cache)
+        // First, invalidate from MetadataCache (the RAM metadata cache)
         // This doesn't delete the entry, just marks it for refresh
         self.metadata_cache.invalidate(cache_key).await;
         debug!(
@@ -22982,9 +22068,7 @@ impl CacheManager {
 
     /// A full-object GET-miss fill, guarded by the
     /// version witness captured before its S3 request. The disk publish checks it under
-    /// the key's slot lock. This function stores no RAM copy. After the publish it re-reads the
-    /// marker and, if a stamp ran meanwhile, invalidates the key's RAM range entries (a stamp's
-    /// own RAM removal runs after its marker write, so one of the two removes them).
+    /// the key's slot lock.
     pub(crate) async fn store_response_with_headers_witnessed(
         &self,
         cache_key: &str,
@@ -22994,11 +22078,6 @@ impl CacheManager {
         fill_witness: FillWitness,
     ) -> Result<()> {
         debug!("Storing cache entry with headers for key: {}", cache_key);
-
-        // No whole-object RAM entry is stored: the RAM tier is keyed
-        // `{cache_key}:range:{start}:{end}`, so an entry under a plain cache key such as
-        // `b/k:range:0:9` would answer object `b/k`'s range 0-9. A later disk hit promotes the
-        // range it serves.
 
         // Store full object using range format
         let content_length = response.len() as u64;
@@ -23028,24 +22107,13 @@ impl CacheManager {
         };
 
         // Store full object as range using new architecture
-        let published = self
-            .store_full_object_as_range_witnessed(
-                cache_key,
-                response,
-                object_metadata,
-                &fill_witness,
-            )
-            .await?;
-        if published && self.ram_cache_enabled {
-            let meta_path = self.get_new_metadata_file_path(cache_key);
-            let still_current = tokio::task::spawn_blocking(move || fill_witness.holds(&meta_path))
-                .await
-                .unwrap_or(false);
-            if !still_current {
-                let _ = self.remove_from_ram_cache_unified(cache_key).await;
-            }
-        }
-
+        self.store_full_object_as_range_witnessed(
+            cache_key,
+            response,
+            object_metadata,
+            &fill_witness,
+        )
+        .await?;
         info!(
             "Successfully stored cache entry with headers for key: {}",
             cache_key
@@ -23054,498 +22122,6 @@ impl CacheManager {
         Ok(())
     }
 
-    /// RAM cache statistics, awaited rather than blocked on.
-    ///
-    /// The form every async caller uses, and the only one the `/health`, `/metrics` and
-    /// dashboard scrapes reach: [`Self::ram_cache_stats`] runs `block_in_place`,
-    /// which takes the calling worker out of the runtime for the whole call.
-    ///
-    /// It still awaits every shard's read lock (`ShardedRamCache::stats`), so a scrape queues
-    /// behind a PUT's prefix invalidation holding shard write locks; it no longer holds a
-    /// worker while it waits.
-    pub async fn ram_cache_stats(&self) -> Option<crate::ram_cache::RamCacheStats> {
-        if !self.ram_cache_enabled {
-            return None;
-        }
-        let ram_cache = self.ram_cache.as_ref()?;
-        Some(ram_cache.stats().await)
-    }
-
-    /// Count one RAM-tier admission declined because `ram_cache_eligible` resolved `false`.
-    /// Called at each skip site; see the `ram_eligibility_skips` field.
-    pub(crate) fn record_ram_eligibility_skip(&self) {
-        self.ram_eligibility_skips
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    /// RAM-tier admissions declined for `ram_cache_eligible: false` since process start.
-    pub(crate) fn ram_eligibility_skips_total(&self) -> u64 {
-        self.ram_eligibility_skips
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-    /// Check if RAM cache is enabled
-    pub(crate) fn is_ram_cache_enabled(&self) -> bool {
-        self.ram_cache_enabled
-    }
-
-    /// Load range data from RAM cache along with its validators
-    /// (`etag`/`last_modified`/`content_length`) and verification bookkeeping,
-    /// without any Shared_Storage read of its own. This is the read-free
-    /// building block for Requirement 4: callers use `RamRangeHit::verified_at_ms`
-    /// to decide whether the entry needs verification via `ram_verify` before
-    /// serving it, rather than unconditionally reading a separate metadata
-    /// source the way `serve_full_object_from_cache`/`serve_range_from_cache`
-    /// did before this spec.
-    ///
-    /// Spec: ram-tier-effectiveness Requirement 4, criteria 1, 3, 9.
-    ///
-    /// # `get_ttl` is a required parameter, deliberately
-    ///
-    /// It was a doc-comment contract on [`CacheManager::ram_verify`] — "callers
-    /// MUST check `resolved.ram_cache_eligible`/`get_ttl` themselves before calling
-    /// `get_range_from_ram_cache_hit` at all". Three callers honoured it, in two
-    /// different idioms, and **nothing failed if a fourth did not**. A comment
-    /// cannot enforce an authorization boundary, and this one is: `get_ttl: 0`
-    /// means the operator requires S3 to evaluate IAM on every read, so a
-    /// RAM-derived answer is a read S3 never authorized
-    /// (`get-ttl-zero-enforcement` R1.1, R4.2).
-    ///
-    /// Passing it makes the question compile-time, the same way
-    /// `RangeLookupPurpose` did for stored-versus-live expiry. A zero `get_ttl`
-    /// returns `None` here — the tier is simply not available for such a key.
-    ///
-    /// Callers still gate on `resolved.ram_cache_eligible` where that flag applies:
-    /// it is a *separate* opt-out an operator can set with a perfectly generous
-    /// `get_ttl`, so this parameter narrows nothing about it and does not replace
-    /// that check.
-    pub fn get_range_from_ram_cache_hit(
-        &self,
-        cache_key: &str,
-        start: u64,
-        end: u64,
-        get_ttl: Duration,
-    ) -> Option<RamRangeHit> {
-        if !self.ram_cache_enabled {
-            return None;
-        }
-        // `get-ttl-zero-enforcement` R4.2: always-revalidate keys have no RAM tier.
-        // Checked here rather than at each call site so a later caller cannot omit it.
-        // NOT `ram-tier-effectiveness`'s clause of the same number, which is the
-        // verification decision table (2a-2d) in `ram_verify` below. Both were cited
-        // bare in this file until 2026-09-23; every citation here now names its spec,
-        // so `grep 'R4\.2' src/cache.rs` should show no unqualified hit.
-        if get_ttl.is_zero() {
-            return None;
-        }
-        let range_cache_key = Self::generate_ram_range_key(cache_key, start, end);
-        let ram_read = {
-            if let Some(ram_cache) = &self.ram_cache {
-                let handle = tokio::runtime::Handle::try_current().ok()?;
-                tokio::task::block_in_place(|| handle.block_on(ram_cache.get(&range_cache_key)))
-            } else {
-                None
-            }
-        };
-        let ram_read = ram_read?;
-        let compressed = ram_read.compressed;
-        let entry_data = ram_read.data.clone();
-        let algorithm = ram_read.compression_algorithm.clone();
-        let data = if compressed {
-            debug!("Decompressing RAM cache range data for {}-{}", start, end);
-            let inner = self.inner.lock().unwrap();
-            match inner
-                .compression_handler
-                .decompress_with_algorithm(&entry_data, algorithm)
-            {
-                Ok(decompressed) => Bytes::from(decompressed),
-                Err(e) => {
-                    error!(
-                        "Failed to decompress RAM cache range data for {}-{}: {}",
-                        start, end, e
-                    );
-                    return None;
-                }
-            }
-        } else {
-            entry_data.as_ref().clone()
-        };
-        self.update_ram_cache_hit_statistics();
-        Some(RamRangeHit {
-            data,
-            etag: ram_read.metadata.etag.clone(),
-            last_modified: ram_read.metadata.last_modified.clone(),
-            content_length: ram_read.metadata.content_length,
-            verified_at_ms: ram_read.verified_at_ms,
-            range_cache_key,
-        })
-    }
-
-    /// The configured RAM verification interval (Requirement 4).
-    pub fn ram_cache_verification_interval(&self) -> std::time::Duration {
-        self.ram_cache_verification_interval
-    }
-
-    /// Update `hit.range_cache_key`'s `verified_at` to now after a successful
-    /// verification. Requirement 4, criterion 2a.
-    pub async fn ram_touch_verified(&self, range_cache_key: &str) {
-        if let Some(ram_cache) = &self.ram_cache {
-            ram_cache.touch_verified_at(range_cache_key).await;
-        }
-    }
-
-    /// Drop per-key RAM verification states that can no longer coalesce anything, so
-    /// `ram_verify_locks` is bounded by recently verified keys rather than by every key ever
-    /// verified.
-    ///
-    /// A state is useful only while `last_checked` is inside the interval: past it, the next
-    /// caller reads `.meta` again whether or not the state exists. So a state is removed when
-    /// it is stale AND nobody else holds its `Arc` (`strong_count == 1`, the map's own) AND
-    /// its mutex is free. Called under the map's write lock, which is the only place a clone is
-    /// taken, so no caller can pick the entry up between the check and the removal.
-    ///
-    /// Why a reap and not "remove after use": `last_checked` and `last_result` must survive
-    /// between calls inside the interval, or a caller that fetched its hit before the first
-    /// verifier's `touch_verified_at` would read `.meta` again (R4.7). Why not a striped set of
-    /// mutexes: a stripe shared by two keys would hand one key the other's cached result.
-    ///
-    /// Amortised: the scan runs only when the map reaches `ram_verify_prune_at`, which is then
-    /// reset to twice the survivors (never below [`RAM_VERIFY_LOCKS_PRUNE_FLOOR`]), so each
-    /// insert pays O(1) on average and the map stays within max(floor, 2x live states).
-    fn reap_stale_ram_verify_states(
-        &self,
-        locks: &mut HashMap<String, Arc<tokio::sync::Mutex<RamVerifyState>>>,
-    ) {
-        let threshold = self
-            .ram_verify_prune_at
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .max(RAM_VERIFY_LOCKS_PRUNE_FLOOR);
-        if locks.len() < threshold {
-            return;
-        }
-        let interval = self.ram_cache_verification_interval;
-        locks.retain(|_, state| {
-            if Arc::strong_count(state) > 1 {
-                return true;
-            }
-            match state.try_lock() {
-                Ok(s) => s.last_checked.elapsed() < interval,
-                Err(_) => true,
-            }
-        });
-        self.ram_verify_prune_at.store(
-            locks
-                .len()
-                .saturating_mul(2)
-                .max(RAM_VERIFY_LOCKS_PRUNE_FLOOR),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-    }
-
-    /// Number of per-key RAM verification states currently held. Test observability for the
-    /// bound on `ram_verify_locks`; not part of the serving path.
-    #[doc(hidden)]
-    pub async fn ram_verify_lock_count_for_tests(&self) -> usize {
-        self.ram_verify_locks.read().await.len()
-    }
-
-    /// Decide whether a RAM range hit may be served without a Shared_Storage
-    /// read, and if not, verify it — coalescing concurrent verifications for
-    /// the same `cache_key` into at most one `.meta` read per
-    /// `ram_cache_verification_interval` (criterion 7).
-    ///
-    /// `disk_read` performs the actual `.meta` read; injected so callers reuse
-    /// whatever metadata-reading mechanism is already appropriate for their
-    /// path (raw disk read for the full-object path, matching the existing
-    /// `get_metadata_from_disk` call it replaces).
-    ///
-    /// Returns:
-    /// - `Ok(true)` — the hit's etag matches the current shared metadata (or
-    ///   the hit was within the interval and needed no check). Caller may
-    ///   serve from RAM.
-    /// - `Ok(false)` — the etag no longer matches, or the object is gone.
-    ///   RAM ranges for this key have been invalidated; caller must fall
-    ///   through to the disk tier.
-    ///
-    /// `get_ttl == 0` is NOT checked here, and as of 2.8.9 it does not need to be:
-    /// [`CacheManager::get_range_from_ram_cache_hit`] takes the resolved `get_ttl`
-    /// as a required parameter and returns `None` for zero, so a caller cannot
-    /// reach this function with a hit it was not entitled to look up.
-    ///
-    /// This paragraph previously read "callers MUST check
-    /// `resolved.ram_cache_eligible`/`get_ttl` themselves before calling
-    /// `get_range_from_ram_cache_hit` at all" (criterion 5). That was true of the
-    /// three callers and unenforceable for any future one — see that function's own
-    /// docs for why the contract moved into the signature
-    /// (`get-ttl-zero-enforcement` R4.2). Callers are still responsible for
-    /// `ram_cache_eligible`, which is an independent per-key opt-out.
-    pub async fn ram_verify<F, Fut>(&self, cache_key: &str, hit: &RamRangeHit, disk_read: F) -> bool
-    where
-        F: FnOnce(String) -> Fut,
-        Fut: std::future::Future<Output = RamVerifyDiskCheck>,
-    {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        let age_ms = now_ms.saturating_sub(hit.verified_at_ms);
-        if age_ms < self.ram_cache_verification_interval.as_millis() as u64 {
-            // Within the interval — no read needed (criterion 1).
-            return true;
-        }
-
-        // Past the interval — verify, coalescing concurrent callers for this
-        // cache_key onto one `.meta` read (criterion 7).
-        let lock = {
-            let mut locks = self.ram_verify_locks.write().await;
-            self.reap_stale_ram_verify_states(&mut locks);
-            locks
-                .entry(cache_key.to_string())
-                .or_insert_with(|| {
-                    Arc::new(tokio::sync::Mutex::new(RamVerifyState {
-                        // Instant::now() - interval, so the very first waiter
-                        // (which took the write lock and is about to check)
-                        // always treats the state as needing a fresh read.
-                        last_checked: std::time::Instant::now()
-                            - self.ram_cache_verification_interval
-                            - std::time::Duration::from_secs(1),
-                        last_result: RamVerifyDiskCheck::IoError,
-                    }))
-                })
-                .clone()
-        };
-
-        let mut state = lock.lock().await;
-        let (result, reused) =
-            if state.last_checked.elapsed() < self.ram_cache_verification_interval {
-                // Another concurrent caller already verified this cache_key within
-                // the interval — reuse that result rather than reading again.
-                (state.last_result.clone(), true)
-            } else {
-                let result = disk_read(cache_key.to_string()).await;
-                state.last_checked = std::time::Instant::now();
-                state.last_result = result.clone();
-                (result, false)
-            };
-        drop(state);
-        // A listing whose etag differs is a mismatch, judged as `Found` is.
-        let result = match result {
-            RamVerifyDiskCheck::Listed { etag, .. }
-                if !crate::revalidation::etags_equal_ignoring_quotes(&etag, &hit.etag) =>
-            {
-                RamVerifyDiskCheck::Found(etag)
-            }
-            other => other,
-        };
-        match result {
-            // R13.3: the shared `.meta` must still list a servable extent covering the copy. A
-            // retire or heal that unlisted it, or a listing refused for serving, ends the RAM
-            // serve too; the read goes to disk, where the same listing decides.
-            RamVerifyDiskCheck::Listed {
-                content_length,
-                ref servable,
-                ..
-            } => {
-                if ram_hit_covered(&hit.range_cache_key, content_length, servable) {
-                    self.ram_touch_verified(&hit.range_cache_key).await;
-                    true
-                } else {
-                    debug!(
-                        "RAM verify: the shared .meta for {} lists no servable extent covering {}, \
-                         not served from RAM",
-                        cache_key, hit.range_cache_key
-                    );
-                    false
-                }
-            }
-            // Quote-insensitive via the shared helper.
-            RamVerifyDiskCheck::Found(ref current_etag)
-                if crate::revalidation::etags_equal_ignoring_quotes(current_etag, &hit.etag) =>
-            {
-                self.ram_touch_verified(&hit.range_cache_key).await;
-                true
-            }
-            RamVerifyDiskCheck::Found(current_etag) => {
-                // `warn!`, not `debug!`, because `ram-tier-effectiveness` R4.2's note
-                // requires a warning here: a silent invalidation gives an operator no
-                // signal that cross-instance overwrites are occurring. A fleet runs at
-                // `RUST_LOG=info`, so a `debug!` cannot appear and the clause was
-                // violated as shipped. The sibling `Absent` arm below stays `debug!`
-                // deliberately — see its comment.
-                warn!(
-                    "RAM verify mismatch for {}: ram_etag={}, disk_etag={} — invalidating RAM ranges",
-                    cache_key, hit.etag, current_etag
-                );
-                if let Err(e) = self.invalidate_ram_ranges(cache_key).await {
-                    warn!(
-                        "Failed to invalidate RAM ranges for {} after verify mismatch: {}",
-                        cache_key, e
-                    );
-                }
-                false
-            }
-            RamVerifyDiskCheck::Absent => {
-                // Stays `debug!` as a judgement, not an oversight:
-                // `ram-tier-effectiveness` R4.2c requires no warning here, and unlike
-                // the mismatch arm this one is reached by
-                // ROUTINE churn. Another instance evicting or deleting an object removes
-                // the shared `.meta` while this instance's RAM range is still resident
-                // (Invariant 2 — nothing propagates between instances), so the arm's rate
-                // tracks normal cache turnover. At `warn!` its volume would be a function
-                // of the fleet's eviction rate, which would bury the mismatch warning
-                // above — the one that does signal something unusual.
-                debug!(
-                    "RAM verify found no shared metadata for {} — treating as miss, invalidating RAM ranges",
-                    cache_key
-                );
-                if let Err(e) = self.invalidate_ram_ranges(cache_key).await {
-                    warn!(
-                        "Failed to invalidate RAM ranges for {} after verify absence: {}",
-                        cache_key, e
-                    );
-                }
-                false
-            }
-            RamVerifyDiskCheck::IoError => {
-                // Fail open deliberately (criterion 2d): a transient
-                // Shared_Storage error is not evidence of staleness, and
-                // invalidating on it would convert an NFS blip into a
-                // fleet-wide cache flush. verified_at is intentionally NOT
-                // updated, so the next request retries the read.
-                //
-                // `warn!` only on the request whose `.meta` read actually failed. The
-                // coalescing above bounds that to one read per key per interval, so
-                // the warning is already once per key per interval. A request that
-                // REUSES the stored failure did no read; warning for it too made an
-                // outage log show one failed read per request.
-                if reused {
-                    debug!(
-                        "RAM verify reusing a shared-metadata read failure for {} from within the verification interval — serving RAM entry unverified (fail-open)",
-                        cache_key
-                    );
-                } else {
-                    warn!(
-                        "RAM verify could not read shared metadata for {} — serving RAM entry unverified (fail-open)",
-                        cache_key
-                    );
-                }
-                true
-            }
-        }
-    }
-
-    /// Promote a range to RAM cache from its on-disk frame bytes, verbatim.
-    ///
-    /// Unlike `promote_range_to_ram_cache` (which stores caller-supplied bytes
-    /// uncompressed), this stores `frame_data` — the raw on-disk frame
-    /// (compressed or store-mode) — with `compressed: true` and the range's
-    /// tagged `compression_algorithm`, performing no decompression, so the
-    /// RAM entry mirrors the on-disk footprint
-    /// (compression-content-aware-fix Requirement 9). Skips promotion if RAM
-    /// cache is disabled or the frame exceeds `max_ram_cache_size`.
-    ///
-    /// Returns `true` when the entry was handed to the RAM cache for
-    /// insertion, `false` when promotion was skipped up front because RAM
-    /// caching is disabled or the frame exceeds `max_ram_cache_size`. This is
-    /// used by the page-widening path (Requirement 8.6) to distinguish a
-    /// promotion from a size-budget skip; it does not detect an eviction-time
-    /// drop inside `ShardedRamCache::put` itself, which does not currently
-    /// signal that outcome back to the caller.
-    ///
-    /// `object_size` is the object's length, which a RAM range hit reports as `Content-Range`'s
-    /// instance length.
-    // Each argument is a distinct field of the RAM entry that every caller already holds as a
-    // separate value; a struct of the same fields would only rename them at each call site.
-    #[allow(clippy::too_many_arguments)]
-    pub fn promote_range_to_ram_cache_frame(
-        &self,
-        cache_key: &str,
-        range: (u64, u64),
-        frame_data: Vec<u8>,
-        algorithm: crate::compression::CompressionAlgorithm,
-        etag: String,
-        last_modified: String,
-        object_size: u64,
-    ) -> bool {
-        let (start, end) = range;
-        if !self.ram_cache_enabled {
-            return false;
-        }
-
-        let range_cache_key = Self::generate_ram_range_key(cache_key, start, end);
-
-        if frame_data.len() as u64 > self.max_ram_cache_size {
-            debug!(
-                "Skipping RAM cache promotion for range {}-{}: frame size {} exceeds max_ram_cache_size {}",
-                start, end, frame_data.len(), self.max_ram_cache_size
-            );
-            return false;
-        }
-
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        let ram_entry = RamCacheEntry {
-            cache_key: range_cache_key,
-            data: Arc::new(Bytes::from(frame_data)),
-            metadata: CacheMetadata {
-                etag,
-                last_modified,
-                content_length: object_size,
-                part_number: None,
-                cache_control: None,
-                access_count: 0,
-                last_accessed: SystemTime::now(),
-            },
-            created_at: SystemTime::now(),
-            last_accessed: AtomicU64::new(now_ms),
-            access_count: AtomicU64::new(1),
-            compressed: true,
-            compression_algorithm: algorithm,
-            verified_at: AtomicU64::new(now_ms),
-        };
-
-        if let Some(ram_cache) = &self.ram_cache {
-            let handle = match tokio::runtime::Handle::try_current() {
-                Ok(h) => h,
-                Err(_) => {
-                    warn!(
-                        "No Tokio runtime for RAM cache promotion of range {}-{}",
-                        start, end
-                    );
-                    return false;
-                }
-            };
-            if let Err(e) =
-                tokio::task::block_in_place(|| handle.block_on(ram_cache.put(ram_entry)))
-            {
-                warn!(
-                    "Failed to promote range {}-{} to RAM cache: {}",
-                    start, end, e
-                );
-                return false;
-            }
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Update RAM cache hit statistics
-    fn update_ram_cache_hit_statistics(&self) {
-        if let Some(ram_cache) = &self.ram_cache {
-            let handle = match tokio::runtime::Handle::try_current() {
-                Ok(h) => h,
-                Err(_) => return,
-            };
-            let ram_stats = tokio::task::block_in_place(|| handle.block_on(ram_cache.stats()));
-            let mut inner = self.inner.lock().unwrap();
-            // Refresh the exposed aggregate RAM stats on a hit. Authoritative
-            // hit/miss/eviction counts live in ShardedRamCache::stats(); here we
-            // mirror the derived size/hit-rate into the shared statistics view.
-            inner.statistics.ram_cache_size = ram_stats.current_size;
-            inner.statistics.ram_cache_hit_rate = ram_stats.hit_rate;
-        }
-    }
     /// Store PUT data directly as a single range with write cache metadata
     ///
     /// This method implements the write-through cache finalization design:
@@ -23586,7 +22162,6 @@ impl CacheManager {
     /// [`Self::store_put_as_write_cached_range`] for an acknowledged PUT whose response path
     /// stamped `token` ([`Self::invalidate_for_write`]): publishes only while the key's
     /// write-order marker still holds it.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn store_put_as_write_cached_range_guarded(
         &self,
         cache_key: &str,
@@ -23614,7 +22189,6 @@ impl CacheManager {
     /// Store PUT data as a write-cached range with an explicit TTL.
     /// Called by `store_put_as_write_cached_range` (which resolves TTL from bucket settings)
     /// and directly by callers that have already resolved settings.
-    #[allow(clippy::too_many_arguments)]
     pub async fn store_put_as_write_cached_range_with_ttl(
         &self,
         cache_key: &str,
@@ -23642,7 +22216,6 @@ impl CacheManager {
     /// The body of both forms above. With `guard`, the write-order check runs under the slot
     /// lock before anything is renamed or written, and a successful publish clears the marker
     /// in the same hold.
-    #[allow(clippy::too_many_arguments)]
     async fn store_put_as_write_cached_range_inner(
         &self,
         cache_key: &str,
@@ -24023,6 +22596,9 @@ impl CacheManager {
             self.increment_write_cache_staged_entries().await;
             self.credit_put_cached_object(cache_key, prior_existed)
                 .await;
+        } else {
+            self.credit_unlisted_range(cache_key, &metadata.ranges[0], range_already_existed)
+                .await;
         }
         store_result?;
 
@@ -24254,7 +22830,9 @@ impl CacheManager {
             return;
         };
 
-        consolidator.size_accumulator().add_range(
+        // Both callers renamed the file under the key's slot lock and found no file there
+        // (`range_already_existed` is false here), so this call created it.
+        consolidator.size_accumulator().add_created_range(
             cache_key,
             range_spec.start,
             range_spec.end,
@@ -24299,6 +22877,35 @@ impl CacheManager {
             staged,
             write_cache_credited
         );
+    }
+
+    /// Credit `total_size`, and nothing else, for the range file a PUT renamed into place when
+    /// the `.meta` that would list it then failed to store.
+    ///
+    /// The file stays on disk as an orphan, and the orphan rotation subtracts every file it
+    /// reclaims (`orphan_reclaim::debit_reclaimed`), so a file created and never credited would
+    /// leave `total_size` short by its bytes once it is reclaimed. No write-cache credit: no
+    /// `Write_Ledger` entry records the range, and the rotation debits `total_size` only.
+    async fn credit_unlisted_range(
+        &self,
+        cache_key: &str,
+        range_spec: &crate::cache_types::RangeSpec,
+        range_already_existed: bool,
+    ) {
+        // `range_already_existed` means the rename replaced a file some earlier publish
+        // credited; only a file this call created is credited.
+        let credit = !range_already_existed;
+        if !credit {
+            return;
+        }
+        if let Some(consolidator) = self.journal_consolidator.read().await.clone() {
+            consolidator.size_accumulator().add_created_range(
+                cache_key,
+                range_spec.start,
+                range_spec.end,
+                range_spec.compressed_size,
+            );
+        }
     }
 
     /// Delete the `.bin` files backing `ranges`, returning only the ones that
@@ -24426,11 +23033,10 @@ impl CacheManager {
     /// - `subtract_write_cache` only where
     ///   [`crate::cache_types::is_staged_range_spec`]
     ///   held at delete time. This is also the guard against double-debiting a
-    ///   concurrent graduation: `refresh_write_cache_ttl` writes the flag-cleared
-    ///   `.meta` **before** appending its `Graduation` entry, so an entry that has
-    ///   graduated but not yet consolidated reads as unstaged here, this site debits
-    ///   `total_size` only, and the pending entry supplies the single
-    ///   `write_cache_size` debit. `graduation_accounted` is deliberately not
+    ///   concurrent graduation: a graduation writes the flag-cleared `.meta` and takes
+    ///   its single `write_cache_size` debit (`debit_graduation`) under the key's slot
+    ///   lock, so a graduated entry reads as unstaged here and this site debits
+    ///   `total_size` only. `graduation_accounted` is deliberately not
     ///   consulted — it is the consolidator's token and no debit site reads it.
     /// - `Remove` journal entries so the other instances converge, and so an
     ///   unconsolidated `Add` for one of these ranges cannot resurrect a reference to
@@ -24929,12 +23535,13 @@ impl CacheManager {
         // mirroring `store_put_as_write_cached_range_with_ttl`.
         self.invalidate_metadata_cache(cache_key).await;
         if store_result.is_ok() {
-            // Credit both size channels. Only on success: a failed `.meta` write means
-            // the object is not cached (the `.bin` is orphaned and reclaimed later), so
-            // crediting it would inflate both figures for bytes no reader can reach.
-            // Ordered after the write for the same reason `refresh_write_cache_ttl`
-            // journals after its `.meta` transition — the observable state leads, the
-            // accounting follows.
+            // Credit both size channels. Both only on success: a failed `.meta` write
+            // means the object is not cached (the `.bin` is orphaned and reclaimed later),
+            // so a staged credit would inflate `write_cache_size` for bytes no reader can
+            // reach. The `else` arm credits `total_size` alone, because the orphan
+            // rotation subtracts the file when it reclaims it. Ordered after the write for
+            // the same reason `refresh_write_cache_ttl` debits after its `.meta`
+            // transition — the observable state leads, the accounting follows.
             // Spec: write-cache-accounting-and-eviction. Requirements: 1.1, 6.2
             self.credit_staged_range(
                 cache_key,
@@ -24945,6 +23552,9 @@ impl CacheManager {
             .await;
             self.increment_write_cache_staged_entries().await;
             self.credit_put_cached_object(cache_key, prior_existed)
+                .await;
+        } else {
+            self.credit_unlisted_range(cache_key, &metadata.ranges[0], range_already_existed)
                 .await;
         }
         store_result.map(|()| PublishOutcome::Published)
@@ -25011,8 +23621,12 @@ impl CacheManager {
         let metadata_json = serde_json::to_string_pretty(metadata)
             .map_err(|e| ProxyError::CacheError(format!("Failed to serialize metadata: {}", e)))?;
 
-        // Write to temporary file
-        crate::disk_cache::write_synced(&metadata_tmp_path, &metadata_json).map_err(|e| {
+        // Write to temporary file, retried once if the size fold removed the directory after
+        // the `create_dir_all` above.
+        crate::disk_cache::retry_after_dir_removed(metadata_file_path.parent(), || {
+            crate::disk_cache::write_synced(&metadata_tmp_path, &metadata_json)
+        })
+        .map_err(|e| {
             crate::disk_cache::note_disk_full(&e, "write_metadata_to_disk.meta_tmp");
             ProxyError::CacheError(format!("Failed to write metadata tmp file: {}", e))
         })?;
@@ -25270,28 +23884,31 @@ impl CacheManager {
         // an artefact of the sentinel being taken before the object write.
         // Synced before the `.meta` publish below can name it; see
         // `disk_cache::write_synced`.
-        let written = match crate::disk_cache::write_synced_identity_exclusive(
-            &range_tmp_path,
-            &compressed_data,
-            cache_key,
-        ) {
-            Ok(written) => written,
-            // Logged once, with the key and the path, where it was found.
-            Err(e) if crate::disk_cache::is_identity_unavailable(&e) => {
-                return Err(ProxyError::CacheError(e.to_string()));
-            }
-            Err(e) => {
-                crate::disk_cache::note_disk_full(&e, "store_full_object.bin_tmp");
-                // Best-effort cleanup of temp file, unless it is not this fill's file.
-                if e.kind() != std::io::ErrorKind::AlreadyExists {
-                    let _ = std::fs::remove_file(&range_tmp_path);
+        let written =
+            match crate::disk_cache::retry_after_dir_removed(range_file_path.parent(), || {
+                crate::disk_cache::write_synced_identity_exclusive(
+                    &range_tmp_path,
+                    &compressed_data,
+                    cache_key,
+                )
+            }) {
+                Ok(written) => written,
+                // Logged once, with the key and the path, where it was found.
+                Err(e) if crate::disk_cache::is_identity_unavailable(&e) => {
+                    return Err(ProxyError::CacheError(e.to_string()));
                 }
-                return Err(ProxyError::CacheError(format!(
-                    "Failed to write range tmp file: {}",
-                    e
-                )));
-            }
-        };
+                Err(e) => {
+                    crate::disk_cache::note_disk_full(&e, "store_full_object.bin_tmp");
+                    // Best-effort cleanup of temp file, unless it is not this fill's file.
+                    if e.kind() != std::io::ErrorKind::AlreadyExists {
+                        let _ = std::fs::remove_file(&range_tmp_path);
+                    }
+                    return Err(ProxyError::CacheError(format!(
+                        "Failed to write range tmp file: {}",
+                        e
+                    )));
+                }
+            };
 
         // The rename to the final `.bin` happens under the slot lock below, in the same hold as
         // the `.meta` publish. Dropped unpublished on any early return, which removes
@@ -25795,7 +24412,7 @@ impl CacheManager {
     /// exactly this class of operation, a `304`-triggered metadata mutation on
     /// the request path. This codebase has no generic journal route for an
     /// arbitrary field mutation (`CacheHitUpdateBuffer`/`JournalOperation` cover
-    /// TTL refresh and access-count updates specifically, not object-metadata
+    /// access-count updates specifically, not object-metadata
     /// content), so a bespoke journal entry type would be needed to route this
     /// through the journal in the idealized R7.1 sense. That is deferred; what IS
     /// delivered, and is load-bearing: this function takes **no**
@@ -25941,7 +24558,10 @@ impl CacheManager {
                     .await;
             }
             self.store_new_metadata(&metadata, &meta_lock).await?;
-            // The transaction ends at the rename; the journal entry and the gauges below
+            // The graduation's one debit, still under the slot lock: see `debit_graduation`.
+            self.debit_graduation(cache_key, staged_compressed_size)
+                .await;
+            // The transaction ends at the rename; the debit above and the gauges below
             // neither read nor write the `.meta`.
             crate::metadata_lock_manager::release_off_worker(meta_lock).await;
 
@@ -25963,39 +24583,6 @@ impl CacheManager {
             }
             // The graduated ranges are read-tier now; see `append_graduated_ranges_to_tail_delta`.
             self.append_graduated_ranges_to_tail_delta(&metadata).await;
-            // Then the epoch gate: once the fold is authoritative the `.meta` transition above IS
-            // the accounting (§ 16.6.1, "Debits: none"), so no journal entry is written and a
-            // journal-append failure can no longer turn this graduation into an `Err`.
-            if crate::staged_authority::fold_authority_active(&self.cache_dir) {
-                debug!(
-                    "Backfilled Last-Modified and graduated {} ({} staged bytes) with no journal \
-                     entry: the fold is authoritative, so the .meta transition IS the accounting",
-                    cache_key, staged_compressed_size
-                );
-            } else {
-                match self.journal_consolidator.read().await.as_ref() {
-                    Some(consolidator) => {
-                        if !consolidator
-                            .write_graduation_journal_entry(cache_key, staged_compressed_size)
-                            .await
-                        {
-                            return Err(ProxyError::CacheError(format!(
-                                "Backfilled Last-Modified and graduated {} ({} staged bytes) but \
-                                 failed to journal the accounting; write_cache_size stays \
-                                 inflated until the next full validation scan",
-                                cache_key, staged_compressed_size
-                            )));
-                        }
-                    }
-                    None => {
-                        warn!(
-                            "Backfilled Last-Modified and graduated {} ({} staged bytes) with no \
-                             journal consolidator wired: write_cache_size will not be decremented",
-                            cache_key, staged_compressed_size
-                        );
-                    }
-                }
-            }
             self.decrement_write_cache_staged_entries().await;
             self.increment_write_cache_graduations().await;
         } else {
@@ -26124,11 +24711,11 @@ impl CacheManager {
     /// `write_cache_size` was credited on every write and never debited — it accumulated
     /// every byte ever write-cached. That was the primary leak.
     ///
-    /// The debit is **not** applied here. It is recorded as a `Graduation` journal entry
-    /// and applied by the consolidator under the per-key metadata lock, because it must
-    /// be exactly once fleet-wide (R1.2) and this `.meta` read-modify-write offers no
-    /// protection on NFS — two proxies can both observe the flag set and both clear it.
-    /// The metadata transition is harmlessly idempotent; a decrement is not.
+    /// The debit is applied here, through this instance's size accumulator, under the key's
+    /// slot lock ([`Self::debit_graduation`]), at every staged-authority epoch. It is exactly
+    /// once fleet-wide (R1.2) because the transition below re-reads the `.meta` under that lock
+    /// and proceeds only while the document is still staged. No `Graduation` journal entry is
+    /// written; the consolidator still applies the ones 3.0.8 proxies write.
     ///
     /// `total_size` is deliberately untouched: the bytes stay on disk and only change
     /// tier.
@@ -26137,11 +24724,11 @@ impl CacheManager {
     /// path returned `Ok(false)`, identical to "this object was not write-cached"). With
     /// accounting attached, a silent failure is a silent leak, so:
     ///
-    /// - `Ok(true)` — graduated, and the accounting entry was written.
+    /// - `Ok(true)` — graduated, and its debit taken.
     /// - `Ok(false)` — nothing to do: no `.meta`, or the object is not write-cached
     ///   (the overwhelmingly common case, since this is called on every cached GET).
-    /// - `Err(_)` — the `.meta` could not be read, parsed, or written back, or the
-    ///   graduation could not be journaled. The caller logs it; see the two call sites
+    /// - `Err(_)` — the `.meta` could not be read, parsed, or written back. The caller
+    ///   logs it; see the two call sites
     ///   in `http_proxy.rs`.
     ///
     /// # Concurrency: this is a locked transaction over the `.meta`
@@ -26166,10 +24753,14 @@ impl CacheManager {
     ///
     /// Spec: write-cache-accounting-and-eviction. Requirements: 1.1, 1.2, 1.3, 1.7, 1.8
     /// Spec: cache-eviction-at-scale. Design: § 16.6.5
-    pub async fn refresh_write_cache_ttl(&self, cache_key: &str) -> Result<bool> {
+    pub async fn refresh_write_cache_ttl(
+        &self,
+        cache_key: &str,
+        preloaded: Option<&crate::cache_types::NewCacheMetadata>,
+    ) -> Result<bool> {
         let metadata_file_path = self.get_new_metadata_file_path(cache_key);
 
-        // Unlocked pre-read. A cheap filter, NOT the decision.
+        // Unlocked pre-check. A cheap filter, NOT the decision.
         //
         // This function is awaited inline on the request task for EVERY cached GET, and
         // the overwhelmingly common answer is "not write-cached". Acquiring a per-key
@@ -26178,31 +24769,41 @@ impl CacheManager {
         // and the lock is paid for only by objects that are actually about to graduate —
         // once each, on their first GET.
         //
+        // The pre-check is answered from `preloaded`, the document this GET already loaded
+        // (`get_metadata_cached`: a RAM copy at most `metadata_cache.refresh_interval` old,
+        // or the disk `.meta`), and from a disk read only when the GET loaded none. A stale
+        // answer costs no credit and no debit: "not staged" when a peer has since staged
+        // leaves the bytes staged and counted, and the object graduates on a GET after the
+        // RAM entry is refreshed; "staged" when a peer has since graduated is refused by the
+        // re-check under the lock below. Freshness is not judged here: both mainline verdicts
+        // read the disk `.meta` after this returns.
+        //
         // Nothing is decided from this snapshot. Every value used below is re-read under
         // the lock, because a pre-lock snapshot can be stale by the time the lock is
         // held; acting on one is precisely the defect this transaction replaces.
-        let pre_lock = match self
-            .read_metadata_for_graduation(&metadata_file_path, cache_key)
-            .await?
-        {
-            Some(metadata) => metadata,
-            None => {
-                debug!(
-                    "No metadata file found for write cache TTL refresh: {}",
-                    cache_key
-                );
-                return Ok(false);
-            }
+        let pre_lock_staged = match preloaded {
+            Some(metadata) => metadata.object_metadata.is_write_cached,
+            None => match self
+                .read_metadata_for_graduation(&metadata_file_path, cache_key)
+                .await?
+            {
+                Some(metadata) => metadata.object_metadata.is_write_cached,
+                None => {
+                    debug!(
+                        "No metadata file found for write cache TTL refresh: {}",
+                        cache_key
+                    );
+                    return Ok(false);
+                }
+            },
         };
-        if !pre_lock.object_metadata.is_write_cached {
+        if !pre_lock_staged {
             debug!(
                 "Object is not write-cached, skipping TTL refresh: {}",
                 cache_key
             );
             return Ok(false);
         }
-        drop(pre_lock);
-
         // `try_acquire_lock`, the single-attempt form, deliberately — not the retrying
         // `acquire_lock`.
         //
@@ -26279,6 +24880,11 @@ impl CacheManager {
                 "Object was graduated by a concurrent writer, nothing to do: {}",
                 cache_key
             );
+            // The pre-check said "staged" and the locked re-read says not. Drop this proxy's
+            // RAM copy (RAM only, not the fill-visibility entry), which may be what the pre-check
+            // read, so the GETs after this one load the graduated document and skip the lock
+            // rather than each taking it for up to `metadata_cache.refresh_interval`.
+            self.metadata_cache.invalidate(cache_key).await;
             return Ok(false);
         }
 
@@ -26332,7 +24938,7 @@ impl CacheManager {
         // graduation is the sentence "the `.meta` read here already reports the flag
         // clear" — which is a statement about the `None` arm and silently does not
         // apply to a recorded range. The result was the same bytes debited twice, once
-        // by the `Graduation` entry appended below and once by whichever debit site
+        // by the graduation's own debit and once by whichever debit site
         // touched the ranges next, driving `write_cache_size` into undershoot. Since
         // Phase F, ledger-driven staging eviction is the only Staging_Bound
         // enforcement, so an undershooting figure reads as under bound and eviction
@@ -26352,9 +24958,9 @@ impl CacheManager {
         for range in &mut metadata.ranges {
             range.staged = Some(false);
         }
-        // NOTE: `graduation_accounted` is deliberately NOT set here. It is the
-        // consolidator's exactly-once token and the consolidator is its only writer;
-        // setting it here would suppress the very decrement this graduation is recording.
+        // NOTE: `graduation_accounted` is deliberately NOT set here. It is the token for the
+        // `Graduation` journal entries 3.0.8 proxies write, and the consolidator is its only
+        // writer. This graduation's debit is taken through the accumulator below.
         // Whatever value was read is preserved by writing the whole struct back.
 
         // Transition to GET_TTL
@@ -26369,6 +24975,9 @@ impl CacheManager {
                 cache_key, e
             )));
         }
+        // The graduation's one debit, still under the slot lock: see `debit_graduation`.
+        self.debit_graduation(cache_key, staged_compressed_size)
+            .await;
 
         // The transaction ends here: the transition is committed and visible. Everything
         // below is accounting and gauges, none of which reads or writes the `.meta`, so
@@ -26376,6 +24985,12 @@ impl CacheManager {
         // graduation attempt is refused. Released explicitly rather than at end of scope
         // so the boundary is stated rather than incidental.
         crate::metadata_lock_manager::release_off_worker(meta_lock).await;
+        // This proxy's RAM copy, if any, still says staged. Left in place, every GET of the key
+        // for up to `metadata_cache.refresh_interval` would take the slot lock and end at the
+        // "graduated by a concurrent writer" refusal above. RAM only: the fill-visibility entry
+        // is not this transition's to drop. After the release, so the lock is not held across
+        // the RAM cache's mutex.
+        self.metadata_cache.invalidate(cache_key).await;
 
         // The graduated `.meta` is published, so a fold visit that begins after this mark reads
         // `Graduated`. At epoch 1 that visit IS the graduation's accounting (no journal entry
@@ -26395,61 +25010,6 @@ impl CacheManager {
         // The graduated ranges are read-tier now, and no index lists them: the PUT published
         // its own `.meta`, so the fold skipped its `Add`s and appended nothing.
         self.append_graduated_ranges_to_tail_delta(&metadata).await;
-        // R1.1/1.2/1.3: record the decrement for the consolidator to apply under the
-        // global lock. Written AFTER the `.meta` transition, so a crash between the two
-        // leaves an entry that has graduated but not yet been debited — recoverable by
-        // the next full Validation_Scan. The reverse order would debit an entry that is
-        // still flagged staged, which the scan would then re-credit, oscillating.
-        //
-        // ── NOT WRITTEN AT ALL ONCE THE STAGED AUTHORITY EPOCH IS ACTIVE ─────────────────
-        //
-        // § 16.6.1: "Debits: none. Graduation and eviction emit no credit and no debit. They
-        // change `.meta`; the next fold reads it." The `.meta` transition above IS the whole
-        // of the graduation under the fold — the flag and the per-range membership it just
-        // wrote are precisely what the fold's `staged_compressed_size()` predicate reads — so
-        // an entry here would carry an accounting instruction nothing applies.
-        //
-        // The variant survives regardless (§ 16.6.8's ruling (a)); what stops here is only the
-        // WRITING of new entries. Entries already in a journal file, or written by a peer that
-        // has not yet observed the epoch, are still parsed, validated, excluded from conflict
-        // resolution, applied as no-ops and retired — see `apply_journal_entries`.
-        //
-        // Note the failure mode this also removes: the `Err` return below reports a graduation
-        // whose accounting was lost. Under the fold there is no accounting to lose, so a
-        // journal-append failure can no longer turn a successful graduation into a request-path
-        // error.
-        //
-        // Spec: cache-eviction-at-scale §§ 16.6.1, 16.6.6, 16.6.8.
-        if crate::staged_authority::fold_authority_active(&self.cache_dir) {
-            debug!(
-                "Graduated {} ({} staged bytes) with no journal entry: the fold is \
-                 authoritative, so the .meta transition above IS the accounting",
-                cache_key, staged_compressed_size
-            );
-        } else {
-            match self.journal_consolidator.read().await.as_ref() {
-                Some(consolidator) => {
-                    if !consolidator
-                        .write_graduation_journal_entry(cache_key, staged_compressed_size)
-                        .await
-                    {
-                        return Err(ProxyError::CacheError(format!(
-                            "Graduated {} ({} staged bytes) but failed to journal the accounting; \
-                             write_cache_size stays inflated until the next full validation scan",
-                            cache_key, staged_compressed_size
-                        )));
-                    }
-                }
-                None => {
-                    warn!(
-                        "Graduated {} ({} staged bytes) with no journal consolidator wired: \
-                         write_cache_size will not be decremented",
-                        cache_key, staged_compressed_size
-                    );
-                }
-            }
-        }
-
         // Live staged-entry gauge: this entry just left the write tier. Paired with
         // `graduations_total` so "the tier is draining" is observable rather than
         // inferred from a flat gauge.
@@ -26482,10 +25042,34 @@ impl CacheManager {
         Ok(true)
     }
 
+    /// Debit a graduation's staged bytes from `write_cache_size`, through this instance's size
+    /// accumulator, at every staged-authority epoch.
+    ///
+    /// Called under the key's slot lock, after the graduated `.meta` is stored. Exactly once per
+    /// staged version: both graduation producers re-read the `.meta` under that lock and
+    /// transition only a document still write-cached, so a second graduator, on this proxy or a
+    /// peer, finds it graduated and debits nothing. `staged_compressed_size` is the locked
+    /// document's, the same per-range figure the credit sites charged.
+    async fn debit_graduation(&self, cache_key: &str, staged_compressed_size: u64) {
+        if staged_compressed_size == 0 {
+            return;
+        }
+        match self.journal_consolidator.read().await.as_ref() {
+            Some(consolidator) => consolidator
+                .size_accumulator()
+                .subtract_write_cache(staged_compressed_size),
+            None => warn!(
+                "Graduated {} ({} staged bytes) with no journal consolidator wired: \
+                 write_cache_size will not be decremented",
+                cache_key, staged_compressed_size
+            ),
+        }
+    }
+
     /// Read and parse the `.meta` for the graduation transaction.
     ///
-    /// Called twice per graduation — once as the unlocked pre-read filter and once as the
-    /// authoritative read under the key's metadata slot lock. Sharing one helper is what keeps the
+    /// The authoritative read under the key's metadata slot lock, and the unlocked pre-check's
+    /// read when the GET loaded no document of its own. Sharing one helper is what keeps the
     /// two reads identical; a divergence between them is how a "re-read under the lock"
     /// silently stops being one.
     ///
@@ -27072,69 +25656,6 @@ impl CacheManager {
             };
 
         Ok(Some(metadata))
-    }
-
-    /// Read the shared `.meta` for RAM verification (Requirement 4), returning
-    /// a [`RamVerifyDiskCheck`] that distinguishes "object gone" (criterion 2c)
-    /// from "transient I/O failure" (criterion 2d) — a distinction
-    /// `get_metadata_from_disk` deliberately collapses for its own callers,
-    /// which is why this is a separate method rather than a reuse.
-    ///
-    /// Uses `tokio::fs` (real async I/O, unlike `get_metadata_from_disk`'s
-    /// `std::fs::read_to_string`) since this sits on the hot RAM-hit path and
-    /// must not block the executor thread.
-    pub async fn get_metadata_etag_for_ram_verify(&self, cache_key: &str) -> RamVerifyDiskCheck {
-        let metadata_file_path = self.get_new_metadata_file_path(cache_key);
-
-        let content = match tokio::fs::read_to_string(&metadata_file_path).await {
-            Ok(content) => content,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return RamVerifyDiskCheck::Absent;
-            }
-            Err(e) => {
-                warn!(
-                    "RAM verify: failed to read metadata for key {}: {}",
-                    cache_key, e
-                );
-                return RamVerifyDiskCheck::IoError;
-            }
-        };
-
-        match serde_json::from_str::<crate::cache_types::NewCacheMetadata>(&content) {
-            Ok(meta) => {
-                let content_length = meta.object_metadata.content_length;
-                // An entry a write expired lists nothing a RAM copy may serve: the read goes to
-                // the disk tier, which revalidates it.
-                let write_expired = meta.is_write_expired();
-                let servable = meta
-                    .ranges
-                    .iter()
-                    .filter(|r| {
-                        !write_expired
-                            && !r.unservable
-                            && !crate::disk_cache::unverified_listing_refused(r, content_length)
-                            && !Self::listing_pairs_untrusted_part_entry(
-                                &meta.object_metadata,
-                                r.start,
-                                r.end,
-                            )
-                    })
-                    .map(|r| (r.start, r.end))
-                    .collect();
-                RamVerifyDiskCheck::Listed {
-                    etag: meta.object_metadata.etag,
-                    content_length,
-                    servable,
-                }
-            }
-            Err(e) => {
-                debug!(
-                    "RAM verify: failed to parse metadata for key {}: {}",
-                    cache_key, e
-                );
-                RamVerifyDiskCheck::IoError
-            }
-        }
     }
 
     /// Check if any ranges are cached for an object - Requirement 2.2
@@ -28098,9 +26619,7 @@ mod cache_key_sanitization_tests {
         let cache_dir = temp_dir.path().to_path_buf();
 
         let manager = CacheManager::new(
-            cache_dir, false, // ram_cache_enabled
-            0,     // max_ram_cache_size
-            100,   // compression_threshold
+            cache_dir, 100,   // compression_threshold
             false, // compression_enabled
         );
 
@@ -28383,7 +26902,6 @@ mod cache_key_sanitization_tests {
             let mut disk_cache = crate::disk_cache::DiskCacheManager::new(
                 temp_dir.path().to_path_buf(),
                 true,      // compression enabled
-                1024,      // compression threshold
                 false,     // write cache disabled
                 1_048_576, // compression_batch_size (default 1 MiB)
             );
@@ -28407,11 +26925,7 @@ mod cache_key_sanitization_tests {
             response_headers.insert("x-amz-mp-parts-count".to_string(), "10".to_string());
 
             // Create a temporary CacheManager to use its parsing methods
-            let cache_manager = CacheManager::new_with_defaults(
-                temp_dir.path().to_path_buf(),
-                false, // RAM cache not needed for this test
-                0,
-            );
+            let cache_manager = CacheManager::new_with_defaults(temp_dir.path().to_path_buf());
 
             // Extract multipart info
             let multipart_info = cache_manager.extract_multipart_info(
@@ -28535,7 +27049,6 @@ mod cache_key_sanitization_tests {
             let mut disk_cache = crate::disk_cache::DiskCacheManager::new(
                 temp_dir.path().to_path_buf(),
                 true, // compression enabled
-                1024, // compression threshold - small to ensure compression happens
                 false, // write cache disabled
                 1_048_576 // compression_batch_size (default 1 MiB)
             );
@@ -28582,7 +27095,7 @@ mod cache_key_sanitization_tests {
                     match std::fs::read(&range_file_path) {
                         Ok(compressed_data) => {
                             // Create a compression handler for decompression
-                            let compression_handler = crate::compression::CompressionHandler::new(1024, true);
+                            let compression_handler = crate::compression::CompressionHandler::new(true);
 
                             // Read metadata to get compression algorithm
                             let metadata_path = disk_cache.get_new_metadata_file_path(cache_key);
@@ -28654,7 +27167,6 @@ mod cache_key_sanitization_tests {
             let mut disk_cache = crate::disk_cache::DiskCacheManager::new(
                 temp_dir.path().to_path_buf(),
                 true,      // compression enabled
-                1024,      // compression threshold
                 false,     // write cache disabled
                 1_048_576, // compression_batch_size (default 1 MiB)
             );
@@ -28896,11 +27408,7 @@ mod cache_key_sanitization_tests {
         use tempfile::TempDir;
 
         let temp_dir = TempDir::new().unwrap();
-        let cache_manager = CacheManager::new_with_defaults(
-            temp_dir.path().to_path_buf(),
-            false,       // RAM cache disabled for this test
-            1024 * 1024, // 1MB RAM cache
-        );
+        let cache_manager = CacheManager::new_with_defaults(temp_dir.path().to_path_buf());
 
         // Must call create_configured_disk_cache_manager() before initialize()
         // to set up the JournalConsolidator
@@ -28945,7 +27453,6 @@ mod cache_key_sanitization_tests {
         let mut disk_cache = crate::disk_cache::DiskCacheManager::new(
             temp_dir.path().to_path_buf(),
             true,      // compression_enabled
-            1024,      // compression_threshold
             false,     // actively_remove_cached_data
             1_048_576, // compression_batch_size (default 1 MiB)
         );
@@ -29070,11 +27577,7 @@ mod cache_key_sanitization_tests {
             use std::collections::HashMap;
 
             let temp_dir = TempDir::new().unwrap();
-            let cache_manager = CacheManager::new_with_defaults(
-                temp_dir.path().to_path_buf(),
-                false, // RAM cache disabled for this test
-                0,
-            );
+            let cache_manager = CacheManager::new_with_defaults(temp_dir.path().to_path_buf());
             cache_manager.initialize().await.unwrap();
 
             let cache_key = "test-bucket/test-object";
@@ -29144,7 +27647,6 @@ mod cache_key_sanitization_tests {
             let mut disk_cache = crate::disk_cache::DiskCacheManager::new(
                 temp_dir.path().to_path_buf(),
                 true,      // compression_enabled
-                1024,      // compression_threshold
                 false,     // actively_remove_cached_data
                 1_048_576, // compression_batch_size (default 1 MiB)
             );
@@ -29246,7 +27748,6 @@ mod cache_key_sanitization_tests {
     /// and included in the cached response to ensure consistency.
     /// **Validates: Requirements 10.1-10.13**
     #[quickcheck]
-    #[allow(clippy::too_many_arguments)]
     fn prop_response_header_consistency(
         part_number: u32,
         parts_count: u32,
@@ -29289,11 +27790,7 @@ mod cache_key_sanitization_tests {
             use std::collections::HashMap;
 
             let temp_dir = TempDir::new().unwrap();
-            let cache_manager = CacheManager::new_with_defaults(
-                temp_dir.path().to_path_buf(),
-                false, // RAM cache disabled for this test
-                0,
-            );
+            let cache_manager = CacheManager::new_with_defaults(temp_dir.path().to_path_buf());
 
             let cache_key = "test-bucket/test-object";
 
@@ -29392,7 +27889,6 @@ mod cache_key_sanitization_tests {
             let mut disk_cache = crate::disk_cache::DiskCacheManager::new(
                 temp_dir.path().to_path_buf(),
                 true,      // compression_enabled
-                1024,      // compression_threshold
                 false,     // actively_remove_cached_data
                 1_048_576, // compression_batch_size (default 1 MiB)
             );
@@ -29523,10 +28019,8 @@ mod cache_key_sanitization_tests {
             let temp_dir = TempDir::new().unwrap();
             let cache_manager = CacheManager::new(
                 temp_dir.path().to_path_buf(),
-                true,              // ram_cache_enabled
-                1024 * 1024 * 100, // 100MB RAM cache
-                1024,              // compression_threshold
-                true,              // compression_enabled
+                1024, // compression_threshold
+                true, // compression_enabled
             );
 
             // Create a metrics manager to track metrics
@@ -29652,10 +28146,8 @@ mod cache_key_sanitization_tests {
             let temp_dir = TempDir::new().unwrap();
             let cache_manager = CacheManager::new(
                 temp_dir.path().to_path_buf(),
-                true,              // ram_cache_enabled
-                1024 * 1024 * 100, // 100MB RAM cache
-                1024,              // compression_threshold
-                true,              // compression_enabled
+                1024, // compression_threshold
+                true, // compression_enabled
             );
 
             let mut expected_total_size = 0u64;
@@ -29732,10 +28224,8 @@ mod cache_key_sanitization_tests {
             let temp_dir = TempDir::new().unwrap();
             let cache_manager = CacheManager::new(
                 temp_dir.path().to_path_buf(),
-                false, // ram_cache_enabled - disabled for write cache tests
-                0,     // RAM cache size
-                1024,  // compression_threshold
-                true,  // compression_enabled
+                1024, // compression_threshold
+                true, // compression_enabled
             );
 
             // Initialize cache
@@ -29880,13 +28370,7 @@ mod cache_key_sanitization_tests {
             use tempfile::TempDir;
 
             let temp_dir = TempDir::new().unwrap();
-            let cache_manager = CacheManager::new(
-                temp_dir.path().to_path_buf(),
-                false, // ram_cache_enabled
-                0,
-                1024,
-                true,
-            );
+            let cache_manager = CacheManager::new(temp_dir.path().to_path_buf(), 1024, true);
 
             if cache_manager.initialize().await.is_err() {
                 return TestResult::discard();
@@ -29982,7 +28466,7 @@ mod cache_key_sanitization_tests {
 
             // Decompress frame-encoded data
             let decompressed_data = {
-                let compression_handler = crate::compression::CompressionHandler::new(1024, true);
+                let compression_handler = crate::compression::CompressionHandler::new(true);
                 match compression_handler.decompress_with_algorithm(
                     &compressed_data,
                     range.compression_algorithm.clone(),
@@ -30031,10 +28515,8 @@ mod cache_key_sanitization_tests {
             let temp_dir = TempDir::new().unwrap();
             let cache_manager = CacheManager::new(
                 temp_dir.path().to_path_buf(),
-                false, // ram_cache_enabled - disabled for write cache tests
-                0,     // RAM cache size
-                1024,  // compression_threshold
-                true,  // compression_enabled
+                1024, // compression_threshold
+                true, // compression_enabled
             );
 
             // Initialize cache
@@ -30219,10 +28701,8 @@ mod cache_key_sanitization_tests {
             let temp_dir = TempDir::new().unwrap();
             let cache_manager = CacheManager::new(
                 temp_dir.path().to_path_buf(),
-                false, // ram_cache_enabled - disabled for write cache tests
-                0,     // RAM cache size
-                1024,  // compression_threshold
-                true,  // compression_enabled
+                1024, // compression_threshold
+                true, // compression_enabled
             );
 
             // Initialize cache
@@ -30362,7 +28842,10 @@ mod eviction_aggregation_tests {
         // Some represents a successful eviction, None represents a skipped/failed object.
         // Every candidate extent also appears in `unlinked_extents`, which is the
         // healthy case this property is stated for — see the precondition above.
-        #[allow(clippy::type_complexity)]
+        #[expect(
+            clippy::type_complexity,
+            reason = "the tuple mirrors the shape perform_eviction_with_lock builds; an alias would be used once"
+        )]
         let object_results: Vec<
             Option<(String, Vec<(u64, u64)>, u64, Vec<PathBuf>, Vec<(u64, u64)>)>,
         > = results
@@ -30779,1197 +29262,6 @@ mod eviction_early_exit_unit_tests {
 }
 
 #[cfg(test)]
-mod ram_cache_range_property_tests {
-    use super::*;
-    use quickcheck::TestResult;
-    use quickcheck_macros::quickcheck;
-    use tempfile::TempDir;
-    use tokio::runtime::Runtime;
-
-    /// Test helper: promote raw bytes as a legacy `None`-tagged (verbatim) range
-    /// via the live promotion path (`promote_range_to_ram_cache_frame`). Replaces
-    /// the removed buffered `promote_range_to_ram_cache` so these ShardedRamCache
-    /// invariant tests keep exercising the production promotion path. `None`-tagged
-    /// bytes are stored and read back verbatim (no LZ4 decode), so round-trip and
-    /// size/count invariants are preserved.
-    fn promote_raw(cm: &CacheManager, key: &str, start: u64, end: u64, data: &[u8], etag: String) {
-        cm.promote_range_to_ram_cache_frame(
-            key,
-            (start, end),
-            data.to_vec(),
-            crate::compression::CompressionAlgorithm::None,
-            etag,
-            String::new(),
-            1u64 << 40,
-        );
-    }
-
-    /// **Feature: ram-cache-range-fix, Property 1: Range RAM cache round-trip**
-    /// For any valid cache_key (non-empty string), start offset, end offset (where start <= end),
-    /// and range data (non-empty byte vector), storing the range in RAM cache via
-    /// `promote_range_to_ram_cache` and then looking it up via `get_range_from_ram_cache_hit`
-    /// with the same cache_key, start, and end should return data equal to the original.
-    /// **Validates: Requirements 1.1, 1.2, 1.3**
-    #[quickcheck]
-    fn prop_range_ram_cache_round_trip(
-        cache_key: String,
-        start: u64,
-        end: u64,
-        data: Vec<u8>,
-        etag_seed: u8,
-    ) -> TestResult {
-        // Constrain inputs: non-empty cache_key, start <= end, non-empty data,
-        // and a range width that doesn't overflow the frame promotion's
-        // content_length computation (end - start + 1).
-        if cache_key.is_empty() || data.is_empty() || start > end {
-            return TestResult::discard();
-        }
-        if end
-            .checked_sub(start)
-            .and_then(|w| w.checked_add(1))
-            .is_none()
-        {
-            return TestResult::discard();
-        }
-
-        // Constrain data size to fit within max_ram_cache_size (1 MiB)
-        let max_ram_cache_size: u64 = 1024 * 1024;
-        if data.len() as u64 > max_ram_cache_size {
-            return TestResult::discard();
-        }
-
-        // promote/get use block_in_place which requires a multi-threaded runtime.
-        let rt = Runtime::new().unwrap();
-        rt.block_on(async {
-            let temp_dir = TempDir::new().unwrap();
-            let cache_manager = CacheManager::new(
-                temp_dir.path().to_path_buf(),
-                true,               // ram_cache_enabled
-                max_ram_cache_size, // max_ram_cache_size = 1 MiB
-                1024,               // compression_threshold
-                true,               // compression_enabled
-            );
-
-            let etag = format!("\"etag-{}\"", etag_seed);
-
-            // Promote range data to RAM cache (verbatim, via the live frame path)
-            promote_raw(&cache_manager, &cache_key, start, end, &data, etag);
-
-            // Look up the range from RAM cache
-            match cache_manager
-                .get_range_from_ram_cache_hit(
-                    &cache_key,
-                    start,
-                    end,
-                    std::time::Duration::from_secs(3600),
-                )
-                .map(|hit| hit.data)
-            {
-                Some(retrieved_data) => {
-                    if retrieved_data == data {
-                        TestResult::passed()
-                    } else {
-                        TestResult::failed()
-                    }
-                }
-                None => TestResult::failed(),
-            }
-        })
-    }
-
-    /// Spec: compression-followup-fixes Requirement 2.
-    /// A legacy `None`-tagged range holds raw (unframed) bytes. After verbatim
-    /// promotion into RAM via `promote_range_to_ram_cache_frame`, it must read
-    /// back byte-exact through BOTH RAM read paths, without the LZ4 frame
-    /// decoder running on the raw bytes (which would error). Regression guard
-    /// for the previous unconditional `decompress_data_with_fallback` call.
-    #[test]
-    fn test_none_tagged_range_reads_back_verbatim_from_ram() {
-        use crate::compression::CompressionAlgorithm;
-        use crate::disk_cache::DiskCacheManager;
-        use crate::range_handler::RangeHandler;
-        use std::sync::Arc;
-        use tokio::sync::RwLock;
-
-        let rt = Runtime::new().unwrap();
-        rt.block_on(async {
-            let temp_dir = TempDir::new().unwrap();
-            let cache_manager = Arc::new(CacheManager::new(
-                temp_dir.path().to_path_buf(),
-                true,        // ram_cache_enabled
-                1024 * 1024, // max_ram_cache_size
-                1024,        // compression_threshold
-                true,        // compression_enabled
-            ));
-
-            // Raw, unframed bytes — deliberately NOT a valid LZ4 frame. The LZ4
-            // FrameDecoder fails on these, so this payload proves the read path
-            // dispatches on the algorithm tag rather than blindly decoding.
-            let raw: Vec<u8> = (0u16..512).map(|b| (b % 251) as u8).collect();
-            let start = 0u64;
-            let end = (raw.len() - 1) as u64;
-            let cache_key = "legacy-bucket/none-tagged-object";
-
-            // Promote verbatim as a legacy None-tagged range.
-            cache_manager.promote_range_to_ram_cache_frame(
-                cache_key,
-                (start, end),
-                raw.clone(),
-                CompressionAlgorithm::None,
-                "\"legacy-etag\"".to_string(),
-                "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
-                1u64 << 40,
-            );
-
-            // Path 2: get_range_from_ram_cache_hit — verbatim, byte-exact.
-            let via_get = cache_manager
-                .get_range_from_ram_cache_hit(
-                    cache_key,
-                    start,
-                    end,
-                    std::time::Duration::from_secs(3600),
-                )
-                .map(|hit| hit.data)
-                .expect("None-tagged range should be a RAM hit");
-            assert_eq!(
-                via_get, raw,
-                "get_range_from_ram_cache_hit must return raw bytes verbatim"
-            );
-
-            // Path 1: load_range_data_with_cache — RAM hit; disk is never touched.
-            let disk =
-                DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
-            let range_handler =
-                RangeHandler::new(cache_manager.clone(), Arc::new(RwLock::new(disk)));
-            let range = Range {
-                start,
-                end,
-                data: Vec::new(),
-                etag: "\"legacy-etag\"".to_string(),
-                last_modified: "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
-                compression_algorithm: CompressionAlgorithm::None,
-            };
-            let (via_load, is_ram_hit) = cache_manager
-                .load_range_data_with_cache(cache_key, &range, &range_handler)
-                .await
-                .expect("load_range_data_with_cache must succeed for None-tagged range");
-            assert!(is_ram_hit, "range should be served from RAM");
-            assert_eq!(
-                via_load, raw,
-                "load_range_data_with_cache must return raw bytes verbatim"
-            );
-        });
-    }
-
-    /// Spec: page-aligned-range-cache, Task 5 (RAM cache as the Page unit).
-    ///
-    /// When widening is enabled, the RAM entry stored for an object is keyed
-    /// by the *containing Page's* bounds (`fill_page` looks up
-    /// `get_range_from_ram_cache_hit(cache_key, page_start, page_end, get_ttl)`, not the
-    /// client's requested sub-range — see `http_proxy.rs::fill_page`). No new
-    /// heat-tracking code is needed for this: because the stored entry *is*
-    /// the whole Page, any lookup keyed on the Page's bounds — regardless of
-    /// which narrower sub-range within it a particular client actually
-    /// asked for — increments that single entry's `access_count` via the
-    /// aggregate RAM cache hit counter (Requirement 7.4). This test promotes
-    /// a whole Page and asserts that repeated page-keyed lookups (standing in
-    /// for successive sub-page client reads, which always resolve to the same
-    /// page-keyed RAM lookup before slicing) each register as a hit against
-    /// that one Page entry — see the per-entry `access_count` assertion in
-    /// `ram_cache::sharded_tests::test_sub_page_hit_updates_page_access_count`
-    /// for the atomic-counter-level proof.
-    #[test]
-    fn test_sub_page_hit_updates_page_access_count() {
-        let rt = Runtime::new().unwrap();
-        rt.block_on(async {
-            let temp_dir = TempDir::new().unwrap();
-            let cache_manager = CacheManager::new(
-                temp_dir.path().to_path_buf(),
-                true,        // ram_cache_enabled
-                1024 * 1024, // max_ram_cache_size
-                1024,        // compression_threshold
-                true,        // compression_enabled
-            );
-
-            let cache_key = "bucket/page-access-count-object";
-            let page_start = 0u64;
-            let page_end = 4095u64; // a 4 KiB "Page" for this test
-            let page_data: Vec<u8> = (0u32..4096).map(|b| (b % 251) as u8).collect();
-
-            // Promote the whole Page as a single RAM entry, exactly as
-            // `promote_page_to_ram` does (keyed by page bounds, not any
-            // client sub-range).
-            promote_raw(
-                &cache_manager,
-                cache_key,
-                page_start,
-                page_end,
-                &page_data,
-                "\"page-etag\"".to_string(),
-            );
-
-            let stats_before = cache_manager
-                .ram_cache_stats()
-                .await
-                .expect("ram_cache must be enabled");
-
-            // Simulate two sub-page client reads: each independently resolves
-            // to the same page-keyed RAM lookup (`fill_page` computes the
-            // containing Page and calls `get_range_from_ram_cache_hit` with the
-            // Page's bounds, then slices the client's narrower sub-range from
-            // the returned buffer) — never a lookup keyed on the client's own
-            // sub-range.
-            let sub_range_1 = cache_manager
-                .get_range_from_ram_cache_hit(
-                    cache_key,
-                    page_start,
-                    page_end,
-                    std::time::Duration::from_secs(3600),
-                )
-                .map(|hit| hit.data);
-            assert!(
-                sub_range_1.is_some(),
-                "page-keyed lookup (standing in for a sub-page hit) must be a RAM hit"
-            );
-            assert_eq!(sub_range_1.unwrap(), page_data);
-            let sub_range_2 = cache_manager
-                .get_range_from_ram_cache_hit(
-                    cache_key,
-                    page_start,
-                    page_end,
-                    std::time::Duration::from_secs(3600),
-                )
-                .map(|hit| hit.data);
-            assert!(
-                sub_range_2.is_some(),
-                "a second sub-page hit must also resolve against the same cached Page"
-            );
-
-            let stats_after = cache_manager
-                .ram_cache_stats()
-                .await
-                .expect("ram_cache must be enabled");
-
-            assert_eq!(
-                stats_after.hit_count,
-                stats_before.hit_count + 2,
-                "each sub-page hit must register as a hit against the whole \
-                 Page's single RAM entry, with no separate per-sub-range \
-                 tracking"
-            );
-        });
-    }
-
-    /// **Feature: ram-cache-range-fix, Property 2: Promotion preserves metadata**
-    /// For any valid cache_key, start, end, data, and etag string, after promoting range data
-    /// to RAM cache, the RamCacheEntry stored under the range key should have metadata.etag
-    /// equal to the provided etag and metadata.content_length equal to data.len().
-    /// **Validates: Requirements 2.1, 2.2, 2.3**
-    #[quickcheck]
-    fn prop_promotion_preserves_metadata(
-        cache_key: String,
-        start: u64,
-        end: u64,
-        data: Vec<u8>,
-        etag_seed: u8,
-    ) -> TestResult {
-        // Constrain inputs: non-empty cache_key, start <= end, non-empty data,
-        // and a non-overflowing range width (frame content_length = end-start+1).
-        if cache_key.is_empty() || data.is_empty() || start > end {
-            return TestResult::discard();
-        }
-        if end
-            .checked_sub(start)
-            .and_then(|w| w.checked_add(1))
-            .is_none()
-        {
-            return TestResult::discard();
-        }
-
-        // Constrain data size to fit within max_ram_cache_size (1 MiB)
-        let max_ram_cache_size: u64 = 1024 * 1024;
-        if data.len() as u64 > max_ram_cache_size {
-            return TestResult::discard();
-        }
-
-        // promote/get use block_in_place which requires a multi-threaded runtime.
-        let rt = Runtime::new().unwrap();
-        rt.block_on(async {
-            let temp_dir = TempDir::new().unwrap();
-            let cache_manager = CacheManager::new(
-                temp_dir.path().to_path_buf(),
-                true,               // ram_cache_enabled
-                max_ram_cache_size, // max_ram_cache_size = 1 MiB
-                1024,               // compression_threshold
-                true,               // compression_enabled
-            );
-
-            let etag = format!("\"etag-{}\"", etag_seed);
-            // The frame promotion path records the object length its caller passes
-            // (`promote_raw` passes `1 << 40`), not the range or payload length.
-            let expected_content_length = 1u64 << 40;
-
-            // Promote range data to RAM cache (verbatim, via the live frame path)
-            promote_raw(&cache_manager, &cache_key, start, end, &data, etag.clone());
-
-            // Inspect the stored RamCacheEntry directly via the sharded RAM cache.
-            let range_cache_key = CacheManager::generate_ram_range_key(&cache_key, start, end);
-            let ram_read = if let Some(rc) = &cache_manager.ram_cache {
-                rc.get(&range_cache_key).await
-            } else {
-                None
-            };
-            if let Some(read) = ram_read {
-                let etag_matches = read.metadata.etag == etag;
-                let content_length_matches =
-                    read.metadata.content_length == expected_content_length;
-                if etag_matches && content_length_matches {
-                    TestResult::passed()
-                } else {
-                    TestResult::failed()
-                }
-            } else {
-                TestResult::failed()
-            }
-        })
-    }
-
-    /// Represents an operation in a random sequence of promote/get calls.
-    /// - `Promote(key_index, start, end, data, etag_seed)`: promote range data into RAM cache
-    /// - `Get(key_index, start, end)`: look up range data from RAM cache
-    ///
-    /// `key_index` selects from a small pool of cache keys to increase hit probability.
-    #[derive(Debug, Clone)]
-    enum CacheOp {
-        Promote {
-            key_idx: u8,
-            start: u16,
-            end: u16,
-            data: Vec<u8>,
-            etag_seed: u8,
-        },
-        Get {
-            key_idx: u8,
-            start: u16,
-            end: u16,
-        },
-    }
-
-    impl quickcheck::Arbitrary for CacheOp {
-        fn arbitrary(g: &mut quickcheck::Gen) -> Self {
-            let is_promote: bool = quickcheck::Arbitrary::arbitrary(g);
-            let key_idx: u8 = quickcheck::Arbitrary::arbitrary(g);
-            let start: u16 = quickcheck::Arbitrary::arbitrary(g);
-            let end: u16 = quickcheck::Arbitrary::arbitrary(g);
-
-            if is_promote {
-                // Generate small data (1-512 bytes) to fit many entries in 1 MiB cache
-                let data_len_raw: u8 = quickcheck::Arbitrary::arbitrary(g);
-                let data_len = (data_len_raw as usize % 512) + 1;
-                let data: Vec<u8> = (0..data_len)
-                    .map(|_| quickcheck::Arbitrary::arbitrary(g))
-                    .collect();
-                let etag_seed: u8 = quickcheck::Arbitrary::arbitrary(g);
-                CacheOp::Promote {
-                    key_idx,
-                    start,
-                    end,
-                    data,
-                    etag_seed,
-                }
-            } else {
-                CacheOp::Get {
-                    key_idx,
-                    start,
-                    end,
-                }
-            }
-        }
-
-        fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
-            Box::new(std::iter::empty())
-        }
-    }
-
-    /// **Feature: ram-cache-range-fix, Property 3: Hit and miss counting accuracy**
-    /// For any sequence of `get_range_from_ram_cache_hit` calls (some for keys that exist in RAM,
-    /// some for keys that don't), the RAM cache `hit_count` should equal the number of calls
-    /// that returned `Some`, and `miss_count` should equal the number of calls that returned `None`.
-    /// **Validates: Requirements 3.2, 3.3, 4.1, 4.2, 4.3, 4.4**
-    #[quickcheck]
-    fn prop_hit_miss_counting_accuracy(ops: Vec<CacheOp>) -> TestResult {
-        // Need at least one operation to test
-        if ops.is_empty() {
-            return TestResult::discard();
-        }
-
-        // Cap sequence length to keep test fast
-        if ops.len() > 200 {
-            return TestResult::discard();
-        }
-
-        // promote/get/stats use block_in_place which requires a multi-threaded runtime.
-        let rt = Runtime::new().unwrap();
-        rt.block_on(async {
-            let max_ram_cache_size: u64 = 1024 * 1024; // 1 MiB
-            let temp_dir = TempDir::new().unwrap();
-            let cache_manager = CacheManager::new(
-                temp_dir.path().to_path_buf(),
-                true,               // ram_cache_enabled
-                max_ram_cache_size, // max_ram_cache_size = 1 MiB
-                1024,               // compression_threshold
-                true,               // compression_enabled
-            );
-
-            // Small pool of cache keys to increase hit probability
-            let key_pool: Vec<&str> = vec![
-                "bucket/obj-a",
-                "bucket/obj-b",
-                "bucket/obj-c",
-                "bucket/obj-d",
-            ];
-
-            let mut expected_hits: u64 = 0;
-            let mut expected_misses: u64 = 0;
-
-            for op in &ops {
-                match op {
-                    CacheOp::Promote {
-                        key_idx,
-                        start,
-                        end,
-                        data,
-                        etag_seed,
-                    } => {
-                        let key = key_pool[(*key_idx as usize) % key_pool.len()];
-                        let s = *start as u64;
-                        let e = s + (*end as u64); // ensure end >= start
-                        let etag = format!("\"etag-{}\"", etag_seed);
-                        promote_raw(&cache_manager, key, s, e, data, etag);
-                    }
-                    CacheOp::Get {
-                        key_idx,
-                        start,
-                        end,
-                    } => {
-                        let key = key_pool[(*key_idx as usize) % key_pool.len()];
-                        let s = *start as u64;
-                        let e = s + (*end as u64); // ensure end >= start
-                        match cache_manager
-                            .get_range_from_ram_cache_hit(
-                                key,
-                                s,
-                                e,
-                                std::time::Duration::from_secs(3600),
-                            )
-                            .map(|hit| hit.data)
-                        {
-                            Some(_) => expected_hits += 1,
-                            None => expected_misses += 1,
-                        }
-                    }
-                }
-            }
-
-            // Compare with stats
-            let stats = cache_manager
-                .ram_cache_stats()
-                .await
-                .expect("RAM cache should be enabled");
-
-            if stats.hit_count == expected_hits && stats.miss_count == expected_misses {
-                TestResult::passed()
-            } else {
-                eprintln!(
-                    "Hit/miss mismatch: expected hits={} misses={}, got hits={} misses={}",
-                    expected_hits, expected_misses, stats.hit_count, stats.miss_count
-                );
-                TestResult::failed()
-            }
-        })
-    }
-
-    /// A promotion operation with varying data sizes for the size invariant test.
-    #[derive(Debug, Clone)]
-    struct PromotionOp {
-        key_idx: u8,
-        start: u16,
-        end: u16,
-        data: Vec<u8>,
-        etag_seed: u8,
-    }
-
-    impl quickcheck::Arbitrary for PromotionOp {
-        fn arbitrary(g: &mut quickcheck::Gen) -> Self {
-            let key_idx: u8 = quickcheck::Arbitrary::arbitrary(g);
-            let start: u16 = quickcheck::Arbitrary::arbitrary(g);
-            let end: u16 = quickcheck::Arbitrary::arbitrary(g);
-            let etag_seed: u8 = quickcheck::Arbitrary::arbitrary(g);
-
-            // Generate data with varying sizes: 1 byte to ~96 KiB
-            // This ensures some entries are small, some are near the 128 KiB max,
-            // and eviction is exercised aggressively.
-            let size_selector: u8 = quickcheck::Arbitrary::arbitrary(g);
-            let data_len = match size_selector % 4 {
-                0 => (size_selector as usize % 64) + 1, // 1-64 bytes (tiny)
-                1 => (size_selector as usize % 1024) + 64, // 64-1087 bytes (small)
-                2 => (size_selector as usize % 16384) + 1024, // 1-17 KiB (medium)
-                _ => (size_selector as usize % 65536) + 16384, // 16-80 KiB (large)
-            };
-            let data: Vec<u8> = (0..data_len)
-                .map(|_| quickcheck::Arbitrary::arbitrary(g))
-                .collect();
-
-            PromotionOp {
-                key_idx,
-                start,
-                end,
-                data,
-                etag_seed,
-            }
-        }
-
-        fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
-            Box::new(std::iter::empty())
-        }
-    }
-
-    /// **Feature: ram-cache-range-fix, Property 4: RAM cache size invariant**
-    /// For any sequence of `promote_range_to_ram_cache` calls with varying data sizes,
-    /// the RAM cache `current_size` should never exceed `max_ram_cache_size` after each
-    /// operation completes.
-    /// **Validates: Requirements 2.4, 5.1, 5.3**
-    #[quickcheck]
-    fn prop_ram_cache_size_invariant(ops: Vec<PromotionOp>) -> TestResult {
-        if ops.is_empty() {
-            return TestResult::discard();
-        }
-
-        // Cap sequence length to keep test fast
-        if ops.len() > 200 {
-            return TestResult::discard();
-        }
-
-        // promote/stats use block_in_place which requires a multi-threaded runtime.
-        let rt = Runtime::new().unwrap();
-        rt.block_on(async {
-            let max_ram_cache_size: u64 = 128 * 1024; // 128 KiB — small to exercise eviction aggressively
-            let temp_dir = TempDir::new().unwrap();
-            let cache_manager = CacheManager::new(
-                temp_dir.path().to_path_buf(),
-                true,               // ram_cache_enabled
-                max_ram_cache_size, // max_ram_cache_size = 128 KiB
-                1024,               // compression_threshold
-                true,               // compression_enabled
-            );
-
-            // Small pool of cache keys to increase key reuse and exercise replacement paths
-            let key_pool: Vec<&str> = vec![
-                "bucket/obj-a",
-                "bucket/obj-b",
-                "bucket/obj-c",
-                "bucket/obj-d",
-                "bucket/obj-e",
-                "bucket/obj-f",
-            ];
-
-            for (i, op) in ops.iter().enumerate() {
-                let key = key_pool[(op.key_idx as usize) % key_pool.len()];
-                let s = op.start as u64;
-                let e = s + (op.end as u64); // ensure end >= start
-                let etag = format!("\"etag-{}\"", op.etag_seed);
-
-                promote_raw(&cache_manager, key, s, e, &op.data, etag);
-
-                // Check size invariant after each promotion
-                let stats = cache_manager
-                    .ram_cache_stats().await
-                    .expect("RAM cache should be enabled");
-
-                if stats.current_size > max_ram_cache_size {
-                    eprintln!(
-                        "Size invariant violated at operation {}: current_size={} > max_size={} (data_len={}, entries={})",
-                        i, stats.current_size, max_ram_cache_size, op.data.len(), stats.entries_count
-                    );
-                    return TestResult::failed();
-                }
-            }
-
-            TestResult::passed()
-        })
-    }
-}
-
-#[cfg(test)]
-mod ram_cache_range_unit_tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    /// Test helper: promote raw bytes as a legacy `None`-tagged (verbatim) range
-    /// via the live promotion path (`promote_range_to_ram_cache_frame`), replacing
-    /// the removed buffered `promote_range_to_ram_cache`. `None`-tagged bytes are
-    /// stored and read back verbatim, and the frame path applies the same
-    /// max_ram_cache_size / ram-disabled guards, so these tests are unchanged in
-    /// intent.
-    fn promote_raw(cm: &CacheManager, key: &str, start: u64, end: u64, data: &[u8], etag: String) {
-        cm.promote_range_to_ram_cache_frame(
-            key,
-            (start, end),
-            data.to_vec(),
-            crate::compression::CompressionAlgorithm::None,
-            etag,
-            String::new(),
-            1u64 << 40,
-        );
-    }
-
-    /// Helper: create a CacheManager with RAM cache enabled and a given max size.
-    fn create_ram_cache_manager(max_ram_cache_size: u64) -> (CacheManager, TempDir) {
-        let temp_dir = TempDir::new().unwrap();
-        let cm = CacheManager::new(
-            temp_dir.path().to_path_buf(),
-            true, // ram_cache_enabled
-            max_ram_cache_size,
-            1024, // compression_threshold
-            true, // compression_enabled
-        );
-        (cm, temp_dir)
-    }
-
-    /// Helper: create a CacheManager with RAM cache disabled.
-    fn create_disabled_ram_cache_manager() -> (CacheManager, TempDir) {
-        let temp_dir = TempDir::new().unwrap();
-        let cm = CacheManager::new(
-            temp_dir.path().to_path_buf(),
-            false, // ram_cache_enabled = false
-            0,     // max_ram_cache_size
-            1024,
-            true,
-        );
-        (cm, temp_dir)
-    }
-
-    /// After promote_range_to_ram_cache, get_range_from_ram_cache_hit returns the exact data.
-    /// **Validates: Requirements 3.1, 2.2**
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_promote_then_get_returns_data() {
-        let (cm, _dir) = create_ram_cache_manager(1024 * 1024); // 1 MiB
-
-        let cache_key = "my-bucket/my-object.bin";
-        let start = 0u64;
-        let end = 999u64;
-        let data: Vec<u8> = (0..1000).map(|i| (i % 256) as u8).collect();
-        let etag = "\"abc123\"".to_string();
-
-        promote_raw(&cm, cache_key, start, end, &data, etag);
-
-        let result = cm
-            .get_range_from_ram_cache_hit(
-                cache_key,
-                start,
-                end,
-                std::time::Duration::from_secs(3600),
-            )
-            .map(|hit| hit.data);
-        assert!(
-            result.is_some(),
-            "Expected data from RAM cache after promotion"
-        );
-        assert_eq!(
-            result.unwrap(),
-            data,
-            "Retrieved data must match promoted data"
-        );
-    }
-
-    /// Promoting data larger than max_ram_cache_size is skipped — get returns None.
-    /// **Validates: Requirements 5.2**
-    #[test]
-    fn test_oversized_range_not_promoted() {
-        let max_size: u64 = 512; // 512 bytes
-        let (cm, _dir) = create_ram_cache_manager(max_size);
-
-        let cache_key = "bucket/large-object.dat";
-        let data = vec![0xFFu8; (max_size + 1) as usize]; // 1 byte over limit
-        let etag = "\"big\"".to_string();
-
-        promote_raw(&cm, cache_key, 0, data.len() as u64 - 1, &data, etag);
-
-        let result = cm
-            .get_range_from_ram_cache_hit(
-                cache_key,
-                0,
-                data.len() as u64 - 1,
-                std::time::Duration::from_secs(3600),
-            )
-            .map(|hit| hit.data);
-        assert!(
-            result.is_none(),
-            "Oversized range must not be promoted to RAM cache"
-        );
-    }
-
-    /// With RAM cache disabled, promote is a no-op and get returns None.
-    /// **Validates: Requirements 3.1, 2.2**
-    #[tokio::test]
-    async fn test_ram_cache_disabled_noop() {
-        let (cm, _dir) = create_disabled_ram_cache_manager();
-
-        let cache_key = "bucket/object.txt";
-        let data = vec![1, 2, 3, 4, 5];
-        let etag = "\"disabled\"".to_string();
-
-        // Promote should silently do nothing
-        promote_raw(&cm, cache_key, 0, 4, &data, etag);
-
-        // Get should return None
-        let result = cm
-            .get_range_from_ram_cache_hit(cache_key, 0, 4, std::time::Duration::from_secs(3600))
-            .map(|hit| hit.data);
-        assert!(result.is_none(), "RAM cache disabled: get must return None");
-
-        // Stats should also reflect disabled state
-        assert!(
-            cm.ram_cache_stats().await.is_none(),
-            "RAM cache disabled: stats must be None"
-        );
-    }
-
-    /// A zero `get_ttl` makes the RAM range tier unavailable, and the check lives in
-    /// the lookup functions rather than at their call sites.
-    ///
-    /// `get-ttl-zero-enforcement` R4.2. This is the executable half of moving the
-    /// contract out of a doc comment: the entry is genuinely resident — the
-    /// generous-TTL arm proves that in the same test, against the same promotion —
-    /// so a `None` under a zero TTL can only come from the new gate. Asserting both
-    /// arms is deliberate; the zero arm alone would also pass if promotion had
-    /// simply failed, which is the vacuous-pass shape this repo has been bitten by
-    /// four times.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn zero_get_ttl_makes_the_ram_range_tier_unavailable() {
-        let (cm, _dir) = create_ram_cache_manager(1024 * 1024);
-
-        let cache_key = "my-bucket/ttl-zero-probe.bin";
-        let (start, end) = (0u64, 999u64);
-        let data: Vec<u8> = (0..1000).map(|i| (i % 256) as u8).collect();
-        promote_raw(&cm, cache_key, start, end, &data, "\"ttl0\"".to_string());
-
-        // Control arm: the entry IS resident under a generous TTL.
-        assert!(
-            cm.get_range_from_ram_cache_hit(
-                cache_key,
-                start,
-                end,
-                std::time::Duration::from_secs(3600)
-            )
-            .map(|hit| hit.data)
-            .is_some(),
-            "PRECONDITION MISSING: the range is not resident in RAM at all, so the \
-             zero-TTL arm below would pass without exercising the gate"
-        );
-        assert!(
-            cm.get_range_from_ram_cache_hit(
-                cache_key,
-                start,
-                end,
-                std::time::Duration::from_secs(3600)
-            )
-            .is_some(),
-            "PRECONDITION MISSING: get_range_from_ram_cache_hit does not see the \
-             resident range under a generous TTL"
-        );
-
-        // The assertion: same entry, same call, zero TTL.
-        assert!(
-            cm.get_range_from_ram_cache_hit(cache_key, start, end, Duration::ZERO)
-                .map(|hit| hit.data)
-                .is_none(),
-            "get-ttl-zero-enforcement R4.2: get_range_from_ram_cache_hit must refuse a zero \
-             get_ttl. A resident range answered here is a read S3 never authorized — \
-             get_ttl: 0 is an authorization boundary, not only a freshness one"
-        );
-        assert!(
-            cm.get_range_from_ram_cache_hit(cache_key, start, end, Duration::ZERO)
-                .is_none(),
-            "get-ttl-zero-enforcement R4.2: get_range_from_ram_cache_hit must refuse a \
-             zero get_ttl. This is the function production actually calls, from three \
-             sites; the gate lives here so a fourth cannot omit it"
-        );
-    }
-}
-
-#[cfg(test)]
-mod ram_promotion_frame_property_tests {
-    use super::*;
-    use crate::compression::CompressionHandler;
-    use crate::range_handler::RangeHandler;
-    use quickcheck::TestResult;
-    use quickcheck_macros::quickcheck;
-    use tempfile::TempDir;
-    use tokio::runtime::Runtime;
-
-    /// Build a `CacheManager` + `RangeHandler` pair sharing the same disk cache
-    /// dir, with RAM cache enabled. Mirrors the constructor pattern used by the
-    /// other range-promotion tests in this file.
-    fn make_test_infra(temp_dir: &TempDir) -> (Arc<CacheManager>, RangeHandler) {
-        let max_ram_cache_size: u64 = 8 * 1024 * 1024; // 8 MiB, generous for test payloads
-        let cache_manager = Arc::new(CacheManager::new(
-            temp_dir.path().to_path_buf(),
-            true, // ram_cache_enabled
-            max_ram_cache_size,
-            1024, // compression_threshold
-            true, // compression_enabled (global default; per-write decision still explicit)
-        ));
-
-        let disk_cache_manager = Arc::new(tokio::sync::RwLock::new(
-            cache_manager.create_configured_disk_cache_manager(),
-        ));
-
-        let range_handler = RangeHandler::new(cache_manager.clone(), disk_cache_manager);
-
-        (cache_manager, range_handler)
-    }
-
-    /// Store `data` as a range on disk via `DiskCacheManager::prepare_range_store`, honoring
-    /// `compression_enabled` (true => real LZ4 compression via the compressible
-    /// payload; false => store-mode frame, per `compress_with_metadata`).
-    async fn store_test_range(
-        range_handler: &RangeHandler,
-        cache_key: &str,
-        data: &[u8],
-        compression_enabled: bool,
-    ) {
-        let object_metadata = crate::cache_types::ObjectMetadata {
-            etag: "\"test-etag\"".to_string(),
-            last_modified: "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
-            content_length: data.len() as u64,
-            content_type: Some("application/octet-stream".to_string()),
-            ..Default::default()
-        };
-
-        range_handler
-            .get_disk_cache_manager()
-            .write()
-            .await
-            .store_range_witnessed(
-                cache_key,
-                0,
-                data.len() as u64 - 1,
-                data,
-                object_metadata,
-                std::time::Duration::from_secs(3600),
-                compression_enabled,
-            )
-            .await
-            .expect("DiskCacheManager::prepare_range_store should succeed");
-    }
-
-    /// Read the on-disk frame bytes + algorithm directly, bypassing RAM,
-    /// for comparison against what gets promoted into RAM.
-    async fn read_on_disk_frame(
-        range_handler: &RangeHandler,
-        cache_key: &str,
-        range: &Range,
-    ) -> (Vec<u8>, crate::compression::CompressionAlgorithm) {
-        range_handler
-            .load_range_frame_from_new_storage(cache_key, range)
-            .await
-            .expect("on-disk frame should be readable")
-    }
-
-    /// **Feature: compression-content-aware-fix, Property 8: RAM Promotion Mirrors
-    /// the On-Disk Frame**
-    ///
-    /// *For any* object cached on disk (compressed or store-mode) and promoted to
-    /// RAM via the range path (`load_range_data_with_cache`), the RAM entry holds
-    /// the same bytes, `compressed` flag, and `compression_algorithm` as the
-    /// on-disk frame -- no decompression occurs on promotion -- and a read back
-    /// through the RAM tier is byte-exact against the original object.
-    ///
-    /// **Validates: Requirements 9.1, 9.2, 9.3**
-    #[quickcheck]
-    fn prop_ram_promotion_mirrors_on_disk_frame(
-        data: Vec<u8>,
-        use_compression: bool,
-    ) -> TestResult {
-        // Non-empty payload; cap size to keep the test fast.
-        if data.is_empty() || data.len() > 64 * 1024 {
-            return TestResult::discard();
-        }
-
-        let rt = Runtime::new().unwrap();
-        rt.block_on(async {
-            let temp_dir = TempDir::new().unwrap();
-            let (cache_manager, range_handler) = make_test_infra(&temp_dir);
-
-            let cache_key = "test-bucket/promotion-object";
-
-            // Store the range with the decision under test: real compression, or
-            // store-mode (compression disabled at the write site).
-            store_test_range(&range_handler, cache_key, &data, use_compression).await;
-
-            let range = Range {
-                start: 0,
-                end: data.len() as u64 - 1,
-                data: Vec::new(),
-                etag: "\"test-etag\"".to_string(),
-                last_modified: "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
-                compression_algorithm: crate::compression::CompressionAlgorithm::Lz4,
-            };
-
-            // Read the on-disk frame directly (ground truth) before promotion.
-            let (on_disk_frame, on_disk_algorithm) =
-                read_on_disk_frame(&range_handler, cache_key, &range).await;
-
-            // Trigger the RAM-promotion path under test: first call is a disk hit
-            // that promotes to RAM.
-            let (first_read_data, first_is_ram_hit) = cache_manager
-                .load_range_data_with_cache(cache_key, &range, &range_handler)
-                .await
-                .expect("load_range_data_with_cache should succeed on disk hit");
-
-            if first_is_ram_hit {
-                // First call must be a disk hit (nothing was in RAM yet).
-                return TestResult::error("expected first read to be a disk hit, not a RAM hit");
-            }
-            if first_read_data != data {
-                return TestResult::error(
-                    "disk-hit read-back did not match the original object bytes",
-                );
-            }
-
-            // Inspect the RAM entry directly to verify it mirrors the on-disk frame.
-            let range_cache_key =
-                CacheManager::generate_ram_range_key(cache_key, range.start, range.end);
-            let ram_read = cache_manager
-                .ram_cache
-                .as_ref()
-                .expect("RAM cache must be enabled")
-                .get(&range_cache_key)
-                .await;
-
-            let ram_read = match ram_read {
-                Some(r) => r,
-                None => return TestResult::error("expected a RAM cache entry after promotion"),
-            };
-
-            if !ram_read.compressed {
-                return TestResult::error("RAM entry `compressed` flag must be true after promotion");
-            }
-            if ram_read.compression_algorithm != on_disk_algorithm {
-                return TestResult::error(format!(
-                    "RAM entry compression_algorithm ({:?}) does not match on-disk algorithm ({:?})",
-                    ram_read.compression_algorithm, on_disk_algorithm
-                ));
-            }
-            if ram_read.data.as_ref().as_ref() != on_disk_frame.as_slice() {
-                return TestResult::error(
-                    "RAM entry bytes do not match the on-disk frame bytes verbatim (decompression occurred on promotion)",
-                );
-            }
-
-            // Second call should be a RAM hit, and the decompressing read path must
-            // still return the original object bytes byte-exact.
-            let (second_read_data, second_is_ram_hit) = cache_manager
-                .load_range_data_with_cache(cache_key, &range, &range_handler)
-                .await
-                .expect("load_range_data_with_cache should succeed on RAM hit");
-
-            if !second_is_ram_hit {
-                return TestResult::error("expected second read to be a RAM hit");
-            }
-            if second_read_data != data {
-                return TestResult::error(
-                    "RAM-hit read-back did not match the original object bytes (byte-exact check failed)",
-                );
-            }
-
-            TestResult::passed()
-        })
-    }
-
-    /// Deterministic companion to the property test above: exercises both the
-    /// store-mode (denylisted / compression-disabled) and real-compression cases
-    /// explicitly, using a small fixed payload, so failures are easy to read
-    /// without relying on quickcheck shrinking.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_ram_promotion_store_mode_and_compressed_both_mirror_frame() {
-        for use_compression in [false, true] {
-            let temp_dir = TempDir::new().unwrap();
-            let (cache_manager, range_handler) = make_test_infra(&temp_dir);
-            let cache_key = "test-bucket/promotion-fixed-object";
-
-            // Compressible payload so the `use_compression=true` case actually
-            // produces compressed blocks (repetitive data compresses well).
-            let data: Vec<u8> = b"the quick brown fox jumps over the lazy dog "
-                .iter()
-                .cycle()
-                .take(4096)
-                .copied()
-                .collect();
-
-            store_test_range(&range_handler, cache_key, &data, use_compression).await;
-
-            let range = Range {
-                start: 0,
-                end: data.len() as u64 - 1,
-                data: Vec::new(),
-                etag: "\"test-etag\"".to_string(),
-                last_modified: "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
-                compression_algorithm: crate::compression::CompressionAlgorithm::Lz4,
-            };
-
-            let (on_disk_frame, on_disk_algorithm) =
-                read_on_disk_frame(&range_handler, cache_key, &range).await;
-
-            // Sanity: store-mode vs compressed frames are distinguishable by size
-            // for this compressible payload (compressed should be smaller).
-            if use_compression {
-                assert!(
-                    on_disk_frame.len() < data.len(),
-                    "compressed frame should be smaller than the original for repetitive data"
-                );
-            }
-
-            let (first_data, first_is_ram_hit) = cache_manager
-                .load_range_data_with_cache(cache_key, &range, &range_handler)
-                .await
-                .expect("disk-hit load should succeed");
-            assert!(!first_is_ram_hit, "first read must be a disk hit");
-            assert_eq!(first_data, data, "disk-hit read-back must be byte-exact");
-
-            let range_cache_key =
-                CacheManager::generate_ram_range_key(cache_key, range.start, range.end);
-            let ram_read = cache_manager
-                .ram_cache
-                .as_ref()
-                .unwrap()
-                .get(&range_cache_key)
-                .await
-                .expect("RAM entry must exist after promotion");
-
-            assert!(
-                ram_read.compressed,
-                "RAM entry must be tagged compressed=true (use_compression={})",
-                use_compression
-            );
-            assert_eq!(
-                ram_read.compression_algorithm, on_disk_algorithm,
-                "RAM entry algorithm must match on-disk algorithm (use_compression={})",
-                use_compression
-            );
-            assert_eq!(
-                ram_read.data.as_ref().as_ref(),
-                on_disk_frame.as_slice(),
-                "RAM entry bytes must equal the on-disk frame verbatim (use_compression={})",
-                use_compression
-            );
-
-            let (second_data, second_is_ram_hit) = cache_manager
-                .load_range_data_with_cache(cache_key, &range, &range_handler)
-                .await
-                .expect("RAM-hit load should succeed");
-            assert!(second_is_ram_hit, "second read must be a RAM hit");
-            assert_eq!(
-                second_data, data,
-                "RAM-hit read-back must be byte-exact (use_compression={})",
-                use_compression
-            );
-        }
-    }
-
-    /// A disk hit of an entry that records no etag (an ETag-less origin's) is served but not
-    /// promoted: a RAM entry with an empty etag cannot be checked against any later
-    /// known version. A known etag on a range of an entry that records it still promotes.
-    /// (Since the fix the loaders serve a range only under the version its `.meta` records, so
-    /// the empty label reads an entry recording no etag rather than one recording `test-etag`.)
-    #[tokio::test(flavor = "multi_thread")]
-    async fn disk_hit_with_empty_etag_is_not_promoted_to_ram() {
-        let temp_dir = TempDir::new().unwrap();
-        let (cache_manager, range_handler) = make_test_infra(&temp_dir);
-        let cache_key = "test-bucket/empty-etag-promotion";
-        let etagless_key = "test-bucket/empty-etag-promotion-etagless";
-        let data: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
-        store_test_range(&range_handler, cache_key, &data, false).await;
-        range_handler
-            .get_disk_cache_manager()
-            .write()
-            .await
-            .store_range_witnessed(
-                etagless_key,
-                0,
-                data.len() as u64 - 1,
-                &data,
-                crate::cache_types::ObjectMetadata {
-                    etag: String::new(),
-                    last_modified: "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
-                    content_length: data.len() as u64,
-                    ..Default::default()
-                },
-                std::time::Duration::from_secs(3600),
-                false,
-            )
-            .await
-            .expect("store the ETag-less entry");
-
-        let mut range = Range {
-            start: 0,
-            end: data.len() as u64 - 1,
-            data: Vec::new(),
-            etag: String::new(),
-            last_modified: String::new(),
-            compression_algorithm: crate::compression::CompressionAlgorithm::Lz4,
-        };
-        let (served, ram_hit) = cache_manager
-            .load_range_data_with_cache(etagless_key, &range, &range_handler)
-            .await
-            .expect("disk-hit load should succeed");
-        assert!(!ram_hit);
-        assert_eq!(served, data, "the disk hit must still be served byte-exact");
-        let entries = cache_manager.ram_cache_stats().await.unwrap().entries_count;
-        assert_eq!(
-            entries, 0,
-            "a disk hit with an empty etag was promoted to RAM ({} entries)",
-            entries
-        );
-
-        range.etag = "\"test-etag\"".to_string();
-        cache_manager
-            .load_range_data_with_cache(cache_key, &range, &range_handler)
-            .await
-            .expect("disk-hit load should succeed");
-        assert_eq!(
-            cache_manager.ram_cache_stats().await.unwrap().entries_count,
-            1,
-            "CONTROL: a disk hit with a known etag must still be promoted"
-        );
-    }
-
-    /// Confirms the store-mode frame is a distinct, checksummed encoding (not
-    /// raw bytes) and is not identical to a compressed frame of the same
-    /// payload, so the store-mode/compressed cases in the tests above are
-    /// actually exercising two different on-disk encodings.
-    #[test]
-    fn test_store_mode_frame_differs_from_compressed_frame() {
-        let data = b"the quick brown fox jumps over the lazy dog ".repeat(64);
-        let store_mode = CompressionHandler::encode_store_mode_frame(&data).unwrap();
-        let mut handler = CompressionHandler::new(1024, true);
-        let compressed = handler
-            .compress_with_algorithm(&data, crate::compression::CompressionAlgorithm::Lz4)
-            .unwrap();
-
-        assert_ne!(
-            store_mode, compressed.data,
-            "store-mode and compressed frames must differ for compressible data"
-        );
-        assert!(
-            compressed.data.len() < store_mode.len(),
-            "compressed frame should be smaller than store-mode for compressible data"
-        );
-    }
-}
-
-#[cfg(test)]
 mod head_freshness_current_ttl_tests {
     use std::time::{Duration, SystemTime};
 
@@ -32098,7 +29390,6 @@ mod write_cache_range_sink_tests {
         let dc = crate::disk_cache::DiskCacheManager::new(
             temp_dir.path().to_path_buf(),
             true,  // compression_enabled
-            1024,  // compression_threshold
             false, // write_cache_enabled (unused for the range round-trip)
             batch_size,
         );
@@ -32289,7 +29580,6 @@ mod write_cache_range_sink_property_tests {
         let dc = crate::disk_cache::DiskCacheManager::new(
             temp_dir.path().to_path_buf(),
             true, // compression_enabled
-            1024, // compression_threshold
             false,
             BATCH_SIZE,
         );
@@ -32441,11 +29731,7 @@ mod global_cache_stats_unit_tests {
     #[test]
     fn test_update_statistics_exit_point_accounting() {
         let temp_dir = TempDir::new().unwrap();
-        let cm = CacheManager::new_with_defaults(
-            temp_dir.path().to_path_buf(),
-            false, // RAM cache not needed
-            0,
-        );
+        let cm = CacheManager::new_with_defaults(temp_dir.path().to_path_buf());
 
         // 1. GET cache hit, 1 KB
         cm.update_statistics(true, 1024, false);
@@ -32497,32 +29783,6 @@ mod global_cache_stats_unit_tests {
         assert_eq!(
             stats.cache_misses, 1,
             "cache_misses must be unchanged after HEAD hit"
-        );
-    }
-
-    /// `ram_cache_hit_rate` reports the RAM tier's own hit rate and must not be
-    /// written by the overall hit/miss exit point. Before 2.5.0 this wrote
-    /// `cache_hits / (cache_hits + cache_misses)` into it, so a deployment with the
-    /// RAM tier disabled published a non-zero RAM hit rate, and one with it enabled
-    /// saw the value flip between the overall rate and the real RAM rate depending
-    /// on which writer ran last.
-    #[test]
-    fn update_statistics_does_not_write_the_ram_tier_hit_rate() {
-        let temp_dir = TempDir::new().unwrap();
-        let cm = CacheManager::new_with_defaults(temp_dir.path().to_path_buf(), false, 0);
-
-        // Three hits and one miss: an overall rate of 0.75, which must NOT appear.
-        cm.update_statistics(true, 1024, false);
-        cm.update_statistics(true, 1024, false);
-        cm.update_statistics(true, 1024, true);
-        cm.update_statistics(false, 0, false);
-
-        let stats = cm.get_statistics();
-        assert_eq!(stats.cache_hits, 3);
-        assert_eq!(stats.cache_misses, 1);
-        assert_eq!(
-            stats.ram_cache_hit_rate, 0.0,
-            "with no RAM tier the RAM hit rate must stay 0.0, not the overall rate"
         );
     }
 }
@@ -32625,7 +29885,7 @@ mod head_anchor_integration_tests {
     #[tokio::test]
     async fn head_refresh_reanchors_stale_metadata_and_preserves_ranges() {
         let temp = TempDir::new().unwrap();
-        let manager = CacheManager::new(temp.path().to_path_buf(), false, 0, 1024, false);
+        let manager = CacheManager::new(temp.path().to_path_buf(), 1024, false);
         let key = "bucket/head-anchor";
         let now = SystemTime::now();
         let range = RangeSpec::new(
@@ -32742,7 +30002,7 @@ mod part_scoped_head_storage_tests {
     #[tokio::test]
     async fn head_metadata_does_not_store_content_length_or_content_range() {
         let temp = TempDir::new().unwrap();
-        let manager = CacheManager::new(temp.path().to_path_buf(), false, 0, 1024, false);
+        let manager = CacheManager::new(temp.path().to_path_buf(), 1024, false);
         let key = "bucket/fresh-head-entry";
 
         let headers = HashMap::from([
@@ -32796,7 +30056,7 @@ mod part_scoped_head_storage_tests {
     #[tokio::test]
     async fn head_metadata_merge_does_not_store_content_length_or_content_range() {
         let temp = TempDir::new().unwrap();
-        let manager = CacheManager::new(temp.path().to_path_buf(), false, 0, 1024, false);
+        let manager = CacheManager::new(temp.path().to_path_buf(), 1024, false);
         let key = "bucket/existing-head-entry";
         let now = SystemTime::now();
 
@@ -32887,7 +30147,7 @@ mod part_scoped_head_storage_tests {
     #[tokio::test]
     async fn store_head_entry_refuses_a_partial_response() {
         let temp = TempDir::new().unwrap();
-        let manager = CacheManager::new(temp.path().to_path_buf(), false, 0, 1024, false);
+        let manager = CacheManager::new(temp.path().to_path_buf(), 1024, false);
 
         let with_content_range = HashMap::from([
             (String::from("content-length"), String::from("5242880")),
@@ -33073,7 +30333,7 @@ mod head_last_modified_guard_tests {
     #[tokio::test]
     async fn fresh_write_cached_entry_head_misses_on_disk_tier() {
         let temp = TempDir::new().unwrap();
-        let manager = CacheManager::new(temp.path().to_path_buf(), false, 0, 1024, false);
+        let manager = CacheManager::new(temp.path().to_path_buf(), 1024, false);
         let key = "bucket/fresh-write-cached";
         plant_meta(&manager, key, fresh_write_cached_entry(key));
 
@@ -33094,7 +30354,7 @@ mod head_last_modified_guard_tests {
     #[tokio::test]
     async fn revalidated_entry_with_no_last_modified_head_misses() {
         let temp = TempDir::new().unwrap();
-        let manager = CacheManager::new(temp.path().to_path_buf(), false, 0, 1024, false);
+        let manager = CacheManager::new(temp.path().to_path_buf(), 1024, false);
         let key = "bucket/revalidated-no-lm";
         plant_meta(&manager, key, revalidated_entry_with_no_last_modified(key));
 
@@ -33118,7 +30378,7 @@ mod head_last_modified_guard_tests {
     #[tokio::test]
     async fn second_head_after_guard_fires_is_a_cache_hit() {
         let temp = TempDir::new().unwrap();
-        let manager = CacheManager::new(temp.path().to_path_buf(), false, 0, 1024, false);
+        let manager = CacheManager::new(temp.path().to_path_buf(), 1024, false);
         let key = "bucket/converges-after-guard";
         plant_meta(&manager, key, fresh_write_cached_entry(key));
 
@@ -33176,7 +30436,7 @@ mod head_last_modified_guard_tests {
     #[tokio::test]
     async fn clean_entry_with_last_modified_is_unaffected() {
         let temp = TempDir::new().unwrap();
-        let manager = CacheManager::new(temp.path().to_path_buf(), false, 0, 1024, false);
+        let manager = CacheManager::new(temp.path().to_path_buf(), 1024, false);
         let key = "bucket/clean-entry";
         let now = SystemTime::now();
         let metadata = NewCacheMetadata {
@@ -33249,7 +30509,7 @@ mod credit_staged_range_tests {
         for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
             std::fs::create_dir_all(cache_dir.join(sub)).unwrap();
         }
-        let manager = CacheManager::new_with_defaults(cache_dir.to_path_buf(), false, 0);
+        let manager = CacheManager::new_with_defaults(cache_dir.to_path_buf());
         let _ = manager.create_configured_disk_cache_manager();
         manager
     }
@@ -33495,7 +30755,7 @@ mod journal_components_identity_tests {
         for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
             std::fs::create_dir_all(cache_dir.join(sub)).unwrap();
         }
-        CacheManager::new_with_defaults(cache_dir.to_path_buf(), false, 0)
+        CacheManager::new_with_defaults(cache_dir.to_path_buf())
     }
 
     fn staged_range_spec() -> crate::cache_types::RangeSpec {
@@ -33678,7 +30938,7 @@ mod debit_removed_ranges_tests {
         for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
             std::fs::create_dir_all(cache_dir.join(sub)).unwrap();
         }
-        let manager = CacheManager::new_with_defaults(cache_dir.to_path_buf(), false, 0);
+        let manager = CacheManager::new_with_defaults(cache_dir.to_path_buf());
         let _ = manager.create_configured_disk_cache_manager();
         manager
     }
@@ -33730,7 +30990,7 @@ mod debit_removed_ranges_tests {
     /// The unstaged case, which the write-cache path cannot reach because it hardcodes
     /// `is_write_cached: true`. A graduated entry reaches it in production: its `.meta`
     /// reports the flag clear, so only `total_size` may be debited — its write-cache
-    /// bytes were already removed by its `Graduation` entry, and debiting them here
+    /// bytes were already removed by its graduation's own debit, and debiting them here
     /// too would drive the figure into undershoot.
     #[tokio::test]
     async fn unstaged_range_debits_total_only() {
@@ -33959,7 +31219,7 @@ mod full_object_supersedes_partial_ranges_tests {
         for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
             std::fs::create_dir_all(cache_dir.join(sub)).unwrap();
         }
-        let manager = CacheManager::new_with_defaults(cache_dir.to_path_buf(), false, 0);
+        let manager = CacheManager::new_with_defaults(cache_dir.to_path_buf());
         let _ = manager.create_configured_disk_cache_manager();
         manager
     }
@@ -34120,7 +31380,7 @@ mod store_full_object_st_size_audit_tests {
         for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
             std::fs::create_dir_all(temp.path().join(sub)).unwrap();
         }
-        let manager = CacheManager::new_with_defaults(temp.path().to_path_buf(), false, 0);
+        let manager = CacheManager::new_with_defaults(temp.path().to_path_buf());
         let _ = manager.create_configured_disk_cache_manager();
 
         const KEY: &str = "test-bucket/producer-audit-full-object.bin";
@@ -34154,7 +31414,7 @@ mod store_full_object_st_size_audit_tests {
              store_full_object_as_range_witnessed's output"
         );
 
-        let handler = crate::compression::CompressionHandler::new(10, true);
+        let handler = crate::compression::CompressionHandler::new(true);
         let decoded = handler.decompress_data(&on_disk).expect(
             ".bin bytes from store_full_object_as_range_witnessed must decode as LZ4 frame(s)",
         );
@@ -34184,7 +31444,7 @@ mod invalidation_cancellation_tests {
         for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
             std::fs::create_dir_all(cache_dir.join(sub)).unwrap();
         }
-        let manager = CacheManager::new_with_defaults(cache_dir.to_path_buf(), false, 0);
+        let manager = CacheManager::new_with_defaults(cache_dir.to_path_buf());
         let _ = manager.create_configured_disk_cache_manager();
         manager
     }
@@ -34378,7 +31638,7 @@ mod head_change_cancellation_tests {
         for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
             std::fs::create_dir_all(cache_dir.join(sub)).unwrap();
         }
-        let manager = CacheManager::new_with_defaults(cache_dir.to_path_buf(), false, 0);
+        let manager = CacheManager::new_with_defaults(cache_dir.to_path_buf());
         let _ = manager.create_configured_disk_cache_manager();
         manager
     }
@@ -34600,8 +31860,6 @@ mod graduation_clears_staged_membership_tests {
         }
         let manager = CacheManager::new_with_shared_storage(
             cache_dir.to_path_buf(),
-            false,
-            0,
             10 * 1024 * 1024 * 1024,
             CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -34622,7 +31880,6 @@ mod graduation_clears_staged_membership_tests {
             1_048_576,
             false,
             std::time::Duration::from_secs(10),
-            64,
             std::time::Duration::from_secs(5),
         );
         let _ = manager.create_configured_disk_cache_manager();
@@ -34716,7 +31973,10 @@ mod graduation_clears_staged_membership_tests {
             !names_key(temp.path()),
             "PRECONDITION: before graduation no read-tier delta record names the object"
         );
-        assert!(manager.refresh_write_cache_ttl(cache_key).await.unwrap());
+        assert!(manager
+            .refresh_write_cache_ttl(cache_key, None)
+            .await
+            .unwrap());
         // An hour passes: the range leaves the admission window.
         let mut meta = read_meta(&manager, cache_key);
         for range in &mut meta.ranges {
@@ -34856,7 +32116,7 @@ mod graduation_clears_staged_membership_tests {
         );
 
         let graduated = manager
-            .refresh_write_cache_ttl(cache_key)
+            .refresh_write_cache_ttl(cache_key, None)
             .await
             .expect("graduation call should succeed");
         assert!(graduated, "the staged entry must actually graduate");
@@ -34873,7 +32133,7 @@ mod graduation_clears_staged_membership_tests {
                 "graduation must record each range as unstaged. A range left at \
                  Some(true) short-circuits the object flag in is_staged_range_parts, \
                  so every later debit site subtracts these bytes again — the \
-                 Graduation entry already debited them"
+                 graduation already debited them"
             );
         }
         assert_eq!(
@@ -34907,9 +32167,8 @@ mod graduation_clears_staged_membership_tests {
     /// (`if range.counts_as_staged { subtract_write_cache(..) }`), so asserting it tests
     /// the gate rather than a figure that is only correlated with it. It is also
     /// immune to concurrent flushes, because it is computed per call rather than
-    /// accumulated. The `Graduation` entry's own debit is applied by the consolidator
-    /// under the per-key lock, not by this accumulator, so no local reading could have
-    /// shown the two debits together anyway.
+    /// accumulated. The graduation's own debit (`debit_graduation`) goes through the same
+    /// accumulator, so a delta reading could not separate the two debits anyway.
     #[tokio::test]
     async fn a_graduated_objects_ranges_do_not_debit_write_cache_again() {
         let temp = tempfile::TempDir::new().unwrap();
@@ -34920,7 +32179,7 @@ mod graduation_clears_staged_membership_tests {
         put_write_cached(&manager, cache_key, &body).await;
         assert!(
             manager
-                .refresh_write_cache_ttl(cache_key)
+                .refresh_write_cache_ttl(cache_key, None)
                 .await
                 .expect("graduation call should succeed"),
             "fixture: the entry must graduate, or this tests the staged path instead"
@@ -34957,7 +32216,7 @@ mod graduation_clears_staged_membership_tests {
                 !range.counts_as_staged,
                 "a graduated object's range must NOT count as staged at the debit site. \
                  `debit_removed_ranges` branches on exactly this field, so a `true` here \
-                 subtracts {} bytes from write_cache_size that the Graduation entry \
+                 subtracts {} bytes from write_cache_size that the graduation \
                  already subtracted — undershoot, and since Phase F ledger-driven \
                  eviction is the only Staging_Bound enforcement, an undershooting \
                  figure reads as under bound and eviction never runs",
@@ -35000,7 +32259,7 @@ mod graduation_clears_staged_membership_tests {
         );
 
         let graduated = manager
-            .refresh_write_cache_ttl(cache_key)
+            .refresh_write_cache_ttl(cache_key, None)
             .await
             .expect("refresh_write_cache_ttl must not error on a deferred entry");
         assert!(
@@ -35043,7 +32302,7 @@ mod graduation_clears_staged_membership_tests {
         assert!(before.object_metadata.effective_last_modified().is_some());
 
         let graduated = manager
-            .refresh_write_cache_ttl(cache_key)
+            .refresh_write_cache_ttl(cache_key, None)
             .await
             .expect("refresh_write_cache_ttl must succeed");
         assert!(
@@ -35109,8 +32368,6 @@ mod staged_entries_lifecycle_tests {
         }
         let manager = CacheManager::new_with_shared_storage(
             cache_dir.to_path_buf(),
-            false,                   // ram_cache_enabled
-            0,                       // max_ram_cache_size
             10 * 1024 * 1024 * 1024, // max_cache_size
             CacheEvictionAlgorithm::TinyLFU,
             1024,                                      // compression_threshold
@@ -35131,7 +32388,6 @@ mod staged_entries_lifecycle_tests {
             1_048_576,
             false,
             std::time::Duration::from_secs(10),
-            64,
             std::time::Duration::from_secs(5),
         );
         // Must call create_configured_disk_cache_manager() before initialize() to
@@ -35211,7 +32467,7 @@ mod staged_entries_lifecycle_tests {
 
         // Graduate it (the existing single decrement site).
         let graduated = manager
-            .refresh_write_cache_ttl(cache_key)
+            .refresh_write_cache_ttl(cache_key, None)
             .await
             .expect("graduation call should succeed");
         assert!(graduated, "the staged entry must actually graduate");
@@ -35251,17 +32507,14 @@ mod total_cache_size_definition_tests {
         for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
             std::fs::create_dir_all(cache_dir.join(sub)).unwrap();
         }
-        // RAM caching ON with a real budget: `ram_cache_size` has to be a non-zero
-        // summand or this test cannot tell the two definitions apart.
-        let manager =
-            CacheManager::new_with_defaults(cache_dir.to_path_buf(), true, 64 * 1024 * 1024);
+        let manager = CacheManager::new_with_defaults(cache_dir.to_path_buf());
         let _ = manager.create_configured_disk_cache_manager();
         manager
     }
 
     /// Shown failing first: under the old definition `total_cache_size` was
-    /// `read + write_cache + ram`, so the final two assertions here fail — the total
-    /// comes back larger than the disk figure by the staged bytes plus RAM residency.
+    /// `read + write_cache + ram`, so the final assertions here failed — the total
+    /// came back larger than the disk figure by the staged bytes plus RAM residency.
     ///
     /// **Scope note added at cache-eviction-at-scale § 16.6.2's flip.** This runs on a fresh
     /// `TempDir` with no epoch document and no `mpus_in_progress/`, i.e. Phase L at `P = 0`,
@@ -35273,7 +32526,7 @@ mod total_cache_size_definition_tests {
     /// that the total is not a sum of *overlapping* gauges — is upheld rather than weakened
     /// by that arm: `total_size` and `P` are **disjoint** on-disk populations (`ranges/` and
     /// `mpus_in_progress/`), so summing them makes the total a more faithful statement of
-    /// volume occupancy, where `ram_cache_size` was a copy of bytes already counted.
+    /// volume occupancy.
     #[tokio::test(flavor = "multi_thread")]
     async fn total_cache_size_is_the_on_disk_figure_not_a_sum_of_overlapping_gauges() {
         let temp = tempfile::TempDir::new().unwrap();
@@ -35290,35 +32543,13 @@ mod total_cache_size_definition_tests {
             .await
             .unwrap();
 
-        // Make the RAM tier non-empty. These bytes are a promoted copy of bytes already
-        // counted on disk, so they must not be added to the total.
-        assert!(
-            manager.promote_range_to_ram_cache_frame(
-                "test-bucket/ram-resident.bin",
-                (0, 4095),
-                vec![7u8; 4096],
-                crate::compression::CompressionAlgorithm::Lz4,
-                "\"etag\"".to_string(),
-                "Wed, 26 Aug 2026 00:00:00 GMT".to_string(),
-                1u64 << 40,
-            ),
-            "fixture: the RAM promotion must be accepted, or ram_cache_size stays 0 \
-             and this test cannot distinguish the two definitions"
-        );
-
         let stats = manager.get_cache_size_stats().await.unwrap();
 
-        // Fixture preconditions. `ram_cache_size` must be non-zero or this test cannot
-        // tell the current definition from the retired three-way sum.
         let sizes = stats
             .sizes
             .expect("get_cache_size_stats must always populate CacheSizes");
 
         assert_eq!(sizes.write_cache_size, STAGED_BYTES);
-        assert!(
-            stats.ram_cache_size > 0,
-            "fixture: ram_cache_size must be non-zero, got 0"
-        );
 
         // `read_cache_size` is the NON-staged remainder, not the whole-cache total.
         assert_eq!(
@@ -35339,17 +32570,6 @@ mod total_cache_size_definition_tests {
             sizes.total_cache_size,
             sizes.read_cache_size + sizes.write_cache_size,
             "total_cache_size must equal read_cache_size + write_cache_size exactly"
-        );
-
-        // And explicitly NOT the retired definition, which added the per-instance RAM
-        // figure to two fleet-wide ones. Stated separately so a change that reinstates
-        // it fails with a message naming the reason rather than an opaque mismatch.
-        let retired_three_way_sum =
-            sizes.read_cache_size + sizes.write_cache_size + stats.ram_cache_size;
-        assert_ne!(
-            sizes.total_cache_size, retired_three_way_sum,
-            "total_cache_size must not include ram_cache_size: it counts copies of bytes \
-             already on disk, and it is per-instance where the other two are fleet-wide"
         );
     }
 
@@ -35988,58 +33208,6 @@ mod total_cache_size_definition_tests {
         );
     }
 
-    /// The per-instance summand is what made three proxies disagree about one shared
-    /// cache. Two managers over the same seeded disk figure, differing only in RAM
-    /// residency, must now report the same total.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn instances_differing_only_in_ram_residency_report_the_same_total() {
-        let temp_a = tempfile::TempDir::new().unwrap();
-        let temp_b = tempfile::TempDir::new().unwrap();
-        let manager_a = setup(temp_a.path());
-        let manager_b = setup(temp_b.path());
-
-        for manager in [&manager_a, &manager_b] {
-            let consolidator = manager.get_journal_consolidator().await.unwrap();
-            let mut state = consolidator.load_size_state().await.unwrap();
-            state.total_size = DISK_BYTES;
-            state.write_cache_size = STAGED_BYTES;
-            consolidator
-                .seed_size_state_for_tests(&state)
-                .await
-                .unwrap();
-        }
-
-        // Only B holds a RAM-resident range — the .34.221 vs .34.83 difference.
-        assert!(manager_b.promote_range_to_ram_cache_frame(
-            "test-bucket/ram-resident.bin",
-            (0, 4095),
-            vec![7u8; 4096],
-            crate::compression::CompressionAlgorithm::Lz4,
-            "\"etag\"".to_string(),
-            "Wed, 26 Aug 2026 00:00:00 GMT".to_string(),
-            1u64 << 40,
-        ));
-
-        let stats_a = manager_a.get_cache_size_stats().await.unwrap();
-        let stats_b = manager_b.get_cache_size_stats().await.unwrap();
-
-        assert_eq!(
-            stats_a.ram_cache_size, 0,
-            "fixture: instance A must hold no RAM ranges"
-        );
-        assert!(
-            stats_b.ram_cache_size > 0,
-            "fixture: instance B must hold a RAM range, or the two instances do not \
-             actually differ and this test proves nothing"
-        );
-        assert_eq!(
-            stats_a.sizes.unwrap().total_cache_size,
-            stats_b.sizes.unwrap().total_cache_size,
-            "two instances sharing a cache must agree on its size regardless of \
-             per-instance RAM residency"
-        );
-    }
-
     /// Design test 11: the reporting arithmetic, with the fleet's own figures.
     ///
     /// The design calls this "the most direct possible regression guard" and specifies
@@ -36150,7 +33318,7 @@ mod eviction_phantom_debit_tests {
         for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
             std::fs::create_dir_all(cache_dir.join(sub)).unwrap();
         }
-        let manager = CacheManager::new_with_defaults(cache_dir.to_path_buf(), false, 0);
+        let manager = CacheManager::new_with_defaults(cache_dir.to_path_buf());
         let _ = manager.create_configured_disk_cache_manager();
         manager
     }
@@ -36471,7 +33639,6 @@ mod eviction_phantom_debit_tests {
             let disk_cache = crate::disk_cache::DiskCacheManager::new(
                 manager.cache_dir.clone(),
                 true,
-                4096,
                 false,
                 1_048_576,
             );
@@ -36682,7 +33849,7 @@ mod eviction_executor_tests {
         for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
             std::fs::create_dir_all(cache_dir.join(sub)).unwrap();
         }
-        let manager = CacheManager::new_with_defaults(cache_dir.to_path_buf(), false, 0);
+        let manager = CacheManager::new_with_defaults(cache_dir.to_path_buf());
         let _ = manager.create_configured_disk_cache_manager();
         manager
     }
@@ -38359,7 +35526,7 @@ mod eviction_byte_target_red_tests {
         for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
             std::fs::create_dir_all(cache_dir.join(sub)).unwrap();
         }
-        let manager = CacheManager::new_with_defaults(cache_dir.to_path_buf(), false, 0);
+        let manager = CacheManager::new_with_defaults(cache_dir.to_path_buf());
         let _ = manager.create_configured_disk_cache_manager();
         manager
     }
@@ -40757,7 +37924,7 @@ mod tail_selection_outcome_tests {
         for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
             std::fs::create_dir_all(cache_dir.join(sub)).unwrap();
         }
-        let mut manager = CacheManager::new_with_defaults(cache_dir.to_path_buf(), false, 0);
+        let mut manager = CacheManager::new_with_defaults(cache_dir.to_path_buf());
         let _ = manager.create_configured_disk_cache_manager();
         manager.set_tail_config_for_tests(cap, 4096);
         // No lazy rebuild by default here (a shard cap of 0), so the older tests below read one
@@ -40789,7 +37956,6 @@ mod tail_selection_outcome_tests {
     }
 
     /// Seed a real `.meta` plus its `.bin`, and return the record a partition would carry for it.
-    #[allow(clippy::too_many_arguments)]
     fn seed_object(
         manager: &CacheManager,
         cache_dir: &std::path::Path,
@@ -41611,7 +38777,7 @@ mod tail_selection_outcome_tests {
             .into_iter()
             .find(|(k, _)| *k == key)
             .expect("fixture: the expired staged range is selected");
-        let graduated = manager.refresh_write_cache_ttl(&key).await.unwrap();
+        let graduated = manager.refresh_write_cache_ttl(&key, None).await.unwrap();
         let after: NewCacheMetadata =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(
@@ -42460,8 +39626,6 @@ mod graduation_is_a_locked_transaction_tests {
         }
         let manager = CacheManager::new_with_shared_storage(
             cache_dir.to_path_buf(),
-            false,
-            0,
             10 * 1024 * 1024 * 1024,
             CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -42482,7 +39646,6 @@ mod graduation_is_a_locked_transaction_tests {
             1_048_576,
             false,
             std::time::Duration::from_secs(10),
-            64,
             std::time::Duration::from_secs(5),
         );
         let _ = manager.create_configured_disk_cache_manager();
@@ -42574,7 +39737,7 @@ mod graduation_is_a_locked_transaction_tests {
 
         // --- Writer 2 (graduation) runs inside writer 1's window. ---------------------
         let graduated = manager
-            .refresh_write_cache_ttl(cache_key)
+            .refresh_write_cache_ttl(cache_key, None)
             .await
             .expect("graduation must not error merely because a peer holds the lock");
 
@@ -42666,7 +39829,7 @@ mod graduation_is_a_locked_transaction_tests {
             .await
             .expect("fixture: the peer must be able to take the key's metadata slot lock");
         let graduated = manager
-            .refresh_write_cache_ttl(cache_key)
+            .refresh_write_cache_ttl(cache_key, None)
             .await
             .expect("a contended graduation must not error");
         drop(peer_lock);
@@ -42688,7 +39851,7 @@ mod graduation_is_a_locked_transaction_tests {
         // here or the ratio against graduations_total is uninterpretable.
         assert!(
             manager
-                .refresh_write_cache_ttl(cache_key)
+                .refresh_write_cache_ttl(cache_key, None)
                 .await
                 .expect("the uncontended graduation should succeed"),
             "fixture: the second attempt must graduate, so the third has an \
@@ -42697,7 +39860,7 @@ mod graduation_is_a_locked_transaction_tests {
         let before_already_graduated = graduation_lock_unavailable_total();
         assert!(
             !manager
-                .refresh_write_cache_ttl(cache_key)
+                .refresh_write_cache_ttl(cache_key, None)
                 .await
                 .expect("a repeat graduation must not error"),
             "fixture: a second graduation of the same key must report no transition"
@@ -42763,9 +39926,18 @@ mod graduation_is_a_locked_transaction_tests {
         );
 
         // Three attempts. Only the first can transition.
-        let first = manager.refresh_write_cache_ttl(cache_key).await.unwrap();
-        let second = manager.refresh_write_cache_ttl(cache_key).await.unwrap();
-        let third = manager.refresh_write_cache_ttl(cache_key).await.unwrap();
+        let first = manager
+            .refresh_write_cache_ttl(cache_key, None)
+            .await
+            .unwrap();
+        let second = manager
+            .refresh_write_cache_ttl(cache_key, None)
+            .await
+            .unwrap();
+        let third = manager
+            .refresh_write_cache_ttl(cache_key, None)
+            .await
+            .unwrap();
         assert!(first, "the first graduation must transition");
         assert!(
             !second && !third,
@@ -42822,7 +39994,7 @@ mod graduation_is_a_locked_transaction_tests {
 
         assert!(
             manager
-                .refresh_write_cache_ttl(cache_key)
+                .refresh_write_cache_ttl(cache_key, None)
                 .await
                 .expect("first graduation should succeed"),
             "fixture: the first graduation must actually transition the entry"
@@ -42833,7 +40005,7 @@ mod graduation_is_a_locked_transaction_tests {
 
         assert!(
             !manager
-                .refresh_write_cache_ttl(cache_key)
+                .refresh_write_cache_ttl(cache_key, None)
                 .await
                 .expect("second graduation should not error"),
             "a second graduation must report no transition"
@@ -42869,7 +40041,7 @@ mod graduation_is_a_locked_transaction_tests {
         std::fs::create_dir(&fixed_tmp).expect("fixture: must be able to block the fixed path");
 
         manager
-            .refresh_write_cache_ttl(cache_key)
+            .refresh_write_cache_ttl(cache_key, None)
             .await
             .expect("the metadata write must not go through the fleet-wide fixed temp path");
 
@@ -42952,8 +40124,6 @@ mod metadata_lock_discipline_tests {
         }
         let manager = CacheManager::new_with_shared_storage(
             cache_dir.to_path_buf(),
-            false,
-            0,
             10 * 1024 * 1024 * 1024,
             CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -42974,7 +40144,6 @@ mod metadata_lock_discipline_tests {
             1_048_576,
             false,
             std::time::Duration::from_secs(10),
-            64,
             std::time::Duration::from_secs(5),
         );
         let _ = manager.create_configured_disk_cache_manager();
@@ -43211,8 +40380,6 @@ mod metadata_lock_discipline_tests {
         }
         let manager = CacheManager::new_with_shared_storage(
             cache_dir.to_path_buf(),
-            false,
-            0,
             10 * 1024 * 1024 * 1024,
             CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -43233,7 +40400,6 @@ mod metadata_lock_discipline_tests {
             1_048_576,
             false,
             std::time::Duration::from_secs(10),
-            64,
             std::time::Duration::from_secs(5),
         );
         let _ = manager.create_configured_disk_cache_manager();
@@ -44087,7 +41253,7 @@ mod staged_range_budget_admission_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_first_ever_put_opens_its_sink_without_waiting_for_the_budget_derivation() {
         let temp = TempDir::new().unwrap();
-        let manager = CacheManager::new(temp.path().to_path_buf(), false, 0, 1024 * 1024, false);
+        let manager = CacheManager::new(temp.path().to_path_buf(), 1024 * 1024, false);
         super::BUDGET_DERIVATION_STALL
             .lock()
             .unwrap()
@@ -44191,7 +41357,7 @@ mod staged_range_budget_admission_tests {
     async fn a_put_in_a_cold_budget_window_opens_its_sink_within_the_rederive_bound() {
         let temp = TempDir::new().unwrap();
         let dir = temp.path().to_path_buf();
-        let manager = CacheManager::new(dir.clone(), false, 0, 1024 * 1024, false);
+        let manager = CacheManager::new(dir.clone(), 1024 * 1024, false);
         seed_staged_range_count(&dir, "scn3b", "0e", 1);
         crate::staged_fold::invalidate_budget_snapshot_for_tests(&dir);
         assert_eq!(
@@ -44263,7 +41429,7 @@ mod staged_range_budget_admission_tests {
     #[tokio::test]
     async fn the_budget_declines_write_through_caching_and_not_the_upload() {
         let temp = TempDir::new().unwrap();
-        let manager = CacheManager::new(temp.path().to_path_buf(), false, 0, 1024 * 1024, false);
+        let manager = CacheManager::new(temp.path().to_path_buf(), 1024 * 1024, false);
         let key = "bucket/budget-probe.bin";
 
         // ---- Positive control. Without it, every assertion below would pass against a
@@ -44381,8 +41547,6 @@ mod write_cache_count_eviction_tests {
         }
         let m = CacheManager::new_with_shared_storage(
             cache_dir.to_path_buf(),
-            false,
-            0,
             max_cache_size,
             CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -44403,7 +41567,6 @@ mod write_cache_count_eviction_tests {
             1_048_576,
             false,
             Duration::from_secs(10),
-            64,
             Duration::from_secs(5),
         );
         let _ = m.create_configured_disk_cache_manager();
@@ -44871,8 +42034,6 @@ mod p4_full_object_publication_guard_tests {
         }
         let mut manager = CacheManager::new_with_shared_storage(
             cache_dir.to_path_buf(),
-            false,
-            0,
             10 * 1024 * 1024 * 1024,
             CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -44893,7 +42054,6 @@ mod p4_full_object_publication_guard_tests {
             1_048_576,
             false,
             std::time::Duration::from_secs(10),
-            64,
             std::time::Duration::from_secs(5),
         );
         manager.set_disk_safety_free_space_floor(floor_bytes);
@@ -44980,7 +42140,6 @@ mod p4_full_object_publication_guard_tests {
         let mut seeder = crate::disk_cache::DiskCacheManager::new(
             temp.path().to_path_buf(),
             true,
-            1024,
             false,
             1_048_576,
         );
@@ -45128,8 +42287,6 @@ pub(crate) mod zero_length_arm_orphan_tests {
         }
         let manager = CacheManager::new_with_shared_storage(
             cache_dir.to_path_buf(),
-            false,
-            0,
             10 * 1024 * 1024 * 1024,
             CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -45150,7 +42307,6 @@ pub(crate) mod zero_length_arm_orphan_tests {
             1_048_576,
             false,
             std::time::Duration::from_secs(10),
-            64,
             std::time::Duration::from_secs(5),
         );
         let _ = manager.create_configured_disk_cache_manager();
@@ -45311,8 +42467,8 @@ pub(crate) mod zero_length_arm_orphan_tests {
             serve_permitted = overlap.is_serveable_unvalidated();
             if serve_permitted {
                 if let Some(range) = overlap.cached_ranges.first() {
-                    if let Ok((data, _)) = manager
-                        .load_range_data_with_cache(cache_key, range, &range_handler)
+                    if let Ok(data) = manager
+                        .load_range_data(cache_key, range, &range_handler)
                         .await
                     {
                         served_matches_v1 = data == body;
@@ -45591,8 +42747,8 @@ mod head_change_range_orphan_tests {
         let mut served_bytes: Option<usize> = None;
         if complete {
             if let Some(range) = overlap.cached_ranges.first() {
-                if let Ok((data, _)) = manager
-                    .load_range_data_with_cache(cache_key, range, &range_handler)
+                if let Ok(data) = manager
+                    .load_range_data(cache_key, range, &range_handler)
                     .await
                 {
                     served_matches_v1 = data == v1_body;
@@ -45721,8 +42877,8 @@ mod head_change_range_orphan_tests {
         let mut served_v1 = false;
         if complete {
             if let Some(range) = overlap.cached_ranges.first() {
-                if let Ok((data, _)) = manager
-                    .load_range_data_with_cache(cache_key, range, &range_handler)
+                if let Ok(data) = manager
+                    .load_range_data(cache_key, range, &range_handler)
                     .await
                 {
                     served_v1 = data == v1;
@@ -46436,13 +43592,7 @@ mod no_validator_no_fresh_serve_tests {
     /// bare `DiskCacheManager` over the same `cache_dir` is the production read — the same
     /// construction `CacheManager::lookup_part` uses for its own range lookup.
     fn disk_for(manager: &CacheManager) -> crate::disk_cache::DiskCacheManager {
-        crate::disk_cache::DiskCacheManager::new(
-            manager.cache_dir.clone(),
-            true,
-            1024,
-            false,
-            1_048_576,
-        )
+        crate::disk_cache::DiskCacheManager::new(manager.cache_dir.clone(), true, false, 1_048_576)
     }
 
     /// Write the re-adopted document shape an earlier release left on disk.
@@ -46718,8 +43868,6 @@ mod range_key_grammar_retirement_tests {
         }
         let manager = CacheManager::new_with_shared_storage(
             cache_dir.to_path_buf(),
-            false,
-            0,
             10 * 1024 * 1024 * 1024,
             CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -46740,7 +43888,6 @@ mod range_key_grammar_retirement_tests {
             1_048_576,
             false,
             std::time::Duration::from_secs(10),
-            64,
             std::time::Duration::from_secs(5),
         );
         let _ = manager.create_configured_disk_cache_manager();
@@ -47002,7 +44149,7 @@ mod r3_9_whole_object_precedence_tests {
         for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
             std::fs::create_dir_all(cache_dir.join(sub)).unwrap();
         }
-        let mut cm = CacheManager::new_with_defaults(cache_dir.to_path_buf(), false, 0);
+        let mut cm = CacheManager::new_with_defaults(cache_dir.to_path_buf());
         let _ = cm.create_configured_disk_cache_manager();
         cm.set_tail_config_for_tests(4096, 4096);
         cm
@@ -47542,8 +44689,6 @@ mod general_eviction_dirty_shard_tests {
         }
         let m = CacheManager::new_with_shared_storage(
             cache_dir.to_path_buf(),
-            false,
-            0,
             10 * 1024 * 1024 * 1024,
             CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -47564,7 +44709,6 @@ mod general_eviction_dirty_shard_tests {
             1_048_576,
             false,
             Duration::from_secs(10),
-            64,
             Duration::from_secs(5),
         );
         let _ = m.create_configured_disk_cache_manager();
@@ -47792,99 +44936,6 @@ mod general_eviction_dirty_shard_tests {
         );
     }
 }
-/// `cache.ram_cache_eligibility_skips_total` counts a RAM admission declined for
-/// `ram_cache_eligible: false`, and only that.
-///
-/// Per-instance (a `CacheManager` field, not a module static), so parallel tests in this binary
-/// cannot move it and an exact delta is safe. Driven through the tiered range load, the path
-/// the proxy uses to promote a disk hit.
-///
-/// # RED SIDE
-///
-/// With the `self.record_ram_eligibility_skip()` line in `load_range_data_tiered` deleted, the
-/// closed-gate assertion fails with `left: 0, right: 1`.
-#[cfg(test)]
-mod ram_eligibility_skip_counter_tests {
-    use super::*;
-    async fn load_one_extent(manager: &Arc<CacheManager>, key: &str) {
-        let disk = Arc::new(tokio::sync::RwLock::new(
-            manager.create_configured_disk_cache_manager(),
-        ));
-        disk.write().await.initialize().await.unwrap();
-        let handler = crate::range_handler::RangeHandler::new(manager.clone(), disk.clone());
-        let body = vec![7u8; 64];
-        manager
-            .create_configured_disk_cache_manager()
-            .store_range_witnessed(
-                key,
-                0,
-                63,
-                &body,
-                crate::cache_types::ObjectMetadata {
-                    etag: "\"e\"".to_string(),
-                    last_modified: "Tue, 23 Sep 2026 00:00:00 GMT".to_string(),
-                    content_length: 64,
-                    content_type: Some("application/octet-stream".to_string()),
-                    ..Default::default()
-                },
-                Duration::from_secs(3600),
-                false,
-            )
-            .await
-            .expect("fixture: seed the extent on disk");
-        let range = Range {
-            start: 0,
-            end: 63,
-            data: Vec::new(),
-            etag: "\"e\"".to_string(),
-            last_modified: "Tue, 23 Sep 2026 00:00:00 GMT".to_string(),
-            compression_algorithm: crate::compression::CompressionAlgorithm::None,
-        };
-        manager
-            .load_range_data_with_cache(key, &range, &handler)
-            .await
-            .expect("fixture: tiered load of the seeded extent");
-    }
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_closed_eligibility_gate_is_counted_and_an_open_one_is_not() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        std::fs::write(
-            tmp.path().join("cache_rules.json"),
-            r#"{"rules": [{"pattern": "test-bucket/closed/**", "ram_cache_eligible": false}]}"#,
-        )
-        .unwrap();
-        let manager = Arc::new(CacheManager::new_with_defaults(
-            tmp.path().to_path_buf(),
-            true,
-            16 * 1024 * 1024,
-        ));
-        let _ = manager.create_configured_disk_cache_manager();
-        manager.initialize().await.expect("fixture: initialize");
-        let closed = "test-bucket/closed/object";
-        let open = "test-bucket/open/object";
-        assert!(
-            !manager.resolve_settings(closed).await.ram_cache_eligible,
-            "PRECONDITION MISSING: the rule did not close the gate for {closed}"
-        );
-        assert!(
-            manager.resolve_settings(open).await.ram_cache_eligible,
-            "PRECONDITION MISSING: the gate is closed for {open} too, so the control proves nothing"
-        );
-        assert_eq!(manager.ram_eligibility_skips_total(), 0);
-        load_one_extent(&manager, open).await;
-        assert_eq!(
-            manager.ram_eligibility_skips_total(),
-            0,
-            "an admission through an OPEN gate must not count as an eligibility skip"
-        );
-        load_one_extent(&manager, closed).await;
-        assert_eq!(
-            manager.ram_eligibility_skips_total(),
-            1,
-            "a RAM admission declined for ram_cache_eligible=false must be counted"
-        );
-    }
-}
 #[cfg(test)]
 mod staged_range_budget_warn_tests {
     #[test]
@@ -47928,13 +44979,7 @@ mod locked_delete_concurrency_tests {
     const DWELL: Duration = Duration::from_millis(150);
 
     fn disk(cache_dir: &std::path::Path) -> crate::disk_cache::DiskCacheManager {
-        crate::disk_cache::DiskCacheManager::new(
-            cache_dir.to_path_buf(),
-            true,
-            4096,
-            false,
-            1_048_576,
-        )
+        crate::disk_cache::DiskCacheManager::new(cache_dir.to_path_buf(), true, false, 1_048_576)
     }
 
     /// `LEAF_CONCURRENCY_LIMIT` cache keys that take distinct metadata slots, so no pair of them
@@ -48081,8 +45126,6 @@ mod eviction_delete_identity_tests {
         }
         let manager = CacheManager::new_with_shared_storage(
             cache_dir.to_path_buf(),
-            false,
-            0,
             10 * 1024 * 1024 * 1024,
             CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -48103,7 +45146,6 @@ mod eviction_delete_identity_tests {
             1_048_576,
             false,
             std::time::Duration::from_secs(10),
-            64,
             std::time::Duration::from_secs(5),
         );
         let _ = manager.create_configured_disk_cache_manager();
@@ -48115,13 +45157,7 @@ mod eviction_delete_identity_tests {
     }
 
     fn disk(cache_dir: &std::path::Path) -> crate::disk_cache::DiskCacheManager {
-        crate::disk_cache::DiskCacheManager::new(
-            cache_dir.to_path_buf(),
-            true,
-            4096,
-            false,
-            1_048_576,
-        )
+        crate::disk_cache::DiskCacheManager::new(cache_dir.to_path_buf(), true, false, 1_048_576)
     }
 
     /// Publish one version of `KEY`: a one-range `.meta` plus its `.bin` filled with `fill`, at
@@ -48887,8 +45923,6 @@ mod projected_size_reread_tests {
         }
         let m = CacheManager::new_with_shared_storage(
             cache_dir.to_path_buf(),
-            false,
-            0,
             MAX,
             CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -48909,7 +45943,6 @@ mod projected_size_reread_tests {
             1_048_576,
             false,
             Duration::from_secs(10),
-            64,
             Duration::from_secs(5),
         );
         let _ = m.create_configured_disk_cache_manager();
@@ -49559,12 +46592,11 @@ mod invalidation_cached_objects_count_tests {
     }
 
     /// The buffered reader's lookup-to-read gap: an extent marked `unservable`
-    /// after `find_cached_ranges` chose it is still loaded by `load_range_data_with_cache`,
+    /// after `find_cached_ranges` chose it is still loaded by `load_range_data`,
     /// the disk read behind `serve_range_from_cache_buffered` and the merge path.
     ///
-    /// Both disk loaders (`RangeHandler::load_range_data_from_new_storage` and the RAM
-    /// promotion's `load_range_frame_from_new_storage`) resolve the spec through
-    /// `resolve_extent_spec_for_read`, which refuses a marked extent.
+    /// The disk loader (`RangeHandler::load_range_data_from_new_storage`) resolves the spec
+    /// through `resolve_extent_spec_for_read`, which refuses a marked extent.
     #[tokio::test]
     async fn an_extent_marked_unservable_after_the_lookup_is_not_loaded() {
         use crate::range_handler::RangeHandler;
@@ -49605,14 +46637,12 @@ mod invalidation_cached_objects_count_tests {
         }
         std::fs::write(&meta_path, serde_json::to_string(&meta).unwrap()).unwrap();
 
-        let loaded = manager
-            .load_range_data_with_cache(KEY, &range, &range_handler)
-            .await;
+        let loaded = manager.load_range_data(KEY, &range, &range_handler).await;
         assert!(
             loaded.is_err(),
             "SERVED AN UNSERVABLE EXTENT: the buffered read loaded {} bytes from an extent \
              marked unservable after the lookup",
-            loaded.map(|(d, _)| d.len()).unwrap_or(0)
+            loaded.map(|d| d.len()).unwrap_or(0)
         );
     }
 }
@@ -49637,11 +46667,7 @@ mod put_usage_narrowed_read_tests {
         for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
             std::fs::create_dir_all(cache_dir.join(sub)).unwrap();
         }
-        let manager = Arc::new(CacheManager::new_with_defaults(
-            cache_dir.to_path_buf(),
-            false,
-            0,
-        ));
+        let manager = Arc::new(CacheManager::new_with_defaults(cache_dir.to_path_buf()));
         let _ = manager.create_configured_disk_cache_manager();
         manager
     }
@@ -50567,23 +47593,20 @@ mod fill_reorder_tests {
     }
 }
 
-/// A write-stamp retry runs the same post-hold fill-visibility and RAM clear as a
-/// first-try stamp, so a fill that recorded inside its own publish hold, after the retry's
+/// A write-stamp retry runs the same post-hold fill-visibility clear as a first-try stamp, so a fill that recorded inside its own publish hold, after the retry's
 /// unconditional clears, is not served on this proxy once the retry lands.
 #[cfg(test)]
 mod stamp_retry_clear_tests {
     use super::zero_length_arm_orphan_tests::{incompressible_body, object_metadata, BODY_LEN};
     use super::*;
 
-    /// `zero_length_arm_orphan_tests::setup`, with the RAM tier on.
-    async fn setup_with_ram(cache_dir: &std::path::Path) -> Arc<CacheManager> {
+    /// `zero_length_arm_orphan_tests::setup`, initialized.
+    async fn setup_initialized(cache_dir: &std::path::Path) -> Arc<CacheManager> {
         for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
             std::fs::create_dir_all(cache_dir.join(sub)).unwrap();
         }
         let manager = CacheManager::new_with_shared_storage(
             cache_dir.to_path_buf(),
-            true,
-            64 * 1024 * 1024,
             10 * 1024 * 1024 * 1024,
             CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -50604,7 +47627,6 @@ mod stamp_retry_clear_tests {
             1_048_576,
             false,
             std::time::Duration::from_secs(10),
-            64,
             std::time::Duration::from_secs(5),
         );
         let _ = manager.create_configured_disk_cache_manager();
@@ -50615,61 +47637,8 @@ mod stamp_retry_clear_tests {
         Arc::new(manager)
     }
 
-    /// A witnessed full-object GET fill (the only form production runs) of an object whose key
-    /// ends in `:range:0:9` must not leave a RAM entry that answers object `b/k`'s range 0-9.
-    /// The body is a valid LZ4 frame, so the RAM lookup's decode succeeds and only the store
-    /// decides the verdict.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_witnessed_full_object_fill_never_answers_another_objects_range() {
-        use std::io::Write;
-        let dir = tempfile::TempDir::new().unwrap();
-        let manager = setup_with_ram(dir.path()).await;
-        let sibling = "test-bucket/k:range:0:9";
-        let mut encoder = lz4_flex::frame::FrameEncoder::new(Vec::new());
-        encoder.write_all(b"0123456789").unwrap();
-        let body = encoder.finish().unwrap();
-        let witness = manager.capture_fill_witness(sibling).await;
-        manager
-            .store_response_with_headers_witnessed(
-                sibling,
-                &body,
-                HashMap::new(),
-                CacheMetadata {
-                    etag: "\"sibling-etag\"".to_string(),
-                    last_modified: "Tue, 23 Sep 2026 00:00:00 GMT".to_string(),
-                    content_length: body.len() as u64,
-                    part_number: None,
-                    cache_control: None,
-                    access_count: 0,
-                    last_accessed: SystemTime::now(),
-                },
-                witness,
-            )
-            .await
-            .expect("the sibling's witnessed full-object store");
-        let hit =
-            manager.get_range_from_ram_cache_hit("test-bucket/k", 0, 9, Duration::from_secs(3600));
-        assert!(
-            hit.is_none(),
-            "SA3-ADJ: OBJECT test-bucket/k's RANGE 0-9 WAS ANSWERED FROM RAM BY THE WITNESSED \
-             WHOLE-OBJECT FILL OF test-bucket/k:range:0:9: etag={:?}, bytes={:?}",
-            hit.as_ref().map(|h| h.etag.clone()),
-            hit.as_ref().map(|h| h.data.clone())
-        );
-    }
-
-    /// Whether the RAM tier holds the range entry `[0, len - 1]` of `key`.
-    async fn ram_range_present(manager: &CacheManager, key: &str, len: u64) -> bool {
-        match &manager.ram_cache {
-            Some(ram) => ram
-                .get(&CacheManager::generate_ram_range_key(key, 0, len - 1))
-                .await
-                .is_some(),
-            None => false,
-        }
-    }
     /// What a streamed full-object fill leaves on this proxy when it publishes: a committed
-    /// `.bin`, a fill-visibility entry recorded inside its publish hold, and a RAM copy.
+    /// `.bin` and a fill-visibility entry recorded inside its publish hold.
     async fn publish_fill(
         manager: &CacheManager,
         cache_dir: &std::path::Path,
@@ -50696,24 +47665,12 @@ mod stamp_retry_clear_tests {
         manager
             .fill_visibility_tracker
             .record(tracked, vec![stamp], marker);
-        assert!(
-            manager.promote_range_to_ram_cache_frame(
-                key,
-                (0, body.len() as u64 - 1),
-                body.to_vec(),
-                crate::compression::CompressionAlgorithm::None,
-                "\"v1\"".to_string(),
-                String::new(),
-                body.len() as u64,
-            ),
-            "fixture: the fill's RAM range entry must be admitted"
-        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_retried_stamp_clears_a_fill_recorded_inside_its_publish_hold() {
         let dir = tempfile::TempDir::new().unwrap();
-        let manager = setup_with_ram(dir.path()).await;
+        let manager = setup_initialized(dir.path()).await;
         let key = "test-bucket/case22-retry-clears-fill";
         let v1 = incompressible_body(11);
         // DELETE acknowledged; its response-path stamp gives up on the slot lock.
@@ -50738,7 +47695,6 @@ mod stamp_retry_clear_tests {
             .ok()
             .flatten()
             .is_some();
-        let ram_before = ram_range_present(&manager, key, BODY_LEN as u64).await;
         hold.resume.notify_one();
         let stamped = tokio::time::timeout(Duration::from_secs(30), retry.stamped.notified())
             .await
@@ -50749,7 +47705,6 @@ mod stamp_retry_clear_tests {
             .ok()
             .flatten()
             .is_some();
-        let ram_after = ram_range_present(&manager, key, BODY_LEN as u64).await;
         assert!(
             first.is_err(),
             "fixture: the DELETE's first stamp must fail"
@@ -50760,18 +47715,15 @@ mod stamp_retry_clear_tests {
              {hold_reached})"
         );
         assert!(
-            tracked_before && ram_before,
-            "fixture: the fill is visible on this proxy before the retry's hold (tracker: \
-             {tracked_before}, RAM: {ram_before})"
+            tracked_before,
+            "fixture: the fill is visible on this proxy before the retry's hold"
         );
         assert!(stamped, "the background stamp retry must land");
         assert!(
-            !tracked_after && !ram_after,
+            !tracked_after,
             "after DELETE was acknowledged with its stamp failed and the retry landed, a GET on \
-             this proxy is served the older fill (via the fill-visibility tracker: {}, from RAM: \
-             {}): the retried stamp did not clear what the fill recorded inside its publish hold",
-            tracked_after,
-            ram_after
+             this proxy is served the older fill through the fill-visibility tracker: the \
+             retried stamp did not clear what the fill recorded inside its publish hold"
         );
     }
 
@@ -50779,7 +47731,7 @@ mod stamp_retry_clear_tests {
     #[tokio::test]
     async fn failed_stamps_of_one_key_share_one_retry_and_the_cap_refuses() {
         let dir = tempfile::TempDir::new().unwrap();
-        let manager = setup_with_ram(dir.path()).await;
+        let manager = setup_initialized(dir.path()).await;
         let key = "test-bucket/case22-retry-dedup";
         // Enough forced failures that the retry is still failing while the writes arrive.
         crate::metadata_lock_manager::forced_retry_exhaustion::arm(key, 3);
@@ -51937,105 +48889,6 @@ mod stamp_backlog_tests {
         manager
     }
 
-    /// How long proxy B's RAM tier serves a range hit before re-checking the cache volume in the
-    /// failover test (`cache.ram_cache_verification_interval`). Long enough that A's
-    /// stamp lands inside it.
-    const RAM_VERIFY: Duration = Duration::from_secs(15);
-
-    /// `setup` with the RAM tier on (64 MiB) and its verification interval set.
-    async fn setup_ram(cache_dir: &Path, verify: Duration) -> CacheManager {
-        for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
-            std::fs::create_dir_all(cache_dir.join(sub)).unwrap();
-        }
-        let mut manager = CacheManager::new_with_shared_storage(
-            cache_dir.to_path_buf(),
-            true,
-            64 * 1024 * 1024,
-            10 * 1024 * 1024 * 1024,
-            CacheEvictionAlgorithm::TinyLFU,
-            1024,
-            true,
-            std::time::Duration::from_secs(315_360_000),
-            std::time::Duration::from_secs(3600),
-            std::time::Duration::from_secs(3600),
-            false,
-            crate::config::SharedStorageConfig::default(),
-            10.0,
-            true,
-            std::time::Duration::from_secs(86400),
-            crate::config::MetadataCacheConfig::default(),
-            95,
-            80,
-            true,
-            std::time::Duration::from_secs(60),
-            1_048_576,
-            false,
-            std::time::Duration::from_secs(10),
-            64,
-            std::time::Duration::from_secs(5),
-        );
-        manager.set_ram_cache_verification_interval(verify);
-        let _ = manager.create_configured_disk_cache_manager();
-        manager
-            .initialize()
-            .await
-            .expect("fixture: initialize() must wire the hybrid metadata writer");
-        manager
-    }
-
-    async fn with_log_ram(cache_dir: &Path, log_dir: &Path, verify: Duration) -> Arc<CacheManager> {
-        let manager = Arc::new(setup_ram(cache_dir, verify).await);
-        manager.open_stamp_backlog(log_dir);
-        manager.start_stamp_backlog_retries();
-        manager
-    }
-
-    /// The bytes a whole-object GET would be served from the RAM tier: the range hit and its
-    /// verification against the cache volume, as `http_proxy`'s range path takes them.
-    async fn served_from_ram(manager: &Arc<CacheManager>, key: &str) -> Option<Vec<u8>> {
-        let hit = manager.get_range_from_ram_cache_hit(key, 0, BODY_LEN as u64 - 1, LONG_TTL)?;
-        let cm = Arc::clone(manager);
-        let verified = manager
-            .ram_verify(key, &hit, |k| async move {
-                cm.get_metadata_etag_for_ram_verify(&k).await
-            })
-            .await;
-        verified.then(|| hit.data.to_vec())
-    }
-
-    /// A GET's disk hit on every stored range of `key`, which promotes each to the RAM tier.
-    async fn promote_to_ram(manager: &Arc<CacheManager>, key: &str) -> bool {
-        let Ok(text) = std::fs::read_to_string(manager.get_new_metadata_file_path(key)) else {
-            return false;
-        };
-        let Ok(meta) = serde_json::from_str::<crate::cache_types::NewCacheMetadata>(&text) else {
-            return false;
-        };
-        let disk_cache = Arc::new(tokio::sync::RwLock::new(
-            manager.create_configured_disk_cache_manager(),
-        ));
-        let range_handler =
-            crate::range_handler::RangeHandler::new(Arc::clone(manager), disk_cache);
-        for spec in &meta.ranges {
-            let range = Range {
-                start: spec.start,
-                end: spec.end,
-                data: Vec::new(),
-                etag: meta.object_metadata.etag.clone(),
-                last_modified: meta.object_metadata.last_modified.clone(),
-                compression_algorithm: spec.compression_algorithm.clone(),
-            };
-            if manager
-                .load_range_data_with_cache(key, &range, &range_handler)
-                .await
-                .is_err()
-            {
-                return false;
-            }
-        }
-        !meta.ranges.is_empty()
-    }
-
     fn log_text(log_dir: &Path) -> String {
         std::fs::read_to_string(log_dir.join(crate::stamp_backlog::LOG_FILE_NAME))
             .unwrap_or_default()
@@ -52094,8 +48947,7 @@ mod stamp_backlog_tests {
         let all = [a_put, a_del, b_put, b_del, peer];
         let v1 = incompressible_body(71);
 
-        // B's RAM tier is on, so the test reads what it serves from RAM too.
-        let b = with_log_ram(&c, log_b.path(), RAM_VERIFY).await;
+        let b = with_log(&c, log_b.path()).await;
         let rt_a = multi_thread_runtime();
         let a = {
             let (c, l) = (c.clone(), log_a.path().to_path_buf());
@@ -52189,30 +49041,8 @@ mod stamp_backlog_tests {
             )
             .await;
         let peer_served_in_window = served(&b, peer).await;
-        // A GET on B inside the window puts the older copy in B's RAM tier.
-        let peer_promoted = promote_to_ram(&b, peer).await;
-        let peer_promoted_at = std::time::Instant::now();
-        let peer_ram_in_window = served_from_ram(&b, peer).await;
         peer_gate.resume.notify_one();
         let peer_landed = landed(&peer_gate, within).await;
-        // What B's RAM tier serves once A's stamp has landed: inside the verification interval,
-        // and once it has passed since the copy was last checked.
-        let peer_ram_after_landing = served_from_ram(&b, peer).await;
-        let landed_inside_interval = peer_promoted_at.elapsed() < RAM_VERIFY;
-        tokio::time::sleep(
-            (RAM_VERIFY + Duration::from_millis(500)).saturating_sub(peer_promoted_at.elapsed()),
-        )
-        .await;
-        let mut ram_served_old = Vec::new();
-        for k in all {
-            if served_from_ram(&b, k).await.as_deref() == Some(&v1[..]) {
-                ram_served_old.push(k);
-            }
-        }
-        let peer_ram_entry_dropped = b
-            .get_range_from_ram_cache_hit(peer, 0, BODY_LEN as u64 - 1, LONG_TTL)
-            .is_none();
-
         let mut served_old = Vec::new();
         for k in all {
             for (name, m) in [("A", &a2), ("B", &b)] {
@@ -52278,26 +49108,6 @@ mod stamp_backlog_tests {
             peer_served_in_window.as_deref() == Some(&v1[..])
         );
         assert!(peer_landed, "A's stamp for the peer-window key must land");
-        assert!(
-            peer_promoted && peer_ram_in_window.as_deref() == Some(&v1[..]),
-            "fixture: a GET on B inside the window must put the older copy in B's RAM tier \
-             (promoted {peer_promoted}, served from RAM {})",
-            peer_ram_in_window.as_deref() == Some(&v1[..])
-        );
-        // The RAM half of the accepted peer-window residual, as CACHING.md states it.
-        assert!(
-            landed_inside_interval && peer_ram_after_landing.as_deref() == Some(&v1[..]),
-            "after A's stamp lands, B's RAM tier serves its copy until \
-             ram_cache_verification_interval has passed since the copy was last checked \
-             (landed inside the interval {landed_inside_interval}, served from RAM {})",
-            peer_ram_after_landing.as_deref() == Some(&v1[..])
-        );
-        assert!(
-            ram_served_old.is_empty() && peer_ram_entry_dropped,
-            "past ram_cache_verification_interval B's RAM tier must not serve a replaced or \
-             deleted object: {ram_served_old:?} (peer-window RAM entry dropped \
-             {peer_ram_entry_dropped})"
-        );
         assert!(
             pending_after.is_empty() && a2_log_after.trim().is_empty(),
             "nothing may stay pending once every stamp landed: pending {pending_after:?}, A's \
@@ -52507,12 +49317,12 @@ mod stamp_backlog_tests {
     }
 
     /// (re-pointing the test deleted): the production two-phase
-    /// range store, `DiskCacheManager::store_range_shared_witnessed` with
-    /// `SlotWait::WithinBudget`, does not hold the `DiskCacheManager` write guard while it waits
+    /// range store, `DiskCacheManager::store_range_shared_witnessed`, does not hold the
+    /// `DiskCacheManager` write guard while it waits
     /// for the key's slot lock, and still publishes once the slot frees.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn within_budget_range_store_waits_for_the_slot_without_the_write_guard() {
-        use crate::disk_cache::{DiskCacheManager, SlotWait};
+        use crate::disk_cache::DiskCacheManager;
         const KEY: &str = "test-bucket/case28/within-budget-range.bin";
         const LEN: u64 = 4096;
         const BOUND: Duration = Duration::from_millis(1500);
@@ -52538,7 +49348,7 @@ mod stamp_backlog_tests {
         for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
             std::fs::create_dir_all(cache_dir.join(sub)).unwrap();
         }
-        let manager = Arc::new(CacheManager::new_with_defaults(cache_dir.clone(), false, 0));
+        let manager = Arc::new(CacheManager::new_with_defaults(cache_dir.clone()));
         let dcm = Arc::new(tokio::sync::RwLock::new(
             manager.create_configured_disk_cache_manager(),
         ));
@@ -52553,7 +49363,7 @@ mod stamp_backlog_tests {
                     KEY,
                     0,
                     LEN - 1,
-                    &vec![0x44; LEN as usize],
+                    bytes::Bytes::from(vec![0x44; LEN as usize]),
                     crate::cache_types::ObjectMetadata {
                         etag: "\"44444444444444444444444444444444\"".to_string(),
                         content_length: LEN,
@@ -52565,7 +49375,6 @@ mod stamp_backlog_tests {
                     Duration::from_secs(3600),
                     false,
                     witness,
-                    SlotWait::WithinBudget,
                 )
                 .await
             })
@@ -52938,7 +49747,7 @@ mod writer_identity_tests {
         for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
-        Arc::new(CacheManager::new_with_defaults(dir.to_path_buf(), false, 0))
+        Arc::new(CacheManager::new_with_defaults(dir.to_path_buf()))
     }
 
     fn data(n: usize, seed: u8) -> Vec<u8> {
@@ -53591,8 +50400,6 @@ mod one_whole_cache_admission_tests {
         }
         let mut cache_manager = CacheManager::new_with_shared_storage(
             cache_dir.to_path_buf(),
-            false,
-            0,
             max_cache_size,
             crate::cache::CacheEvictionAlgorithm::default(),
             1,
@@ -53613,7 +50420,6 @@ mod one_whole_cache_admission_tests {
             1_048_576,
             false,
             std::time::Duration::from_secs(10),
-            64,
             std::time::Duration::from_secs(5),
         );
         // Component 2 (free space) off, so a decline can only be component 1's.
@@ -55989,7 +52795,6 @@ mod read_fill_max_cache_size_soft_stop_tests {
         let manager = crate::disk_cache::DiskCacheManager::new(
             cache_dir.to_path_buf(),
             true,
-            1024,
             false,
             1_048_576,
         );
@@ -56009,8 +52814,6 @@ mod read_fill_max_cache_size_soft_stop_tests {
         }
         let mut manager = CacheManager::new_with_shared_storage(
             cache_dir.to_path_buf(),
-            false,
-            0,
             10 * 1024 * 1024 * 1024,
             CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -56031,7 +52834,6 @@ mod read_fill_max_cache_size_soft_stop_tests {
             1_048_576,
             false,
             std::time::Duration::from_secs(10),
-            64,
             std::time::Duration::from_secs(5),
         );
         manager.set_disk_safety_free_space_floor(0);
@@ -56135,8 +52937,6 @@ mod read_fill_max_cache_size_soft_stop_tests {
         }
         let mut manager = CacheManager::new_with_shared_storage(
             cache_dir.to_path_buf(),
-            false,
-            0,
             max_cache_size,
             CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -56157,7 +52957,6 @@ mod read_fill_max_cache_size_soft_stop_tests {
             1_048_576,
             false,
             std::time::Duration::from_secs(10),
-            64,
             std::time::Duration::from_secs(5),
         );
         manager.set_disk_safety_free_space_floor(0);
@@ -56960,555 +53759,6 @@ mod read_fill_max_cache_size_soft_stop_tests {
     /// (f)'s admission, small enough that 257 of them stay well inside [`LIMIT`].
     const CAP_ADMIT: u64 = 1_000;
 }
-#[cfg(test)]
-mod ram_range_hit_object_length_tests {
-    use super::*;
-    /// A middle range of a 20 MiB object, promoted to RAM. The RAM-hit serve in
-    /// `http_proxy.rs` (the `verified_ram_hit` arm) builds `Content-Range: bytes S-E/<total>`
-    /// from `RamRangeHit::content_length`, so it must be the object's length, not the range's.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn partial_range_ram_hit_carries_the_object_length() {
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let cm = CacheManager::new(
-            temp_dir.path().to_path_buf(),
-            true,
-            64 * 1024 * 1024,
-            1024,
-            true,
-        );
-        let key = "test-bucket/revalidate-object";
-        let (start, end, total) = (8_388_608u64, 8_388_608u64 + 4095, 20_971_520u64);
-        assert!(cm.promote_range_to_ram_cache_frame(
-            key,
-            (start, end),
-            vec![7u8; 4096],
-            crate::compression::CompressionAlgorithm::None,
-            "\"revalidate\"".to_string(),
-            String::new(),
-            total,
-        ));
-        let mut hit = None;
-        for _ in 0..200 {
-            hit = cm.get_range_from_ram_cache_hit(key, start, end, Duration::from_secs(3600));
-            if hit.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let hit = hit.expect("fixture: the promoted range must be readable from RAM");
-        assert_eq!(
-            hit.data.len(),
-            4096,
-            "fixture: the RAM hit returns the promoted bytes"
-        );
-        assert_eq!(
-            hit.content_length, total,
-            "a RAM hit for bytes {}-{} of a {}-byte object reports content_length {}; \
-             the serve would answer Content-Range bytes {}-{}/{}",
-            start, end, total, hit.content_length, start, end, hit.content_length
-        );
-    }
-}
-
-/// Recording a RAM-cache hit costs bounded, constant work per request.
-#[cfg(test)]
-mod ram_access_queue_bound_tests {
-    use super::*;
-
-    /// A flood of RAM hits, half exact-match and half page, spawns no task per hit and queues at
-    /// most the queue's capacity; the drop counter accounts for every hit beyond it. The test
-    /// runtime is single-threaded and the loop never yields, so the drain task has not run and
-    /// every hit past the capacity must be dropped. Red side: `queue_ram_access` spawning a task
-    /// per hit (the earlier spawn-per-hit recorder's shape), which leaves one live task per hit.
-    #[tokio::test]
-    async fn a_flood_of_ram_hits_spawns_no_task_per_hit_and_queues_at_most_the_capacity() {
-        let metrics = tokio::runtime::Handle::current().metrics();
-        let mut observed = Vec::new();
-        for hits in [1_000usize, 10_000] {
-            let dir = tempfile::TempDir::new().unwrap();
-            let manager =
-                CacheManager::new_with_defaults(dir.path().to_path_buf(), true, 64 * 1024 * 1024);
-            let alive_before = metrics.num_alive_tasks();
-            for i in 0..hits {
-                if i % 2 == 0 {
-                    manager
-                        .queue_stored_range_access("test-bucket/access-queue/k", vec![(0, 1023)]);
-                } else {
-                    manager.queue_ram_page_access("test-bucket/access-queue/k", 0, 1023);
-                }
-            }
-            observed.push((
-                hits,
-                metrics.num_alive_tasks().saturating_sub(alive_before),
-                manager.ram_access_records_queued(),
-                manager.ram_access_records_dropped(),
-            ));
-        }
-        for &(hits, spawned, queued, dropped) in &observed {
-            assert!(
-                spawned <= 1,
-                "RAM-HIT RECORDING UNBOUNDED: {hits} RAM hits left {spawned} tasks alive, expected \
-                 at most the one drain task. Observed (hits, tasks, queued, dropped): {observed:?}"
-            );
-            assert_eq!(
-                queued,
-                RAM_ACCESS_QUEUE_CAPACITY.min(hits),
-                "{hits} hits queued {queued} records; the queue holds at most its capacity. \
-                 Observed: {observed:?}"
-            );
-            assert_eq!(
-                queued as u64 + dropped,
-                hits as u64,
-                "every hit is either queued or counted as dropped. Observed: {observed:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_page_resolves_to_the_equal_stored_range_else_every_overlapping_one() {
-        assert_eq!(
-            resolve_page_extents(&[(0, 1023), (512, 1535)], 0, 1023),
-            vec![(0, 1023)]
-        );
-        assert_eq!(
-            resolve_page_extents(&[(0, 511), (512, 1023), (2048, 4095)], 0, 1023),
-            vec![(0, 511), (512, 1023)]
-        );
-        assert!(resolve_page_extents(&[(2048, 4095)], 0, 1023).is_empty());
-    }
-}
-/// The RAM-hit drain's `.meta` extent memo bounds `.meta` reads per key, for a key with
-/// no `.meta` and for a cycle over more keys than the memo holds.
-#[cfg(test)]
-mod ram_page_extent_memo_tests {
-    use super::*;
-    use crate::cache_hit_update_buffer::CacheHitUpdateBuffer;
-    use crate::fill_visibility_tracker::{FillVisibilityTracker, MarkerStamp, RangeFileStamp};
-
-    struct Drain {
-        tx: tokio::sync::mpsc::Sender<RamAccessRecord>,
-        task: tokio::task::JoinHandle<()>,
-        meta_reads: Arc<AtomicU64>,
-        buffer: Arc<CacheHitUpdateBuffer>,
-        cache_dir: PathBuf,
-    }
-    impl Drain {
-        fn start(cache_dir: &Path) -> Self {
-            Self::start_with(
-                cache_dir,
-                Arc::new(FillVisibilityTracker::new(Duration::from_secs(5))),
-            )
-        }
-        fn start_with(cache_dir: &Path, tracker: Arc<FillVisibilityTracker>) -> Self {
-            Self::start_limited(
-                cache_dir,
-                tracker,
-                4 * 1024 * 1024,
-                Arc::new(tokio::sync::Semaphore::new(32)),
-            )
-        }
-        fn start_limited(
-            cache_dir: &Path,
-            tracker: Arc<FillVisibilityTracker>,
-            max_metadata_file_bytes: u64,
-            metadata_io_semaphore: Arc<tokio::sync::Semaphore>,
-        ) -> Self {
-            let buffer = Arc::new(CacheHitUpdateBuffer::new(
-                cache_dir.to_path_buf(),
-                "drain".to_string(),
-            ));
-            let slot = Arc::new(tokio::sync::RwLock::new(Some(buffer.clone())));
-            let metadata_cache = Arc::new(crate::metadata_cache::MetadataCache::new(
-                crate::metadata_cache::MetadataCacheConfig::default(),
-            ));
-            let meta_reads = Arc::new(AtomicU64::new(0));
-            let (tx, rx) = tokio::sync::mpsc::channel(RAM_ACCESS_QUEUE_CAPACITY);
-            let task = tokio::spawn(drain_ram_access_records(
-                rx,
-                slot,
-                metadata_cache,
-                cache_dir.to_path_buf(),
-                tracker,
-                max_metadata_file_bytes,
-                metadata_io_semaphore,
-                Some(meta_reads.clone()),
-            ));
-            Self {
-                tx,
-                task,
-                meta_reads,
-                buffer,
-                cache_dir: cache_dir.to_path_buf(),
-            }
-        }
-        async fn page(&self, key: &str) {
-            self.tx
-                .send(RamAccessRecord::Page {
-                    cache_key: key.to_string(),
-                    start: 0,
-                    end: 1023,
-                })
-                .await
-                .unwrap();
-        }
-        /// Closes the queue and waits for the drain to record everything sent. Returns the
-        /// `.meta` reads and the hit buffer's distinct entries.
-        async fn finish(self) -> (u64, usize) {
-            drop(self.tx);
-            self.task.await.unwrap();
-            (
-                self.meta_reads.load(AtomicOrdering::Relaxed),
-                self.buffer.buffer_len().await,
-            )
-        }
-    }
-    impl Drain {
-        /// Closes the queue, waits for the drain, flushes the hit buffer and returns the
-        /// `(start, end)` of every journal line it wrote, in order.
-        async fn finish_bounds(self) -> Vec<(u64, u64)> {
-            drop(self.tx);
-            self.task.await.unwrap();
-            self.buffer.force_flush().await.unwrap();
-            let journal = self
-                .cache_dir
-                .join("metadata")
-                .join("_journals")
-                .join("drain.journal");
-            let text = std::fs::read_to_string(journal).unwrap_or_default();
-            text.lines()
-                .map(|line| {
-                    let v: serde_json::Value = serde_json::from_str(line).unwrap();
-                    (
-                        v["range_spec"]["start"].as_u64().unwrap(),
-                        v["range_spec"]["end"].as_u64().unwrap(),
-                    )
-                })
-                .collect()
-        }
-    }
-    fn paths(cache_dir: &Path) -> crate::disk_cache::DiskCacheManager {
-        crate::disk_cache::DiskCacheManager::new(
-            cache_dir.to_path_buf(),
-            true,
-            1024,
-            true,
-            1_048_576,
-        )
-    }
-    fn write_meta(cache_dir: &Path, meta: &crate::cache_types::NewCacheMetadata) {
-        let path = paths(cache_dir).get_new_metadata_file_path(&meta.cache_key);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, serde_json::to_string(meta).unwrap()).unwrap();
-    }
-    fn ranged_meta(key: &str) -> crate::cache_types::NewCacheMetadata {
-        ranged_meta_to(key, 1023)
-    }
-    fn ranged_meta_to(key: &str, end: u64) -> crate::cache_types::NewCacheMetadata {
-        crate::cache_types::NewCacheMetadata {
-            cache_key: key.to_string(),
-            ranges: vec![crate::cache_types::RangeSpec::new(
-                0,
-                end,
-                "drain.bin".to_string(),
-                CompressionAlgorithm::Lz4,
-                1024,
-                1024,
-            )],
-            ..Default::default()
-        }
-    }
-
-    /// A flood of Page records for a key with no `.meta` reads it once per memo window. Red side:
-    /// the earlier drain, which memoised only a read that found and parsed a `.meta`.
-    #[tokio::test]
-    async fn page_records_for_a_key_with_no_meta_read_it_at_most_once_per_window() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let drain = Drain::start(dir.path());
-        const RECORDS: usize = 200;
-        for _ in 0..RECORDS {
-            drain.page("test-bucket/drain/absent").await;
-        }
-        let (reads, _) = drain.finish().await;
-        assert!(
-            reads <= 1,
-            "PAGE-EXTENT MISS NOT MEMOISED: {RECORDS} Page records for a key with no `.meta` did \
-             {reads} `.meta` reads, expected at most 1 per {RAM_PAGE_EXTENT_MEMO_TTL:?} window"
-        );
-    }
-
-    /// Three passes over more keys than the memo holds, each key with a `.meta`, read well under
-    /// one `.meta` per record: the first pass reads every key, later passes mostly hit. Red side:
-    /// the earlier drain, which cleared the whole memo at the cap and so read once per record.
-    #[tokio::test]
-    async fn a_cycle_over_more_keys_than_the_memo_holds_does_not_read_once_per_record() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let keys: Vec<String> = (0..RAM_PAGE_EXTENT_MEMO_MAX_KEYS + 76)
-            .map(|i| format!("test-bucket/drain/cycle-{i}"))
-            .collect();
-        for key in &keys {
-            write_meta(dir.path(), &ranged_meta(key));
-        }
-        let drain = Drain::start(dir.path());
-        const PASSES: usize = 3;
-        for _ in 0..PASSES {
-            for key in &keys {
-                drain.page(key).await;
-            }
-        }
-        let (reads, _) = drain.finish().await;
-        let records = PASSES * keys.len();
-        eprintln!(
-            "memo cycle: {reads} .meta reads for {records} records over {} keys",
-            keys.len()
-        );
-        assert!(
-            reads < 2 * keys.len() as u64,
-            "PAGE-EXTENT MEMO THRASH: {PASSES} passes over {} keys ({records} Page records, memo \
-             cap {RAM_PAGE_EXTENT_MEMO_MAX_KEYS}) did {reads} `.meta` reads, expected fewer than \
-             {}; {records} is one read per record",
-            keys.len(),
-            2 * keys.len()
-        );
-    }
-    /// A `.meta` larger than the drain's size cap records no extents, and the miss is
-    /// memoised. Red side: the drain's bare `read_to_string`, which read and parsed it whatever
-    /// its size (a lever that removes the size cap check).
-    #[tokio::test]
-    async fn an_oversized_meta_is_not_read_by_the_drain() {
-        let dir = tempfile::TempDir::new().unwrap();
-        const CAP: u64 = 64 * 1024;
-        let key = "test-bucket/permit-test/oversized";
-        let path = paths(dir.path()).get_new_metadata_file_path(key);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut body = serde_json::to_string(&ranged_meta(key)).unwrap();
-        body.push_str(&" ".repeat(CAP as usize + 1));
-        std::fs::write(&path, body).unwrap();
-        let drain = Drain::start_limited(
-            dir.path(),
-            Arc::new(FillVisibilityTracker::new(Duration::from_secs(5))),
-            CAP,
-            Arc::new(tokio::sync::Semaphore::new(32)),
-        );
-        drain.page(key).await;
-        drain.page(key).await;
-        let (reads, recorded) = drain.finish().await;
-        assert_eq!(
-            recorded, 0,
-            "OVERSIZED META READ: a `.meta` over the {CAP}-byte cap recorded {recorded} access \
-             entries; the drain must reject it from its size without reading it"
-        );
-        assert_eq!(
-            reads, 1,
-            "OVERSIZED META NOT MEMOISED: two Page records did {reads} `.meta` reads, expected 1"
-        );
-    }
-    /// With every metadata I/O permit held, the drain does not read a `.meta` until one is
-    /// released. Red side: the drain's unpermitted read (a lever that skips the permit).
-    #[tokio::test]
-    async fn the_drain_waits_for_a_metadata_io_permit() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let key = "test-bucket/permit-test/permit";
-        write_meta(dir.path(), &ranged_meta(key));
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
-        let held = semaphore.clone().acquire_owned().await.unwrap();
-        let drain = Drain::start_limited(
-            dir.path(),
-            Arc::new(FillVisibilityTracker::new(Duration::from_secs(5))),
-            4 * 1024 * 1024,
-            semaphore,
-        );
-        drain.page(key).await;
-        for _ in 0..20 {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            let recorded = drain.buffer.buffer_len().await;
-            assert_eq!(
-                recorded, 0,
-                "UNPERMITTED META READ: the drain recorded {recorded} entries while every \
-                 metadata I/O permit was held"
-            );
-        }
-        drop(held);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while drain.buffer.buffer_len().await == 0 {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "PERMIT WAIT TIMED OUT: the drain recorded nothing within 10s of the permit's \
-                 release"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let (reads, recorded) = drain.finish().await;
-        assert_eq!(
-            (reads, recorded),
-            (1, 1),
-            "one read and one entry after release"
-        );
-    }
-
-    fn version() -> crate::cache_types::ObjectMetadata {
-        crate::cache_types::ObjectMetadata {
-            etag: "\"drain\"".to_string(),
-            last_modified: "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
-            content_length: 1024,
-            ..Default::default()
-        }
-    }
-    /// The Page the tests request (0-1023) and the wider range the tracked fill stores, so a
-    /// record of the Page's bounds instead of the stored ones is visible.
-    const STORED_END: u64 = 8191;
-    /// A fill this instance published for `key` (one stored range, 0-`STORED_END`) and has not
-    /// folded: its `.bin` and its fill-visibility entry, stamped against the `.meta` as it
-    /// stands now.
-    fn tracked_fill(cache_dir: &Path, key: &str) -> Arc<FillVisibilityTracker> {
-        let bin = cache_dir.join("drain-fill.bin");
-        std::fs::write(&bin, [7u8; 1024]).unwrap();
-        let now = SystemTime::now();
-        let tracked = crate::cache_types::NewCacheMetadata {
-            object_metadata: version(),
-            created_at: now,
-            expires_at: now + Duration::from_secs(3600),
-            ..ranged_meta_to(key, STORED_END)
-        };
-        let marker = MarkerStamp::witnessed_under_written_marker(
-            &paths(cache_dir).get_new_metadata_file_path(key),
-            key,
-            "fixture-fill-token",
-        );
-        let tracker = Arc::new(FillVisibilityTracker::new(Duration::from_secs(5)));
-        tracker.record(tracked, vec![RangeFileStamp::of(&bin).unwrap()], marker);
-        assert!(
-            tracker.lookup(key).is_some(),
-            "fixture: the fill must be tracked"
-        );
-        tracker
-    }
-
-    /// A Page hit on a fill with no `.meta` yet is recorded against the fill's stored range, as
-    /// the earlier `get_metadata_cached` lookup recorded it. Red side: the earlier drain, which read
-    /// only the `.meta` and recorded nothing.
-    #[tokio::test]
-    async fn a_page_hit_on_a_tracked_fill_with_no_meta_records_the_fills_range() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let key = "test-bucket/drain/tracked-no-meta";
-        let drain = Drain::start_with(dir.path(), tracked_fill(dir.path(), key));
-        drain.page(key).await;
-        let recorded = drain.finish_bounds().await;
-        assert_eq!(
-            recorded,
-            vec![(0, STORED_END)],
-            "FILL-VISIBILITY CASE: a Page hit (0-1023) on a tracked fill with no `.meta` \
-             recorded {recorded:?}, expected the fill's stored bounds [(0, {STORED_END})]"
-        );
-    }
-
-    /// As above beside a HEAD-only `.meta` (no ranges) of the same version, the state an
-    /// `aws s3 cp` HEAD-then-GET leaves before the fold.
-    #[tokio::test]
-    async fn a_page_hit_on_a_tracked_fill_beside_a_head_only_meta_records_the_fills_range() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let key = "test-bucket/drain/tracked-head-only";
-        let now = SystemTime::now();
-        write_meta(
-            dir.path(),
-            &crate::cache_types::NewCacheMetadata {
-                cache_key: key.to_string(),
-                object_metadata: version(),
-                created_at: now,
-                expires_at: now + Duration::from_secs(3600),
-                ..Default::default()
-            },
-        );
-        let drain = Drain::start_with(dir.path(), tracked_fill(dir.path(), key));
-        drain.page(key).await;
-        let recorded = drain.finish_bounds().await;
-        assert_eq!(
-            recorded,
-            vec![(0, STORED_END)],
-            "FILL-VISIBILITY CASE: a Page hit (0-1023) on a tracked fill beside a HEAD-only \
-             `.meta` recorded {recorded:?}, expected the fill's stored bounds [(0, {STORED_END})]"
-        );
-    }
-
-    /// A key read once is answered from the memo for the whole window and is read again after it.
-    /// Red side: `PageExtentMemo::get` never treating an entry as expired.
-    #[test]
-    fn a_memoised_key_is_not_re_read_within_the_window_and_is_re_read_after_it() {
-        let mut memo = PageExtentMemo::default();
-        let t0 = std::time::Instant::now();
-        assert!(
-            memo.get("b/k", t0).is_none(),
-            "fixture: a new key is a miss"
-        );
-        memo.insert("b/k".to_string(), vec![(0, 1023)], t0);
-        let just_inside = t0 + RAM_PAGE_EXTENT_MEMO_TTL - Duration::from_millis(1);
-        assert_eq!(
-            memo.get("b/k", just_inside),
-            Some(vec![(0, 1023)]),
-            "MEMO MISSED INSIDE THE WINDOW: a key read at t0 must be answered from the memo 1 ms \
-             before {RAM_PAGE_EXTENT_MEMO_TTL:?} has passed"
-        );
-        let at_expiry = t0 + RAM_PAGE_EXTENT_MEMO_TTL;
-        assert_eq!(
-            memo.get("b/k", at_expiry),
-            None,
-            "MEMO NEVER EXPIRES: a key read at t0 was still answered from the memo once \
-             {RAM_PAGE_EXTENT_MEMO_TTL:?} had passed, so a changed `.meta` would never be re-read"
-        );
-        assert!(
-            memo.get("b/k", just_inside).is_none(),
-            "an expired entry is dropped, not kept for a later get"
-        );
-    }
-
-    /// As above, but the HEAD-only `.meta` is of another version than the tracked fill: disk wins
-    /// (`lookup_over_disk_meta` returns `None`), so the fill's range is not recorded and the hit
-    /// records nothing.
-    #[tokio::test]
-    async fn a_page_hit_beside_a_head_only_meta_of_another_version_records_nothing() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let key = "test-bucket/tracked/tracked-other-version";
-        let now = SystemTime::now();
-        let mut other = version();
-        other.etag = "\"tracked-other\"".to_string();
-        write_meta(
-            dir.path(),
-            &crate::cache_types::NewCacheMetadata {
-                cache_key: key.to_string(),
-                object_metadata: other,
-                created_at: now,
-                expires_at: now + Duration::from_secs(3600),
-                ..Default::default()
-            },
-        );
-        let drain = Drain::start_with(dir.path(), tracked_fill(dir.path(), key));
-        drain.page(key).await;
-        // A known Stored hit through the same drain and journal proves the read path is live, so
-        // an empty Page result below cannot be an unreadable or renamed journal.
-        const SENTINEL: (u64, u64) = (4096, 5119);
-        drain
-            .tx
-            .send(RamAccessRecord::Stored {
-                cache_key: "test-bucket/drain-apparatus/sentinel".to_string(),
-                stored: vec![SENTINEL],
-            })
-            .await
-            .unwrap();
-        let recorded = drain.finish_bounds().await;
-        assert!(
-            recorded.contains(&SENTINEL),
-            "APPARATUS: the sentinel Stored hit {SENTINEL:?} is absent from the journal read \
-             ({recorded:?}), so the journal name, instance id or flush path drifted and this \
-             test's verdict is UNKNOWN"
-        );
-        assert_eq!(
-            recorded,
-            vec![SENTINEL],
-            "VERSION MISMATCH IGNORED: a Page hit beside a HEAD-only `.meta` of another version \
-             than the tracked fill recorded {recorded:?} besides the sentinel, expected nothing \
-             (disk wins)"
-        );
-    }
-}
 
 // =============================================================================
 // R11.5: a part's layout stays with its version.
@@ -58149,7 +54399,10 @@ mod moved_fill_tests;
 /// One-shot hooks run by a staging pass on the named directory after its evictions and before its
 /// re-fold, so a test can make the re-fold retain (a held pending lock, a legacy ledger file).
 #[cfg(test)]
-#[allow(clippy::type_complexity)] // a test-only registry; a named alias would be used once
+#[expect(
+    clippy::type_complexity,
+    reason = "a test-only registry; a named alias would be used once"
+)]
 static BEFORE_STAGING_REFOLD_HOOKS: std::sync::Mutex<
     Vec<(std::path::PathBuf, Box<dyn FnOnce() + Send>)>,
 > = std::sync::Mutex::new(Vec::new());
@@ -58452,7 +54705,6 @@ pub(crate) fn staging_covered_holds_for_tests(cache_dir: &std::path::Path) -> u6
 }
 /// Per cache directory, the plan of its last staging pass and the rotation it was planned with.
 #[cfg(test)]
-#[allow(clippy::type_complexity)] // a test record: (directory, plan, rotation)
 static LAST_STAGING_PLANS: std::sync::Mutex<Vec<(std::path::PathBuf, Vec<StagingChunk>, usize)>> =
     std::sync::Mutex::new(Vec::new());
 #[cfg(test)]
@@ -58543,7 +54795,10 @@ pub(crate) enum StagingBatchPoint {
     },
 }
 #[cfg(test)]
-#[allow(clippy::type_complexity)] // a test-only registry; a named alias would be used once
+#[expect(
+    clippy::type_complexity,
+    reason = "a test-only registry; a named alias would be used once"
+)]
 static STAGING_BATCH_HOOKS: std::sync::Mutex<
     Vec<(
         std::path::PathBuf,
@@ -58563,7 +54818,10 @@ fn run_staging_batch_hook(cache_dir: &std::path::Path, point: StagingBatchPoint)
     }
 }
 #[cfg(test)]
-#[allow(clippy::type_complexity)] // a test-only registry; a named alias would be used once
+#[expect(
+    clippy::type_complexity,
+    reason = "a test-only registry; a named alias would be used once"
+)]
 static STAGING_AFTER_ASSESS_HOOKS: std::sync::Mutex<
     Vec<(std::path::PathBuf, String, Box<dyn FnOnce() + Send>)>,
 > = std::sync::Mutex::new(Vec::new());
@@ -58610,7 +54868,10 @@ async fn pause_staging_assessment(cache_dir: &std::path::Path, cache_key: &str) 
 /// Per cache directory, the staging executor's (concurrency, batch objects) for a test that
 /// needs small batches.
 #[cfg(test)]
-#[allow(clippy::type_complexity)] // a test-only registry; a named alias would be used once
+#[expect(
+    clippy::type_complexity,
+    reason = "a test-only registry; a named alias would be used once"
+)]
 static STAGING_TEST_LIMITS: std::sync::Mutex<Vec<(std::path::PathBuf, (usize, usize, u64))>> =
     std::sync::Mutex::new(Vec::new());
 #[cfg(test)]
@@ -58628,7 +54889,10 @@ fn staging_test_limits(cache_dir: &std::path::Path) -> (usize, usize, u64) {
         ))
 }
 #[cfg(test)]
-#[allow(clippy::type_complexity)] // a test-only registry; a named alias would be used once
+#[expect(
+    clippy::type_complexity,
+    reason = "a test-only registry; a named alias would be used once"
+)]
 static BEFORE_STAGING_RETIRE_HOOKS: std::sync::Mutex<
     Vec<(std::path::PathBuf, Box<dyn FnOnce() + Send>)>,
 > = std::sync::Mutex::new(Vec::new());
@@ -58901,7 +55165,7 @@ mod census_release_target_tests {
         for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
-        let manager = Arc::new(CacheManager::new_with_defaults(dir.to_path_buf(), false, 0));
+        let manager = Arc::new(CacheManager::new_with_defaults(dir.to_path_buf()));
         let record = dir.join("size_tracking").join("delta_fixture-order.json");
         note_delta_file_flushed(dir, Some(record.clone()), 1_000);
         // Renamed aside as corrupt, so the record is not released as consumed.
@@ -58949,8 +55213,6 @@ mod staging_pass_budget_tests {
         }
         let m = CacheManager::new_with_shared_storage(
             cache_dir.to_path_buf(),
-            false,
-            0,
             10 * 1024 * 1024 * 1024,
             CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -58974,7 +55236,6 @@ mod staging_pass_budget_tests {
             1_048_576,
             false,
             Duration::from_secs(10),
-            64,
             Duration::from_secs(5),
         );
         let _ = m.create_configured_disk_cache_manager();
@@ -59273,7 +55534,7 @@ mod staging_pass_budget_tests {
 }
 
 /// The expiry of a write S3 answered `5xx` and may have applied: the marker it stamps and what a
-/// peer's RAM verification reads.
+/// later read finds.
 #[cfg(test)]
 mod write_expiry_tests {
     use super::*;
@@ -59282,13 +55543,7 @@ mod write_expiry_tests {
 
     async fn manager_with_entry(key: &str) -> (TempDir, Arc<CacheManager>) {
         let temp = TempDir::new().unwrap();
-        let manager = Arc::new(CacheManager::new(
-            temp.path().to_path_buf(),
-            false,
-            0,
-            1024,
-            false,
-        ));
+        let manager = Arc::new(CacheManager::new(temp.path().to_path_buf(), 1024, false));
         let now = SystemTime::now();
         let mut metadata = NewCacheMetadata {
             cache_key: key.to_string(),
@@ -59316,7 +55571,7 @@ mod write_expiry_tests {
             last_validated_at: None,
             write_expired_at: None,
         };
-        // A listing a 3.0.x fill recorded, so RAM verification may serve it.
+        // A listing a 3.0.x fill recorded, so a read may serve it.
         metadata.ranges[0].file_identity = Some(crate::cache_types::RangeFileIdentity {
             size: 1024,
             mtime_ns: 0,
@@ -59350,36 +55605,9 @@ mod write_expiry_tests {
     }
 
     #[tokio::test]
-    async fn an_expiry_stops_a_peers_ram_hit() {
-        let key = "bucket/expiry-ram";
-        let (_temp, manager) = manager_with_entry(key).await;
-        let servable = |check: RamVerifyDiskCheck| match check {
-            RamVerifyDiskCheck::Listed { servable, .. } => servable,
-            other => panic!("unexpected {:?}", other),
-        };
-        assert_eq!(
-            servable(manager.get_metadata_etag_for_ram_verify(key).await),
-            vec![(0, 1023)],
-            "before the expiry a RAM copy of the range may serve"
-        );
-        manager.expire_for_write(key, "DELETE").await.unwrap();
-        assert_eq!(
-            servable(manager.get_metadata_etag_for_ram_verify(key).await),
-            Vec::<(u64, u64)>::new(),
-            "after the expiry no RAM copy may serve until the entry is revalidated"
-        );
-    }
-
-    #[tokio::test]
     async fn an_expiry_with_no_entry_stamps_and_creates_nothing() {
         let temp = TempDir::new().unwrap();
-        let manager = Arc::new(CacheManager::new(
-            temp.path().to_path_buf(),
-            false,
-            0,
-            1024,
-            false,
-        ));
+        let manager = Arc::new(CacheManager::new(temp.path().to_path_buf(), 1024, false));
         let key = "bucket/expiry-absent";
         let meta_path = manager.get_new_metadata_file_path(key);
         let witness = manager.capture_fill_witness(key).await;
@@ -59420,9 +55648,9 @@ mod write_expiry_tests {
             "control: fresh coverage before the expiry"
         );
         manager.expire_for_write(key, "PUT").await.unwrap();
-        // A TTL refresh that is not an origin `304` moves stored expiry and leaves the expiry.
+        // A stored-expiry move that is not an origin `304` leaves the write expiry in place.
         let mut metadata = manager.get_metadata_from_disk(key).await.unwrap().unwrap();
-        metadata.refresh_object_ttl(Duration::from_secs(3600));
+        metadata.expires_at = std::time::SystemTime::now() + Duration::from_secs(3600);
         manager.write_metadata_to_disk(&metadata).await.unwrap();
         assert_eq!(
             fresh_serve(&disk, key).await,
@@ -59486,7 +55714,7 @@ mod whole_object_part_listing_tests {
 
     async fn listings_left_after_clearing(parts_count: Option<u32>) -> (usize, bool) {
         let temp = TempDir::new().unwrap();
-        let manager = CacheManager::new(temp.path().to_path_buf(), false, 0, 1024, false);
+        let manager = CacheManager::new(temp.path().to_path_buf(), 1024, false);
         let key = "bucket/whole-part";
         let now = SystemTime::now();
         let metadata = NewCacheMetadata {
@@ -59545,11 +55773,7 @@ mod acknowledged_write_double_unlink_failure_tests {
             for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
                 std::fs::create_dir_all(dir.path().join(sub)).unwrap();
             }
-            let manager = Arc::new(CacheManager::new_with_defaults(
-                dir.path().to_path_buf(),
-                false,
-                0,
-            ));
+            let manager = Arc::new(CacheManager::new_with_defaults(dir.path().to_path_buf()));
             let _ = manager.create_configured_disk_cache_manager();
             manager.initialize().await.unwrap();
             // A peer proxy's view of the shared volume: a separate disk cache over the same
@@ -59557,7 +55781,6 @@ mod acknowledged_write_double_unlink_failure_tests {
             let mut peer = crate::disk_cache::DiskCacheManager::new(
                 dir.path().to_path_buf(),
                 true,
-                1024,
                 false,
                 1_048_576,
             );
@@ -59655,5 +55878,199 @@ mod acknowledged_write_double_unlink_failure_tests {
                 manager.write_stamp_pending(&key)
             );
         }
+    }
+}
+
+/// Size accounting at two range-file paths the event-path fixes' first pass left out: the
+/// unlink `remove_invalidated_range` performs, and the range file a PUT renames into place when
+/// its `.meta` then fails to store. Each asserts `total_size` (and `write_cache_size`) against
+/// a walk of `ranges/` after a consolidation cycle, the published figure the eviction and
+/// admission decisions read.
+///
+/// # RED SIDE
+///
+/// With `remove_invalidated_range` debiting nothing, `total_size` keeps the removed file's
+/// bytes, and the staged case keeps its `write_cache_size`. With the failed-store PUT crediting
+/// nothing, `total_size` reads 0 while the orphan's bytes are on disk, so the orphan rotation's
+/// debit of that file later takes the figure below the walk.
+#[cfg(test)]
+mod range_file_accounting_followup_tests {
+    use super::zero_length_arm_orphan_tests::{
+        incompressible_body, object_metadata, setup, BODY_LEN,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The published size state after one consolidation cycle, which is when request-path
+    /// credits and debits reach `size_state.json`.
+    async fn size_state(manager: &super::CacheManager) -> crate::journal_consolidator::SizeState {
+        let consolidator = manager
+            .get_journal_consolidator()
+            .await
+            .expect("fixture: the consolidator must be wired");
+        consolidator
+            .run_consolidation_cycle()
+            .await
+            .expect("fixture: consolidation must not error");
+        consolidator
+            .load_size_state()
+            .await
+            .expect("fixture: size_state must load")
+    }
+
+    /// Bytes of every file under `ranges/`.
+    fn ranges_on_disk(cache_dir: &std::path::Path) -> u64 {
+        walkdir::WalkDir::new(cache_dir.join("ranges"))
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
+            .sum()
+    }
+
+    async fn put(manager: &super::CacheManager, key: &str, body: &[u8]) -> crate::Result<()> {
+        manager
+            .store_put_as_write_cached_range_with_ttl(
+                key,
+                body,
+                format!("\"{key}\""),
+                "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
+                Some("application/octet-stream".to_string()),
+                std::collections::HashMap::new(),
+                std::time::Duration::from_secs(86_400),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn an_invalidated_range_is_debited_by_the_bytes_its_unlink_removed() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = temp.path();
+        let manager = setup(dir).await;
+        let key = "followup-bucket/invalidated.bin";
+        let mut disk_cache = manager.create_configured_disk_cache_manager();
+        disk_cache
+            .store_range_witnessed(
+                key,
+                0,
+                BODY_LEN as u64 - 1,
+                &incompressible_body(7),
+                object_metadata(BODY_LEN as u64, "\"followup-inv\""),
+                std::time::Duration::from_secs(315_360_000),
+                true,
+            )
+            .await
+            .expect("fixture: the fill must publish");
+        let before = size_state(&manager).await;
+        let walk = ranges_on_disk(dir);
+        assert!(walk > 0, "PRECONDITION: the fill left a range file");
+        assert_eq!(
+            before.total_size, walk,
+            "PRECONDITION: the fill's credit reached total_size"
+        );
+
+        manager
+            .create_configured_disk_cache_manager()
+            .remove_invalidated_range(key, 0, BODY_LEN as u64 - 1)
+            .await
+            .expect("remove_invalidated_range must not error");
+        let after = size_state(&manager).await;
+        assert_eq!(
+            ranges_on_disk(dir),
+            0,
+            "PRECONDITION: the removal unlinked the range file"
+        );
+        assert_eq!(
+            after.total_size, 0,
+            "total_size must fall to the walk of ranges/ (0) once remove_invalidated_range \
+             unlinked the file; what remains is the undebited unlink"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invalidated_staged_range_is_debited_from_write_cache_size() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = temp.path();
+        let manager = setup(dir).await;
+        let key = "followup-bucket/invalidated-staged.bin";
+        let mut body = incompressible_body(8);
+        body.truncate(BODY_LEN / 4);
+        put(&manager, key, &body)
+            .await
+            .expect("fixture: the PUT must publish");
+        let before = size_state(&manager).await;
+        let walk = ranges_on_disk(dir);
+        assert!(walk > 0, "PRECONDITION: the PUT left a range file");
+        assert_eq!(
+            (before.total_size, before.write_cache_size),
+            (walk, walk),
+            "PRECONDITION: the PUT's credit reached total_size and write_cache_size"
+        );
+
+        manager
+            .create_configured_disk_cache_manager()
+            .remove_invalidated_range(key, 0, body.len() as u64 - 1)
+            .await
+            .expect("remove_invalidated_range must not error");
+        let after = size_state(&manager).await;
+        assert_eq!(
+            ranges_on_disk(dir),
+            0,
+            "PRECONDITION: the removal unlinked the range file"
+        );
+        assert_eq!(
+            (after.total_size, after.write_cache_size),
+            (0, 0),
+            "total_size and write_cache_size must fall to the walk of ranges/ (0) once \
+             remove_invalidated_range unlinked a staged range file"
+        );
+    }
+
+    /// The orphan rotation subtracts every file it reclaims (`orphan_reclaim::debit_reclaimed`),
+    /// so the file a PUT created must be in `total_size` even when no `.meta` came to list it.
+    #[tokio::test]
+    async fn a_put_whose_meta_store_fails_credits_its_orphaned_range_file() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = temp.path();
+        let manager = setup(dir).await;
+        let key = "followup-bucket/store-fails.bin";
+        let meta_path = manager.get_new_metadata_file_path(key);
+        let meta_dir = meta_path.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&meta_dir).unwrap();
+        let original_mode = std::fs::metadata(&meta_dir).unwrap().permissions().mode();
+        // The lever: a read-only metadata directory fails the `.meta` temp write, after the
+        // range file has been renamed into `ranges/`, which stays writable.
+        std::fs::set_permissions(&meta_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let mut body = incompressible_body(9);
+        body.truncate(BODY_LEN / 4);
+        let result = put(&manager, key, &body).await;
+        // Restore before any assertion can fail, so TempDir cleanup is not left fighting a
+        // read-only directory.
+        std::fs::set_permissions(&meta_dir, std::fs::Permissions::from_mode(original_mode))
+            .unwrap();
+        assert!(
+            result.is_err(),
+            "PRECONDITION: the read-only metadata directory must fail the .meta store \
+             (running as root?)"
+        );
+        assert!(
+            !meta_path.exists(),
+            "PRECONDITION: no .meta lists the range file"
+        );
+        let walk = ranges_on_disk(dir);
+        assert!(
+            walk > 0,
+            "PRECONDITION: the PUT renamed its range file into place before the store failed"
+        );
+
+        let after = size_state(&manager).await;
+        assert_eq!(
+            after.total_size, walk,
+            "total_size must count the orphaned range file the PUT created, because the \
+             orphan rotation subtracts it when it reclaims it"
+        );
+        assert_eq!(
+            after.write_cache_size, 0,
+            "no staged credit for a range no .meta lists and no Write_Ledger entry records"
+        );
     }
 }

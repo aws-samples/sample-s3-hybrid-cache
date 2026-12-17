@@ -47,8 +47,6 @@ fn manager(cache_dir: &Path, max_cache_size: u64) -> CacheManager {
     }
     CacheManager::new_with_shared_storage(
         cache_dir.to_path_buf(),
-        false, // RAM cache disabled: it would hold a second copy of the bytes and
-        0,     // complicate the size assertions without testing anything here.
         max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,                           // compression_threshold
@@ -69,7 +67,6 @@ fn manager(cache_dir: &Path, max_cache_size: u64) -> CacheManager {
         1_048_576,                          // compression_batch_size
         false,                              // evaluate_conditions_from_cache
         std::time::Duration::from_secs(10), // ram_cache_flush_interval
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     )
 }

@@ -22,6 +22,17 @@ const RMW_APPEND_LEVER: bool = false;
 #[cfg(test)]
 const SKIP_TORN_TAIL_GUARD_LEVER: bool = false;
 
+/// Red-side lever: a grouped fill append takes the journal's locks for its own line alone, as
+/// every fill's append did before group commit.
+#[cfg(test)]
+const GROUP_COMMIT_OFF: bool = false;
+/// Most lines one grouped fill append writes. The rest stay queued for the next holder of the
+/// append mutex. Batches measured on EFS at 40 fills/s averaged under 3 lines and peaked at 26.
+const GROUP_COMMIT_MAX_LINES: usize = 256;
+/// Most bytes one grouped fill append writes; a batch always takes at least one line.
+const GROUP_COMMIT_MAX_BYTES: usize = 1 << 20;
+/// What a grouped fill append returns once [`JournalManager::close_grouped_appends`] has run.
+const GROUP_CLOSED: &str = "grouped journal appends closed for shutdown";
 /// How many times [`lock_journal_lock_file`] reopens a lock file that was unlinked between
 /// its open and its lock before giving up.
 const JOURNAL_LOCK_REOPEN_ATTEMPTS: usize = 4;
@@ -85,6 +96,8 @@ pub(crate) fn lock_journal_lock_file(
             }
         }
         if lock_file_still_named(&file, lock_path) {
+            #[cfg(test)]
+            group_commit_seam::lock_acquired(lock_path);
             return Ok(Some(file));
         }
         debug!(
@@ -530,7 +543,7 @@ pub struct JournalEntry {
     pub operation: JournalOperation,
     pub range_file_path: String,
     pub metadata_version: u64, // For conflict resolution
-    /// New TTL in seconds (for TtlRefresh operation)
+    /// Unused: no operation reads it, and every writer leaves it `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_ttl_secs: Option<u64>,
     /// Object-level TTL in seconds (for Add operations, used by journal consolidation to set expires_at)
@@ -558,8 +571,6 @@ pub enum JournalOperation {
     Add,
     /// Remove a range from the cache
     Remove,
-    /// Refresh TTL for a cached range (cache-hit operation)
-    TtlRefresh,
     /// Update access count and last_accessed timestamp (cache-hit operation)
     AccessUpdate,
     /// An entry graduated out of the write (staging) tier on its first read.
@@ -590,8 +601,25 @@ pub enum JournalOperation {
     ///
     /// Spec: write-cache-accounting-and-eviction. Requirements: 1.1, 1.2, 1.3
     Graduation,
+    /// A hit-statistics line a 2.8 proxy writes (its TTL refresh on a cache hit). Nothing in
+    /// this release writes one. Kept so a 2.8 proxy's lines parse during a rolling upgrade:
+    /// an unparseable line makes the orphan rotation's journal evidence indeterminate for its
+    /// whole leaf. The consolidator drops it unapplied.
+    TtlRefresh,
 }
 
+/// A range fill's serialized journal line waiting for a grouped append, and where its outcome
+/// goes ([`JournalManager::append_fill_entry_grouped`]).
+struct GroupWaiter {
+    line: String,
+    done: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
+}
+/// The fill lines waiting for the next grouped append, and whether shutdown has closed it.
+#[derive(Default)]
+struct GroupQueue {
+    waiting: std::collections::VecDeque<GroupWaiter>,
+    closed: bool,
+}
 /// Journal manager for write-ahead logging of metadata operations
 pub struct JournalManager {
     cache_dir: PathBuf,
@@ -599,8 +627,10 @@ pub struct JournalManager {
     /// Mutex to serialize journal append operations within this instance.
     /// Prevents concurrent appends from overwriting each other (Bug 4 fix).
     append_mutex: Mutex<()>,
+    /// Range fill lines waiting for a grouped append. Taken only for a push or a take, never
+    /// across an await.
+    group: std::sync::Mutex<GroupQueue>,
 }
-
 impl JournalManager {
     /// Create a new journal manager
     pub fn new(cache_dir: PathBuf, instance_id: String) -> Self {
@@ -608,9 +638,9 @@ impl JournalManager {
             cache_dir,
             instance_id,
             append_mutex: Mutex::new(()),
+            group: std::sync::Mutex::new(GroupQueue::default()),
         }
     }
-
     /// Append complete, newline-terminated `lines` to the primary journal at `journal_path`.
     ///
     /// The caller MUST hold the journal's `.journal.lock` flock: cleanup takes the same
@@ -766,6 +796,203 @@ impl JournalManager {
         refresh_ready_record(&journals_dir, &self.instance_id);
 
         Ok(())
+    }
+
+    /// [`Self::append_range_entry`] by group commit, for a range fill's `Add`.
+    ///
+    /// The serialized line joins a queue. Whichever waiter next holds the append mutex takes
+    /// the queued lines in order, up to [`GROUP_COMMIT_MAX_LINES`] and
+    /// [`GROUP_COMMIT_MAX_BYTES`], takes `.journal.lock` once, appends them in one `O_APPEND`
+    /// write (to one fresh journal file when cleanup holds the lock, as `append_range_entry`
+    /// does), refreshes the ready record and sends each waiter the outcome. A waiter whose line
+    /// did not fit writes the next batch itself. So this returns `Ok` only once its own line is
+    /// in the journal, as `append_range_entry` does, and a caller that holds the key's slot lock
+    /// across the call still releases it only after its line is written.
+    ///
+    /// A failed batch sends its error to every waiter in it, and none is reported written. If
+    /// the write failed part-way, complete lines may precede the failure in the file; their
+    /// fills unpublish their `.bin`, so each such `Add` names a missing file, which
+    /// consolidation drops as stale, or a later fill's file, whose identity it does not match
+    /// (`JournalConsolidator::settle_identity_disputes`). A crash part-way through the write
+    /// leaves at most one torn last line, which readers skip and the next append separates
+    /// with a newline; the fills whose lines are missing left a `.bin` no journal names, as a
+    /// crash between one fill's rename and its append always has.
+    ///
+    /// After [`Self::close_grouped_appends`], every waiting call and every later one returns
+    /// `Err`, and nothing more is written for them. A waiting call reads its outcome as soon as
+    /// it is sent, without waiting for the append mutex.
+    pub(crate) async fn append_fill_entry_grouped(
+        &self,
+        cache_key: &str,
+        entry: JournalEntry,
+    ) -> Result<()> {
+        #[cfg(test)]
+        let _in_flight = group_commit_seam::fill_append_started(&self.journals_dir());
+        #[cfg(test)]
+        if GROUP_COMMIT_OFF {
+            return self.append_range_entry(cache_key, entry).await;
+        }
+        let mut line = serde_json::to_string(&entry).map_err(|e| {
+            error!(
+                "Failed to serialize journal entry: cache_key={}, error={}",
+                cache_key, e
+            );
+            ProxyError::CacheError(format!("Failed to serialize journal entry: {}", e))
+        })?;
+        line.push('\n');
+        let (done, mut outcome) = tokio::sync::oneshot::channel();
+        {
+            let mut queue = self.group.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.closed {
+                return Err(ProxyError::CacheError(GROUP_CLOSED.to_string()));
+            }
+            queue.waiting.push_back(GroupWaiter { line, done });
+        }
+        loop {
+            // An outcome sent while this waits for the mutex is read at once: a batch wrote the
+            // line, or `close_grouped_appends` failed it. So a fill failed at shutdown removes
+            // its `.bin` without queueing behind a batch still being written, which on a stalled
+            // volume can outlast `main`'s last await.
+            let _guard = tokio::select! {
+                biased;
+                result = &mut outcome => {
+                    return match result {
+                        Ok(result) => result.map_err(ProxyError::CacheError),
+                        Err(_) => Err(ProxyError::CacheError(format!(
+                            "grouped journal append ended without an outcome: cache_key={}",
+                            cache_key
+                        ))),
+                    };
+                }
+                guard = self.append_mutex.lock() => guard,
+            };
+            match outcome.try_recv() {
+                Ok(result) => return result.map_err(ProxyError::CacheError),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    return Err(ProxyError::CacheError(format!(
+                        "grouped journal append ended without an outcome: cache_key={}",
+                        cache_key
+                    )));
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+            }
+            let batch = self.take_group_batch();
+            if batch.is_empty() {
+                // This waiter is neither completed nor queued, which no path leaves: a batch
+                // and `close_grouped_appends` each send to every waiter they take.
+                return Err(ProxyError::CacheError(format!(
+                    "grouped journal append lost its line: cache_key={}",
+                    cache_key
+                )));
+            }
+            self.write_group_batch(batch).await;
+        }
+    }
+
+    /// The queued fill lines the next grouped append writes, oldest first, within
+    /// [`GROUP_COMMIT_MAX_LINES`] and [`GROUP_COMMIT_MAX_BYTES`] (at least one line).
+    fn take_group_batch(&self) -> Vec<GroupWaiter> {
+        let mut queue = self.group.lock().unwrap_or_else(|e| e.into_inner());
+        let mut batch = Vec::new();
+        let mut bytes = 0usize;
+        while let Some(next) = queue.waiting.front() {
+            if !batch.is_empty()
+                && (batch.len() >= GROUP_COMMIT_MAX_LINES
+                    || bytes + next.line.len() > GROUP_COMMIT_MAX_BYTES)
+            {
+                break;
+            }
+            bytes += next.line.len();
+            if let Some(waiter) = queue.waiting.pop_front() {
+                batch.push(waiter);
+            }
+        }
+        batch
+    }
+
+    /// Append `batch`'s lines in one write and send each waiter the outcome. The caller holds
+    /// the append mutex.
+    async fn write_group_batch(&self, batch: Vec<GroupWaiter>) {
+        let mut lines = String::with_capacity(batch.iter().map(|w| w.line.len()).sum());
+        for waiter in &batch {
+            lines.push_str(&waiter.line);
+        }
+        let result = self.append_lines_under_journal_lock(&lines).await;
+        match &result {
+            Ok(()) => debug!("Grouped journal append: lines={}", batch.len()),
+            Err(e) => error!(
+                "Grouped journal append failed: lines={}, error={}",
+                batch.len(),
+                e
+            ),
+        }
+        for waiter in batch {
+            let _ = waiter.done.send(result.clone());
+        }
+    }
+
+    /// `append_range_entry`'s write for newline-terminated `lines`: under `.journal.lock` to
+    /// the primary journal, or to a fresh journal file when the lock is busy. The caller holds
+    /// the append mutex.
+    async fn append_lines_under_journal_lock(
+        &self,
+        lines: &str,
+    ) -> std::result::Result<(), String> {
+        let journals_dir = self.journals_dir();
+        #[cfg(test)]
+        group_commit_seam::batch_started(&journals_dir, lines);
+        tokio::fs::create_dir_all(&journals_dir)
+            .await
+            .map_err(|e| format!("Failed to create journal directory: {}", e))?;
+        let primary_journal_path = journals_dir.join(format!("{}.journal", self.instance_id));
+        let lock_path = primary_journal_path.with_extension("journal.lock");
+        let lock_file = lock_journal_lock_file(&lock_path, false)
+            .map_err(|e| format!("Failed to open journal lock file: {}", e))?;
+        #[cfg(test)]
+        if group_commit_seam::fails_batch(&journals_dir) {
+            return Err("seam: grouped journal append failed".to_string());
+        }
+        if lock_file.is_some() {
+            if let Err(e) = Self::append_lines_to_primary(&primary_journal_path, lines).await {
+                crate::disk_cache::note_disk_full(&e, "journal.append");
+                return Err(format!("Failed to append to journal file: {}", e));
+            }
+        } else {
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let fresh_path =
+                journals_dir.join(format!("{}:{}.journal", self.instance_id, timestamp));
+            if let Err(e) = tokio::fs::write(&fresh_path, lines).await {
+                crate::disk_cache::note_disk_full(&e, "journal.append_fresh");
+                return Err(format!("Failed to write fresh journal file: {}", e));
+            }
+        }
+        refresh_ready_record(&journals_dir, &self.instance_id);
+        drop(lock_file);
+        Ok(())
+    }
+
+    /// `{cache_dir}/metadata/_journals`.
+    fn journals_dir(&self) -> PathBuf {
+        self.cache_dir.join("metadata").join("_journals")
+    }
+
+    /// Close grouped fill appends for shutdown: every waiting fill, and every later one, gets
+    /// `Err`, so each unpublishes its `.bin` while the runtime still runs it. A batch already
+    /// being written completes. Returns the waiting fills failed.
+    pub(crate) fn close_grouped_appends(&self) -> usize {
+        let waiting = {
+            let mut queue = self.group.lock().unwrap_or_else(|e| e.into_inner());
+            queue.closed = true;
+            std::mem::take(&mut queue.waiting)
+        };
+        let failed = waiting.len();
+        for waiter in waiting {
+            let _ = waiter.done.send(Err(GROUP_CLOSED.to_string()));
+        }
+        failed
     }
 
     /// Append multiple journal entries for a single cache key in one file operation.
@@ -1058,12 +1285,337 @@ impl JournalManager {
     }
 }
 
+/// Test seam for group commit, per journals directory a test watches: counts `.journal.lock`
+/// acquisitions, grouped batches and their largest line count, and fill appends in flight;
+/// optionally sleeps through the first acquisition (holding the lock and the append mutex, so
+/// later fills queue) and fails one numbered batch before it writes. Outside `cfg(test)` there
+/// is no call and no code.
+#[cfg(test)]
+pub(crate) mod group_commit_seam {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// What the seam counted for one watched directory.
+    #[derive(Debug, Default, Clone)]
+    pub(crate) struct Counts {
+        pub(crate) lock_acquisitions: u64,
+        pub(crate) batches: u64,
+        pub(crate) max_batch_lines: u64,
+        pub(crate) in_flight: u64,
+        pub(crate) peak_in_flight: u64,
+    }
+    struct State {
+        pause_first_lock: Option<Duration>,
+        fail_batch: Option<u64>,
+        counts: Counts,
+    }
+    static WATCHED: Mutex<Option<HashMap<PathBuf, State>>> = Mutex::new(None);
+
+    fn with<R>(dir: &Path, f: impl FnOnce(&mut State) -> R) -> Option<R> {
+        let mut watched = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+        watched.as_mut().and_then(|m| m.get_mut(dir)).map(f)
+    }
+
+    /// Watch journals directory `dir` until the guard drops. The first lock acquisition in it
+    /// sleeps `pause_first_lock`; batch number `fail_batch` (from 1) fails before it writes.
+    pub(crate) fn watch(
+        dir: &Path,
+        pause_first_lock: Option<Duration>,
+        fail_batch: Option<u64>,
+    ) -> Guard {
+        WATCHED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(
+                dir.to_path_buf(),
+                State {
+                    pause_first_lock,
+                    fail_batch,
+                    counts: Counts::default(),
+                },
+            );
+        Guard(dir.to_path_buf())
+    }
+
+    pub(crate) struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(m) = WATCHED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                m.remove(&self.0);
+            }
+        }
+    }
+
+    /// The counts for `dir`, zero when it is not watched.
+    pub(crate) fn counts(dir: &Path) -> Counts {
+        with(dir, |s| s.counts.clone()).unwrap_or_default()
+    }
+
+    pub(super) fn lock_acquired(lock_path: &Path) {
+        let Some(dir) = lock_path.parent() else {
+            return;
+        };
+        let pause = with(dir, |s| {
+            s.counts.lock_acquisitions += 1;
+            s.pause_first_lock.take()
+        })
+        .flatten();
+        if let Some(pause) = pause {
+            std::thread::sleep(pause);
+        }
+    }
+
+    pub(super) fn batch_started(dir: &Path, lines: &str) {
+        let n = lines.matches('\n').count() as u64;
+        with(dir, |s| {
+            s.counts.batches += 1;
+            s.counts.max_batch_lines = s.counts.max_batch_lines.max(n);
+        });
+    }
+
+    pub(super) fn fails_batch(dir: &Path) -> bool {
+        with(dir, |s| s.fail_batch == Some(s.counts.batches)).unwrap_or(false)
+    }
+
+    /// One fill append in flight in a watched directory, until it drops.
+    pub(crate) struct InFlight(PathBuf);
+    impl Drop for InFlight {
+        fn drop(&mut self) {
+            with(&self.0, |s| s.counts.in_flight -= 1);
+        }
+    }
+
+    pub(super) fn fill_append_started(dir: &Path) -> Option<InFlight> {
+        with(dir, |s| {
+            s.counts.in_flight += 1;
+            s.counts.peak_in_flight = s.counts.peak_in_flight.max(s.counts.in_flight);
+        })
+        .map(|()| InFlight(dir.to_path_buf()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::compression::CompressionAlgorithm;
     use tempfile::TempDir;
 
+    fn grouped_test_entry(key: &str) -> JournalEntry {
+        JournalEntry {
+            timestamp: SystemTime::now(),
+            instance_id: "grouped-test-instance".to_string(),
+            cache_key: key.to_string(),
+            range_spec: create_test_range_spec(),
+            operation: JournalOperation::Add,
+            range_file_path: String::new(),
+            metadata_version: 1,
+            new_ttl_secs: None,
+            object_ttl_secs: Some(3600),
+            access_increment: None,
+            object_metadata: None,
+            fill_witness: None,
+        }
+    }
+
+    /// The cache keys of every journal line in `journals_dir`.
+    fn journaled_keys(journals_dir: &Path) -> std::collections::HashSet<String> {
+        let mut keys = std::collections::HashSet::new();
+        for file in std::fs::read_dir(journals_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if !file.file_name().to_string_lossy().ends_with(".journal") {
+                continue;
+            }
+            for line in std::fs::read_to_string(file.path())
+                .unwrap_or_default()
+                .lines()
+            {
+                if let Ok(entry) = serde_json::from_str::<JournalEntry>(line) {
+                    keys.insert(entry.cache_key);
+                }
+            }
+        }
+        keys
+    }
+
+    /// A grouped batch whose write fails sends the error to every fill in that batch and to no
+    /// other, and a fill is reported written exactly when its line is in the journal.
+    ///
+    /// Fixture: the first `.journal.lock` acquisition sleeps 150 ms, so the five fills started
+    /// during it queue and form batch 2, which the seam fails before it writes. Vacuity: batch
+    /// 2 must hold more than one line, and both outcomes must occur.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_grouped_batch_fails_every_fill_in_it_and_no_other() {
+        let temp = TempDir::new().unwrap();
+        let jm = Arc::new(JournalManager::new(
+            temp.path().to_path_buf(),
+            "grouped-test-instance".to_string(),
+        ));
+        let dir = temp.path().join("metadata").join("_journals");
+        let _seam =
+            group_commit_seam::watch(&dir, Some(std::time::Duration::from_millis(150)), Some(2));
+        let mut tasks = Vec::new();
+        for i in 0..6 {
+            let jm = Arc::clone(&jm);
+            let key = format!("grouped-bucket/k{i}");
+            tasks.push(tokio::spawn(async move {
+                let r = jm
+                    .append_fill_entry_grouped(&key, grouped_test_entry(&key))
+                    .await;
+                (key, r)
+            }));
+            if i == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+        }
+        let mut outcomes = Vec::new();
+        for t in tasks {
+            outcomes.push(t.await.unwrap());
+        }
+        let counts = group_commit_seam::counts(&dir);
+        let journaled = journaled_keys(&dir);
+        let failed = outcomes.iter().filter(|(_, r)| r.is_err()).count();
+        println!("outcomes {outcomes:?}; counts {counts:?}; journaled {journaled:?}");
+        assert!(
+            counts.max_batch_lines >= 2 && failed >= 2 && failed < outcomes.len(),
+            "fixture precondition: a batch of several lines failed and another was written \
+             (counts {counts:?}, failed {failed})"
+        );
+        for (key, result) in &outcomes {
+            assert_eq!(
+                result.is_ok(),
+                journaled.contains(key),
+                "A FILL WAS REPORTED {} BUT ITS LINE IS {} THE JOURNAL: key={key}",
+                if result.is_ok() { "WRITTEN" } else { "FAILED" },
+                if journaled.contains(key) {
+                    "IN"
+                } else {
+                    "NOT IN"
+                }
+            );
+        }
+    }
+
+    /// Shutdown's close fails every fill still queued for a grouped append and every later one,
+    /// without writing their lines; the fill whose batch is already being written completes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn closing_grouped_appends_fails_queued_and_later_fills_unwritten() {
+        let temp = TempDir::new().unwrap();
+        let jm = Arc::new(JournalManager::new(
+            temp.path().to_path_buf(),
+            "grouped-test-instance".to_string(),
+        ));
+        let dir = temp.path().join("metadata").join("_journals");
+        let _seam =
+            group_commit_seam::watch(&dir, Some(std::time::Duration::from_millis(200)), None);
+        let mut tasks = Vec::new();
+        for i in 0..3 {
+            let jm = Arc::clone(&jm);
+            let key = format!("grouped-bucket/c{i}");
+            tasks.push(tokio::spawn(async move {
+                let r = jm
+                    .append_fill_entry_grouped(&key, grouped_test_entry(&key))
+                    .await;
+                (key, r)
+            }));
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        let failed = jm.close_grouped_appends();
+        let later = jm
+            .append_fill_entry_grouped(
+                "grouped-bucket/late",
+                grouped_test_entry("grouped-bucket/late"),
+            )
+            .await;
+        let mut outcomes = Vec::new();
+        for t in tasks {
+            outcomes.push(t.await.unwrap());
+        }
+        let journaled = journaled_keys(&dir);
+        println!(
+            "failed {failed}; outcomes {outcomes:?}; later {later:?}; journaled {journaled:?}"
+        );
+        assert_eq!(
+            failed, 2,
+            "the two fills queued behind the paused batch are failed"
+        );
+        assert!(
+            outcomes[0].1.is_ok(),
+            "the fill already being written completes"
+        );
+        assert!(
+            outcomes[1..].iter().all(|(_, r)| r.is_err()) && later.is_err(),
+            "QUEUED OR LATER FILLS WERE NOT FAILED BY THE SHUTDOWN CLOSE"
+        );
+        let expected: std::collections::HashSet<String> =
+            ["grouped-bucket/c0".to_string()].into_iter().collect();
+        assert_eq!(
+            journaled, expected,
+            "only the completed fill's line is journaled"
+        );
+    }
+    /// A fill failed by shutdown's close returns at once, without waiting for the append mutex
+    /// that a batch still being written holds (a stalled volume, here a 3 s pause at the
+    /// batch's journal-lock acquisition).
+    ///
+    /// RED SIDE: the outcome read only under the mutex (the `select!`'s outcome arm never
+    /// ready): the failed fills return only when the paused batch ends. Vacuity: both fills
+    /// must be queued behind the paused batch when the close runs (it fails 2), and that batch
+    /// must still be running when they return.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_fill_failed_by_the_close_returns_without_waiting_for_the_append_mutex() {
+        const PAUSE: std::time::Duration = std::time::Duration::from_secs(3);
+        let temp = TempDir::new().unwrap();
+        let jm = Arc::new(JournalManager::new(
+            temp.path().to_path_buf(),
+            "grouped-test-instance".to_string(),
+        ));
+        let dir = temp.path().join("metadata").join("_journals");
+        let _seam = group_commit_seam::watch(&dir, Some(PAUSE), None);
+        let mut tasks = Vec::new();
+        for i in 0..3 {
+            let jm = Arc::clone(&jm);
+            let key = format!("grouped-bucket/m{i}");
+            tasks.push(tokio::spawn(async move {
+                let r = jm
+                    .append_fill_entry_grouped(&key, grouped_test_entry(&key))
+                    .await;
+                (key, r)
+            }));
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        let failed = jm.close_grouped_appends();
+        assert_eq!(
+            failed, 2,
+            "fixture precondition: two fills queued behind the paused batch"
+        );
+        let leader = tasks.remove(0);
+        let mut outcomes = Vec::new();
+        for t in tasks {
+            outcomes.push(tokio::time::timeout(std::time::Duration::from_secs(1), t).await);
+        }
+        let leader_running = !leader.is_finished();
+        println!(
+            "outcomes within 1 s of the close {outcomes:?}; batch still running {leader_running}"
+        );
+        assert!(
+            outcomes.iter().all(|o| matches!(o, Ok(Ok((_, Err(_)))))),
+            "A FILL FAILED BY THE SHUTDOWN CLOSE WAITED FOR THE APPEND MUTEX: no failed outcome \
+             within 1 s of the close while the paused batch held the mutex ({outcomes:?})"
+        );
+        assert!(
+            leader_running,
+            "fixture precondition: the paused batch was still being written when the failed \
+             fills returned"
+        );
+        let (_, r) = leader.await.unwrap();
+        assert!(r.is_ok(), "the fill already being written completes");
+    }
     fn create_test_range_spec() -> RangeSpec {
         let now = SystemTime::now();
         RangeSpec {
@@ -1890,36 +2442,6 @@ mod tests {
     }
 
     #[test]
-    fn test_journal_entry_serialization_with_ttl_refresh() {
-        let range_spec = create_test_range_spec();
-        let entry = JournalEntry {
-            timestamp: SystemTime::now(),
-            instance_id: "test-instance".to_string(),
-            cache_key: "test-bucket/test-object".to_string(),
-            range_spec,
-            operation: JournalOperation::TtlRefresh,
-            range_file_path: String::new(),
-            metadata_version: 0,
-            new_ttl_secs: Some(7200),
-            object_ttl_secs: None,
-            access_increment: None,
-            object_metadata: None,
-            fill_witness: None,
-        };
-
-        // Test serialization
-        let json = serde_json::to_string(&entry).unwrap();
-        assert!(json.contains("TtlRefresh"));
-        assert!(json.contains("7200"));
-
-        // Test deserialization
-        let deserialized: JournalEntry = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.operation, JournalOperation::TtlRefresh);
-        assert_eq!(deserialized.new_ttl_secs, Some(7200));
-        assert_eq!(deserialized.access_increment, None);
-    }
-
-    #[test]
     fn test_journal_entry_serialization_with_access_update() {
         let range_spec = create_test_range_spec();
         let entry = JournalEntry {
@@ -2000,7 +2522,7 @@ mod tests {
     use quickcheck_macros::quickcheck;
 
     /// **Feature: journal-based-metadata-updates, Property 4: Journal Entry Serialization Round-Trip**
-    /// *For any* valid JournalEntry (including new TtlRefresh and AccessUpdate operations),
+    /// *For any* valid JournalEntry (including AccessUpdate operations),
     /// serializing to JSON and deserializing back shall produce an equivalent entry.
     /// **Validates: Requirements 1.4**
     #[quickcheck]
@@ -2016,19 +2538,16 @@ mod tests {
         // Generate valid range (end must be >= start)
         let range_end = range_start.saturating_add(range_end_offset);
 
-        // Generate operation type (0-3 for Add, Remove, TtlRefresh, AccessUpdate)
-        let operation = match operation_type % 4 {
+        // Generate operation type (0-2 for Add, Remove, AccessUpdate)
+        let operation = match operation_type % 3 {
             0 => JournalOperation::Add,
             1 => JournalOperation::Remove,
-            2 => JournalOperation::TtlRefresh,
-            3 => JournalOperation::AccessUpdate,
+            2 => JournalOperation::AccessUpdate,
             _ => unreachable!(),
         };
-
-        // For TtlRefresh, ensure new_ttl_secs is set; for AccessUpdate, ensure access_increment is set
+        // For AccessUpdate, ensure access_increment is set; new_ttl_secs is carried as given
         let (final_ttl, final_increment) = match operation {
-            JournalOperation::TtlRefresh => (Some(new_ttl_secs.unwrap_or(3600)), None),
-            JournalOperation::AccessUpdate => (None, Some(access_increment.unwrap_or(1))),
+            JournalOperation::AccessUpdate => (new_ttl_secs, Some(access_increment.unwrap_or(1))),
             _ => (None, None),
         };
 

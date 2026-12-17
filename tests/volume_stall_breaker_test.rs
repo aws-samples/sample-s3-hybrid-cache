@@ -48,6 +48,10 @@ const MARGIN: Duration = Duration::from_millis(300);
 const LANDING: Duration = Duration::from_secs(20);
 /// Per-request ceiling, far past either bound.
 const STEP: Duration = Duration::from_secs(30);
+/// How many times the seed fixture re-GETs a key that still has no `.meta` after a wait. A seed
+/// fill can end without a journal line by design (its slot lock not taken within the fill's 5 s
+/// budget, an unestablished witness, a dropped publish), and only another GET fills it again.
+const SEED_REGETS: usize = 3;
 
 // ── Mock S3 ─────────────────────────────────────────────────────────────────
 
@@ -230,7 +234,6 @@ struct Answer {
 fn config_for(dir: &Path, mock_host: &str, write_cache_enabled: bool) -> Arc<Config> {
     let mut config = Config::default();
     config.cache.cache_dir = dir.to_path_buf();
-    config.cache.ram_cache_enabled = false;
     config.cache.write_cache_enabled = write_cache_enabled;
     config.cache.read_cache_enabled = true;
     config.cache.download_coordination.enabled = false;
@@ -256,8 +259,6 @@ async fn start_proxy(
     let config = config_for(dir, mock_host, write_cache_enabled);
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         config.cache.cache_dir.clone(),
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         config.compression.threshold,
@@ -278,7 +279,6 @@ async fn start_proxy(
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         config.cache.ram_cache_flush_interval,
-        config.cache.ram_cache_shard_count,
         config.connection_pool.upstream_first_byte_timeout,
     ));
     let inflight_ledger = Arc::new(s3_proxy::inflight_ledger::InflightLedger::new(
@@ -578,6 +578,14 @@ impl Harness {
     /// GET every one of `objects` through A until each has a `.meta` on the volume, then stop
     /// A's consolidation loop, as `cache_through_a` does for one key.
     async fn cache_all_through_a(&self, objects: &[String]) {
+        self.seed_through_a(objects).await;
+        if let Err(diagnosis) = self.settle_seeded(objects, LANDING).await {
+            panic!("{}", diagnosis);
+        }
+    }
+
+    /// Put every one of `objects` in the mock and GET each once through A, 16 at a time.
+    async fn seed_through_a(&self, objects: &[String]) {
         use futures::StreamExt;
         for object in objects {
             self.mock.put(object, &format!("version one of {}", object));
@@ -588,26 +596,121 @@ impl Harness {
                 assert_eq!(answer.status, StatusCode::OK, "seed GET {}", object);
             })
             .await;
+    }
+
+    /// The seeded keys of `objects` with no `.meta` on the volume once `landing` has passed, or
+    /// none as soon as every key has one.
+    async fn without_meta_after(&self, objects: &[String], landing: Duration) -> Vec<String> {
         let start = Instant::now();
         loop {
-            let missing = objects
+            let missing: Vec<String> = objects
                 .iter()
                 .filter(|o| !self.meta_path(o).exists())
-                .count();
-            if missing == 0 {
+                .cloned()
+                .collect();
+            if missing.is_empty() || start.elapsed() >= landing {
+                return missing;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Wait for every seeded key's `.meta`, re-GETting through A each key still without one, up
+    /// to [`SEED_REGETS`] times, each followed by another wait of `landing`. Then stop A's
+    /// consolidation loop. `Ok` names the keys a re-GET healed, each with what its first wait
+    /// left behind; `Err` is the fixture failure, naming each key still without a `.meta` and
+    /// what it left: a journal line never folded is a product leak, no `.bin` and no journal
+    /// line is a fill dropped on every GET. A key that has a journal line and no `.meta` when
+    /// the first wait ends fails at once and is never re-GET, so a fold that lands only later
+    /// cannot pass as a healed drop.
+    async fn settle_seeded(
+        &self,
+        objects: &[String],
+        landing: Duration,
+    ) -> Result<Vec<(String, String)>, String> {
+        let mut missing = self.without_meta_after(objects, landing).await;
+        let healed_candidates: Vec<(String, String)> = missing
+            .iter()
+            .map(|o| (o.clone(), self.seed_diagnosis(o)))
+            .collect();
+        if healed_candidates
+            .iter()
+            .any(|(_, d)| d.starts_with("JOURNALED BUT NEVER FOLDED"))
+        {
+            return Err(format!(
+                "fixture: {} of {} keys never got a .meta on the volume, after 0 re-GET round(s) \
+                 (a key journaled and unfolded after the first wait is never re-GET): {}",
+                healed_candidates.len(),
+                objects.len(),
+                healed_candidates
+                    .iter()
+                    .map(|(o, d)| format!("{}: {}", o, d))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+        for _ in 0..SEED_REGETS {
+            if missing.is_empty() {
                 break;
             }
-            assert!(
-                start.elapsed() < LANDING,
-                "fixture: {} of {} keys never got a .meta on the volume",
-                missing,
-                objects.len()
+            for object in &missing {
+                let (_, answer) = self.probe(&self.a, object).await;
+                assert_eq!(answer.status, StatusCode::OK, "seed re-GET {}", object);
+            }
+            missing = self.without_meta_after(&missing, landing).await;
+        }
+        if !missing.is_empty() {
+            return Err(format!(
+                "fixture: {} of {} keys never got a .meta on the volume, after {} re-GET round(s): {}",
+                missing.len(),
+                objects.len(),
+                SEED_REGETS,
+                missing
+                    .iter()
+                    .map(|o| format!("{}: {}", o, self.seed_diagnosis(o)))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+        let healed: Vec<(String, String)> = healed_candidates
+            .into_iter()
+            .filter(|(o, _)| self.meta_path(o).exists())
+            .collect();
+        for (object, before) in &healed {
+            eprintln!(
+                "fixture: {} had no .meta after the first wait ({}); a re-GET healed it",
+                object, before
             );
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         self.stop_consolidation.store(true, Ordering::SeqCst);
         // Let a cycle already running finish.
         tokio::time::sleep(Duration::from_millis(400)).await;
+        Ok(healed)
+    }
+
+    /// What `object` left on the volume besides a `.meta`: whether it has a `.bin`, and whether
+    /// any instance's journal holds a line for its cache key.
+    fn seed_diagnosis(&self, object: &str) -> String {
+        let leaf = object.rsplit('/').next().unwrap_or(object);
+        let bin = self
+            .cache_files(leaf)
+            .iter()
+            .any(|p| p.extension().is_some_and(|e| e == "bin"));
+        let needle = format!("\"cache_key\":\"{}\"", self.cache_key_of(object));
+        let journaled = std::fs::read_dir(self.dir.path().join("metadata").join("_journals"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+            .any(|text| text.lines().any(|line| line.contains(&needle)));
+        match (journaled, bin) {
+            (true, _) => format!(
+                "JOURNALED BUT NEVER FOLDED (a journal line names it, .bin {}): a product leak",
+                if bin { "present" } else { "absent" }
+            ),
+            (false, true) => "a .bin and no journal line: the fill published no record".to_string(),
+            (false, false) => "no .bin and no journal line: the fill was dropped".to_string(),
+        }
     }
 
     /// Per key, the two outcomes `invalidate_cache_keys` produces once B has answered a write of
@@ -1989,4 +2092,98 @@ async fn a_delete_objects_with_a_stalled_marker_read_and_held_slots_is_answered_
         ),
     );
     c.finish();
+}
+
+/// The seed fixture heals a fill dropped by design. One key's slot lock is held through its seed
+/// GET and for 7 s after, past the fill's 5 s slot budget, so its fill ends without a journal
+/// line and the key has no `.meta` until it is read again. The fixture must re-GET it and pass,
+/// and must have seen it missing after its first wait, so the re-GET was reached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_seed_fixture_re_gets_a_key_whose_fill_was_dropped() {
+    let h = harness().await;
+    let objects: Vec<String> = (0..1000)
+        .map(|i| format!("seed-heal/k{:04}.bin", i))
+        .collect();
+    let held = hold_slot(&h, &objects[0]);
+    h.seed_through_a(&objects).await;
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    drop(held);
+    let healed = h
+        .settle_seeded(&objects, LANDING)
+        .await
+        .unwrap_or_else(|diagnosis| panic!("{}", diagnosis));
+    assert!(
+        healed.iter().any(|(o, _)| o == &objects[0]),
+        "fixture: {} had a .meta after its first wait, so the held slot never dropped its fill \
+         (healed: {:?})",
+        objects[0],
+        healed
+    );
+}
+
+/// A key journaled and never folded fails the seed fixture with that diagnosis rather than
+/// passing on a re-GET. A's consolidation is stopped before the seed, so every seed fill's
+/// journal line stays unfolded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_seed_fixture_names_a_journaled_key_that_never_folds() {
+    let h = harness().await;
+    h.stop_consolidation.store(true, Ordering::SeqCst);
+    // Let a cycle already running finish.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let objects: Vec<String> = (0..3).map(|i| format!("seed-leak/k{:04}.bin", i)).collect();
+    h.seed_through_a(&objects).await;
+    let diagnosis = h
+        .settle_seeded(&objects, Duration::from_secs(2))
+        .await
+        .expect_err("the fixture passed with no consolidator to fold the seed fills");
+    assert!(
+        diagnosis.contains("fixture: 3 of 3 keys never got a .meta")
+            && diagnosis.matches("JOURNALED BUT NEVER FOLDED").count() == 3,
+        "the fixture failed without naming every key journaled and never folded: {}",
+        diagnosis
+    );
+}
+
+/// A key journaled and still unfolded when the first wait ends fails the seed fixture even when
+/// its fold lands later, so a slow fold cannot pass as a healed drop. A's consolidation is
+/// stopped before the seed; B's consolidator starts folding only after the first wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_seed_fixture_fails_a_journaled_key_whose_fold_is_late() {
+    let h = harness().await;
+    h.stop_consolidation.store(true, Ordering::SeqCst);
+    // Let a cycle already running finish.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let objects: Vec<String> = (0..3).map(|i| format!("seed-late/k{:04}.bin", i)).collect();
+    h.seed_through_a(&objects).await;
+    let first_wait = Duration::from_secs(2);
+    let consolidator =
+        h.b.cache
+            .get_journal_consolidator()
+            .await
+            .expect("fixture: B has a journal consolidator");
+    let late_fold = tokio::spawn(async move {
+        tokio::time::sleep(first_wait + Duration::from_millis(500)).await;
+        loop {
+            let _ = consolidator.run_consolidation_cycle().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let outcome = h.settle_seeded(&objects, first_wait).await;
+    let start = Instant::now();
+    while start.elapsed() < LANDING && objects.iter().any(|o| !h.meta_path(o).exists()) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    late_fold.abort();
+    assert!(
+        objects.iter().all(|o| h.meta_path(o).exists()),
+        "fixture: the late fold never gave every key a .meta, so this is the never-folded case"
+    );
+    let diagnosis = outcome.expect_err(
+        "the fixture passed keys journaled and unfolded after its first wait: a later fold healed them",
+    );
+    assert!(
+        diagnosis.matches("JOURNALED BUT NEVER FOLDED").count() == 3,
+        "the fixture failed without naming every key journaled at its first wait: {}",
+        diagnosis
+    );
 }

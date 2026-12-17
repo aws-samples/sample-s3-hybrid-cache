@@ -24,9 +24,8 @@
 //! object path is therefore a direct, behavioral measure of "served from cache"
 //! vs "fetched from S3".
 //!
-//! Determinism: download coordination and the RAM cache are disabled (mirroring
-//! the resolve-once test) so each cache miss is an independent, observable S3
-//! fetch and there is no background promotion to confound the count. The rules
+//! Determinism: download coordination is disabled (mirroring the resolve-once
+//! test) so each cache miss is an independent, observable S3 fetch. The rules
 //! file is written *before* the cache infra is built and the bucket-settings
 //! staleness threshold is `Duration::ZERO`, so the rules load on first access.
 //! Buffered GET responses are cached synchronously by the production path (the
@@ -38,6 +37,7 @@
 //! 3.1–3.3 (first-match-per-field resolution), 9.1/9.6 (cache-key matching
 //! surface, case-sensitive).**
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::net::SocketAddr;
@@ -69,16 +69,14 @@ use common::{StubResponse, StubS3Client};
 /// cached object is a real range and the buffered-cache store path runs.
 const OBJECT_BODY: &[u8] = b"glob-rule-behavior-test-object-body-0123456789";
 
-/// Config with download coordination and RAM cache disabled (so every cache
-/// miss is an independent, observable S3 fetch and nothing is promoted in the
-/// background), and a `Duration::ZERO` bucket-settings staleness threshold so
+/// Config with download coordination disabled (so every cache miss is an
+/// independent, observable S3 fetch), and a `Duration::ZERO` bucket-settings staleness threshold so
 /// the `cache_rules.json` written before infra construction loads on first
 /// access (mirrors `test_manager_always_reload` in `bucket_settings.rs`).
 fn behavior_config(cache_dir: std::path::PathBuf) -> Arc<Config> {
     let mut config = Config::default();
     config.cache.cache_dir = cache_dir;
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.bucket_settings_staleness_threshold = Duration::ZERO;
     config.cache.max_cache_size = 64 * 1024 * 1024;
     // Global default read caching stays enabled (the on side of the contrast).
@@ -102,8 +100,6 @@ async fn make_cache_infra(
 ) {
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         config.cache.cache_dir.clone(),
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -124,7 +120,6 @@ async fn make_cache_infra(
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         Duration::from_secs(10),
-        64,                                // ram_cache_shard_count
         std::time::Duration::from_secs(5), // upstream_first_byte_timeout
     ));
 
@@ -715,7 +710,6 @@ fn behavior_config_mode_b(cache_dir: std::path::PathBuf) -> Arc<Config> {
     let mut config = Config::default();
     config.cache.cache_dir = cache_dir;
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.bucket_settings_staleness_threshold = Duration::ZERO;
     config.cache.max_cache_size = 64 * 1024 * 1024;
     config.cache.read_cache_enabled = true;

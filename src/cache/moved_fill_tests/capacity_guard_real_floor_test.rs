@@ -226,7 +226,7 @@ async fn guard_refuses_at_the_real_floor_of_a_small_filesystem() {
     );
     df(&mount, "start");
 
-    let mut m = DiskCacheManager::new(cache_dir.clone(), false, 1024, false, 1_048_576);
+    let mut m = DiskCacheManager::new(cache_dir.clone(), false, false, 1_048_576);
     m.set_disk_safety_free_space_floor(floor);
     m.initialize().await.expect("initialize");
     // The process-wide guard the store path consults: same directory, same floor.

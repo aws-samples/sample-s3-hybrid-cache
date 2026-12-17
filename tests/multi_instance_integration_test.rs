@@ -3,6 +3,7 @@
 //! These tests validate coordination between multiple proxy instances
 //! using shared cache volumes, write lock coordination, and cache consistency.
 
+#[path = "common/common.rs"]
 mod common;
 use common::StoredObjectRead;
 
@@ -34,7 +35,10 @@ struct MultiInstanceTestConfig {
     _temp_dir: TempDir,
     shared_cache_dir: PathBuf,
     instance_count: usize,
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "recorded with the configuration; the tests size their objects from test_data"
+    )]
     test_object_size: usize,
     test_data: Vec<u8>,
 }
@@ -58,8 +62,6 @@ fn create_shared_cache_config(shared_dir: PathBuf, _instance_id: &str) -> CacheC
     CacheConfig {
         cache_dir: shared_dir,
         max_cache_size: 100 * 1024 * 1024, // 100MB
-        ram_cache_enabled: true,
-        max_ram_cache_size: 50 * 1024 * 1024, // 50MB
         eviction_algorithm: EvictionAlgorithm::TinyLFU,
         write_cache_enabled: true,
         write_cache_percent: 10.0,
@@ -73,7 +75,6 @@ fn create_shared_cache_config(shared_dir: PathBuf, _instance_id: &str) -> CacheC
         shared_storage: SharedStorageConfig::default(),
         range_merge_gap_threshold: 256 * 1024, // 256KB
         ram_cache_flush_interval: Duration::from_secs(60),
-        ram_cache_verification_interval: Duration::from_secs(1),
         incomplete_upload_ttl: Duration::from_secs(86400), // 1 day
         initialization: s3_proxy::config::InitializationConfig::default(),
         cache_bypass_headers_enabled: true,
@@ -88,7 +89,6 @@ fn create_shared_cache_config(shared_dir: PathBuf, _instance_id: &str) -> CacheC
         download_coordination: s3_proxy::config::DownloadCoordinationConfig::default(),
         evaluate_conditions_from_cache: false,
         trust_unverified_ranges: false,
-        ram_cache_shard_count: 64,
         max_complete_body_bytes: 10 * 1024 * 1024, // 10 MiB
         max_metadata_file_bytes: 4 * 1024 * 1024,  // 4 MiB
         metadata_io_concurrency: 32,
@@ -106,11 +106,7 @@ impl TestProxyInstance {
     fn new(shared_cache_dir: PathBuf, instance_id: String) -> Self {
         let cache_config = create_shared_cache_config(shared_cache_dir, &instance_id);
 
-        let cache_manager = CacheManager::new_with_defaults(
-            cache_config.cache_dir.clone(),
-            cache_config.ram_cache_enabled,
-            cache_config.max_ram_cache_size,
-        );
+        let cache_manager = CacheManager::new_with_defaults(cache_config.cache_dir.clone());
 
         Self {
             instance_id,
@@ -328,8 +324,8 @@ async fn test_cache_consistency_across_instances() {
 }
 
 #[tokio::test]
-async fn test_ram_cache_coordination() {
-    // Test RAM cache coordination across instances
+async fn test_two_instances_read_the_same_cached_object() {
+    // A write through one instance is read back by it and by a second instance
     let test_config = MultiInstanceTestConfig::default();
 
     // Clean up and create shared cache directory
@@ -340,7 +336,6 @@ async fn test_ram_cache_coordination() {
         }
     }
 
-    // Create instances with RAM cache enabled
     let instance1 = TestProxyInstance::new(
         test_config.shared_cache_dir.clone(),
         "ram-instance-1".to_string(),
@@ -350,12 +345,8 @@ async fn test_ram_cache_coordination() {
         "ram-instance-2".to_string(),
     );
 
-    // Verify instances are created with RAM cache configuration
-    println!("Instance 1 created with RAM cache configuration");
-    println!("Instance 2 created with RAM cache configuration");
-
     let cache_key = "ram-test/object";
-    let test_data = b"RAM cache coordination test data".to_vec();
+    let test_data = b"two-instance read test data".to_vec();
     let metadata = CacheMetadata {
         etag: "ram-etag".to_string(),
         last_modified: "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
@@ -366,21 +357,19 @@ async fn test_ram_cache_coordination() {
         last_accessed: std::time::SystemTime::now(),
     };
 
-    // Instance 1 writes to cache (both RAM and disk)
+    // Instance 1 writes to the cache
     instance1
         .write_to_cache(cache_key, &test_data, metadata.clone())
         .await
         .expect("Failed to write to cache");
 
-    // Instance 1 should be able to read from RAM cache
-    let ram_data1 = instance1
+    let data1 = instance1
         .read_from_cache(cache_key)
         .await
-        .expect("Failed to read from RAM cache");
-    assert!(ram_data1.is_some(), "Instance 1 should read from RAM cache");
-    assert_eq!(ram_data1.unwrap(), test_data, "RAM cache data should match");
-
-    // Instance 2 should read from disk cache (RAM cache is per-instance)
+        .expect("Failed to read from the cache");
+    assert!(data1.is_some(), "Instance 1 should read its write back");
+    assert_eq!(data1.unwrap(), test_data, "cached data should match");
+    // Instance 2 reads the same object from the shared cache volume
     let disk_data2 = instance2
         .read_from_cache(cache_key)
         .await
@@ -395,7 +384,7 @@ async fn test_ram_cache_coordination() {
         "Disk cache data should match"
     );
 
-    println!("RAM cache coordination test passed");
+    println!("Two-instance read test passed");
 }
 
 #[tokio::test]

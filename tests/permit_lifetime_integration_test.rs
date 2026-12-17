@@ -5,7 +5,7 @@
 //!
 //! `PermitBody` itself is already exhaustively unit-tested in
 //! `src/permit_body.rs` (frames unchanged, released on completion, released on
-//! early drop, `None` is a no-op, shared-permit multi-holder semantics, error
+//! early drop, `None` is a no-op, error
 //! frames pass through). What those tests cannot prove is that the *production
 //! request path* actually attaches the real per-request `OwnedSemaphorePermit`
 //! at the sites the design calls out, end to end, through `HttpProxy::handle_request`.
@@ -34,10 +34,10 @@
 //!   coverage — a semaphore of size 1 with a slow first request in flight, and a
 //!   concurrent second request that must be shed 503/SlowDown/Retry-After.
 //! - **Requirement 9.5** (permits return to the configured total once requests
-//!   and Commit_Phase tasks complete): direct coverage — after a cache-populating
-//!   GET's background commit task finishes, `available_permits()` is back at
-//!   the configured total, proving the Commit_Phase share (task 15) actually
-//!   releases rather than leaking.
+//!   complete): direct coverage for the two ranged GET-miss fills, unsigned and
+//!   signed, whose cache commits outlive their responses. The stub streams their
+//!   206 bodies; with each commit held at the key's slot lock, the permit is back
+//!   once the response has completed, before the commit lands.
 //! - **S2** (`serve_range_from_cache`'s disk-streaming path, `permit_body.rs`
 //!   design table entry) is reachable through this harness without a fake S3,
 //!   because S2 streams from the *disk cache*, not from S3: seed an object via a
@@ -67,6 +67,7 @@
 //! `src/tls_proxy_listener.rs:227-238`: the call site passes `request_semaphore`
 //! straight through with no permit-affecting logic of its own.
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::net::SocketAddr;
@@ -106,7 +107,7 @@ static LARGE_OBJECT_BODY: [u8; LARGE_OBJECT_SIZE] = {
     buf
 };
 
-/// Config with download coordination and RAM cache disabled — mirrors
+/// Config with download coordination disabled — mirrors
 /// `cache_match_patterns_behavior_test.rs`'s `behavior_config` — plus a
 /// disk-streaming threshold small enough that `LARGE_OBJECT_SIZE` takes the
 /// streaming branch in `serve_range_from_cache` (S2) rather than the buffered
@@ -118,7 +119,6 @@ fn permit_test_config(
     let mut config = Config::default();
     config.cache.cache_dir = cache_dir;
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.bucket_settings_staleness_threshold = Duration::ZERO;
     config.cache.max_cache_size = 64 * 1024 * 1024;
     config.cache.read_cache_enabled = true;
@@ -141,8 +141,6 @@ async fn make_cache_infra(
 ) {
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         config.cache.cache_dir.clone(),
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -163,7 +161,6 @@ async fn make_cache_infra(
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         Duration::from_secs(10),
-        64,
         std::time::Duration::from_secs(5),
     ));
 
@@ -320,11 +317,8 @@ fn large_object_stub() -> StubS3Client {
 
 /// A single small buffered GET must release its permit by the time the
 /// response has been returned to the client — `available_permits()` is back
-/// at the configured total immediately after the request completes, with no
-/// background task outstanding to account for (a small object has no
-/// Commit_Phase task holding a share, since the buffered cache write in
-/// `handle_get_head_request`'s synchronous path completes before the response
-/// is built).
+/// at the configured total immediately after the request completes. No cache
+/// write holds a share of the permit; the response body is its only holder.
 #[tokio::test(flavor = "multi_thread")]
 async fn buffered_response_releases_permit_on_completion() {
     let temp_dir = TempDir::new().expect("tempdir");
@@ -454,23 +448,39 @@ async fn exhausted_permits_produce_shed_response() {
 }
 
 // ===========================================================================
-// Requirement 9.5: permits return to the configured total once requests and
-// Commit_Phase tasks have completed.
+// Requirement 9.5: permits return to the configured total once requests
+// complete, while their cache commits are still pending.
 // ===========================================================================
 
-/// A GET that populates the cache spawns a Commit_Phase task (task 15) sharing
-/// the request's permit. This proves that share is not leaked: after the
-/// background task has had time to finish, `available_permits()` is back at
-/// the full configured total — not just "back to what it was after the
-/// response returned", which would pass even if the Commit_Phase share never
-/// released.
+/// Each ranged GET miss returns its permit when its response completes, not when its cache
+/// commit does: the unsigned one (`convert_s3_response_to_http_with_caching`) and the signed one
+/// (`handle_signed_range_s3_response`, `Range` in `SignedHeaders`). Each commit takes a
+/// GET-miss commit backlog slot in place of a share of the permit.
+///
+/// The test holds the key's slot lock across the request, so the commit cannot publish while
+/// the permit is read, and then releases it and waits for the fill to land, which shows the
+/// commit was pending, not dropped, when the permit was read. The permit is polled for 1 s
+/// after the body is read (hyper drops the response body just after its last frame), well
+/// inside the commit's 5 s slot-lock budget, past which an unfinished commit gives up.
+///
+/// Red side: a ranged fill task holding a share of the permit (`spawn_permit =
+/// permit.clone()`): the permit stays held while the commit waits on the slot.
 #[tokio::test(flavor = "multi_thread")]
-async fn permits_return_to_total_after_commit_phase_completes() {
+async fn ranged_misses_return_their_permits_before_their_commits_land() {
     let temp_dir = TempDir::new().expect("tempdir");
     let config = permit_test_config(temp_dir.path().to_path_buf(), 4);
     let (cache_manager, _disk, range_handler) = make_cache_infra(&config).await;
-    let stub = large_object_stub();
-    let s3_client = stub.clone().into_trait_object();
+    let range_body = Bytes::copy_from_slice(&LARGE_OBJECT_BODY[..8192]);
+    let stub = StubS3Client::new().with_response_for_range(
+        "bytes=0-8191",
+        StubResponse::with_status(StatusCode::PARTIAL_CONTENT)
+            .with_body(range_body.clone())
+            .with_header("content-range", format!("bytes 0-8191/{LARGE_OBJECT_SIZE}"))
+            .with_header("etag", "\"permit-test-etag\"")
+            .with_header("last-modified", "Wed, 01 Jan 2025 00:00:00 GMT")
+            .with_header("content-type", "application/octet-stream"),
+    );
+    let s3_client = stub.into_trait_object();
     let inflight_tracker = Arc::new(InFlightTracker::new());
 
     let server = spawn_proxy_server(
@@ -482,30 +492,98 @@ async fn permits_return_to_total_after_commit_phase_completes() {
     )
     .await;
 
-    let (status, body) = proxy_get(server.addr, "/mybucket/commit-phase-object.bin", None).await;
-    assert!(status.is_success(), "GET should succeed: {}", status);
-    assert_eq!(body.len(), LARGE_OBJECT_SIZE);
-    assert_eq!(&body[..], &LARGE_OBJECT_BODY[..]);
+    for (path, signed_headers) in [
+        ("/mybucket/ranged-unsigned.bin", "host;x-amz-date"),
+        ("/mybucket/ranged-signed.bin", "host;range;x-amz-date"),
+    ] {
+        let key = CacheManager::generate_cache_key(path, None);
+        let slot = s3_proxy::metadata_lock_manager::try_acquire_slot_lock(temp_dir.path(), &key)
+            .expect("fixture: the key's slot lock");
+        let (status, body) =
+            proxy_get_signed(server.addr, path, "bytes=0-8191", signed_headers).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT, "{path}: ranged GET");
+        assert_eq!(&body[..], &range_body[..], "{path}: the range's bytes");
 
-    // Poll rather than sleep a fixed amount: the Commit_Phase task's disk
-    // write and commit are genuinely asynchronous background work.
-    let mut settled = false;
-    for _ in 0..100 {
-        if server.semaphore.available_permits() == 4 {
-            settled = true;
-            break;
+        let mut settled = false;
+        for _ in 0..100 {
+            if server.semaphore.available_permits() == 4 {
+                settled = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        // The commit journals its `Add` inside the slot hold, so while the test holds the
+        // slot lock no journal line may name the object: the commit is still pending.
+        let object = path.rsplit('/').next().expect("an object name");
+        let journaled_while_held = journal_lines_naming(temp_dir.path(), object);
+        assert_eq!(
+            journaled_while_held, 0,
+            "fixture: {path}'s fill was journaled while the test held its slot lock, so its \
+             commit was not pending when the permit was read"
+        );
+        assert!(
+            settled,
+            "THE RANGED MISS {path} HELD ITS PERMIT AFTER ITS RESPONSE COMPLETED, WHILE ITS \
+             COMMIT WAITED ON THE SLOT LOCK (Requirement 9.5); available_permits()={}",
+            server.semaphore.available_permits()
+        );
+
+        drop(slot);
+        common::wait_for_fill_of_path(&cache_manager, path).await;
+        assert_eq!(
+            server.semaphore.available_permits(),
+            4,
+            "{path}: permits must stay at the configured total once the commit lands"
+        );
     }
-    assert!(
-        settled,
-        "permits must return to the full configured total (4) once the response \
-         and its Commit_Phase cache-write task have both completed (Requirement 9.5); \
-         available_permits()={}",
-        server.semaphore.available_permits()
-    );
 
     let _ = server.shutdown_tx.send(());
+}
+
+/// Journal lines, in every `.journal` file under `dir`, that name `needle`.
+fn journal_lines_naming(dir: &std::path::Path, needle: &str) -> usize {
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file() && e.path().to_string_lossy().ends_with(".journal"))
+        .map(|e| {
+            std::fs::read_to_string(e.path())
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains(needle))
+                .count()
+        })
+        .sum()
+}
+/// [`proxy_get`] with a `Range` header and an `Authorization` header whose `SignedHeaders`
+/// is `signed_headers`.
+async fn proxy_get_signed(
+    addr: SocketAddr,
+    path: &str,
+    range: &str,
+    signed_headers: &str,
+) -> (StatusCode, Bytes) {
+    use hyper_util::client::legacy::Client;
+    use hyper_util::rt::TokioExecutor;
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let uri = format!("http://{}{}", addr, path);
+    let req = Request::builder()
+        .method("GET")
+        .uri(&uri)
+        .header(
+            "authorization",
+            format!(
+                "AWS4-HMAC-SHA256 Credential=AKIA-TEST/20250101/us-east-1/s3/aws4_request, \
+                 SignedHeaders={signed_headers}, Signature=sig"
+            ),
+        )
+        .header("range", range)
+        .body(Full::new(Bytes::new()))
+        .expect("build GET");
+    let resp = client.request(req).await.expect("proxy GET failed");
+    let status = resp.status();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, body)
 }
 
 // ===========================================================================
@@ -545,19 +623,13 @@ async fn disk_streaming_range_response_is_byte_exact_and_releases_permit() {
     assert!(seed_status.is_success(), "seed GET should succeed");
     assert_eq!(seed_body.len(), LARGE_OBJECT_SIZE);
 
-    // Wait for the seed's Commit_Phase (if any) so the range GET below is
-    // guaranteed to hit the fully-committed cache entry, not a partial write.
-    for _ in 0..100 {
-        if server.semaphore.available_permits() == 4 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
+    // Wait for the seed's fill to commit so the range GET below hits the fully-committed cache
+    // entry, not a partial write. The permits do not show it: a whole-object GET miss's cache
+    // write holds a GET-miss commit backlog slot, not a share of the request permit.
+    common::wait_for_fill_of_path(&cache_manager, path).await;
     // Range GET covering the whole object — well above disk_streaming_threshold
     // (4096 bytes, configured above), so `serve_range_from_cache` takes the S2
-    // disk-streaming branch (`use_streaming = true`), not the RAM/buffered path
-    // (RAM cache is disabled in `permit_test_config`).
+    // disk-streaming branch (`use_streaming = true`), not the buffered path
     let range_header = format!("bytes=0-{}", LARGE_OBJECT_SIZE - 1);
     let (range_status, range_body) = proxy_get(server.addr, path, Some(&range_header)).await;
     assert_eq!(

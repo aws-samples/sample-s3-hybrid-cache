@@ -120,7 +120,7 @@ is available to you, use a cache volume.
 
 A client arriving over [multi-value DNS](GETTING_STARTED.md#3-configure-client-routing) or
 through a load balancer lands on whichever proxy its connection reached, so each proxy caches
-the same working set independently. On a cache volume that costs a little RAM locality. On
+the same working set independently. On a cache volume that costs a little page-cache locality. On
 private disks it costs the entire capacity gain, and health checks stay green while it happens.
 A partly covered fleet gets a proportionally smaller benefit and the same cold-start exposure.
 
@@ -132,7 +132,7 @@ rate holds at every size in the family. [Cost](#cost) has the comparison.
 **A disk cache hit costs one network crossing instead of two.** The
 [NIC crossing table](AWS_DEPLOYMENT.md#sizing-the-network) puts a cache hit on a cache volume at
 two crossings, so roughly half of an instance's baseline bandwidth reaches the client. Local NVMe
-reads across PCIe rather than the network, so a local disk hit crosses the NIC once, as a RAM hit
+reads across PCIe rather than the network, so a local disk hit crosses the NIC once, as a page-cache hit
 does, and can use close to the full baseline. By this arithmetic each instance's client-facing
 throughput on a disk hit doubles. That is what lets the recommended family carry half the
 baseline bandwidth of its cache-volume equivalent and deliver the same client-facing figure.
@@ -176,7 +176,7 @@ Restarting the proxy process keeps the cache. Replacing the AMI, stopping a deve
 Spot interruption or an instance retirement does not. [Operating it](#operating-it) prices this
 and covers how to manage the frequency.
 
-**Ownership churn costs an origin fetch rather than RAM locality.** When fleet membership
+**Ownership churn costs an origin fetch rather than page-cache locality.** When fleet membership
 changes, the hash ring reassigns some pages to new owners. With a cache volume the new owner
 reads those bytes off the volume. With local disks it fetches them from the origin again, so a
 change of membership costs transfer as well as latency. The trade is churn cost against storage
@@ -262,7 +262,7 @@ the coupling under [What you give up](#what-you-give-up).
 
 Use `im4gn.2xlarge`. It has the lowest cost per GB of cache here, and it ties with
 `m6idn.2xlarge` and `is4gen.2xlarge` for the highest bandwidth of any row with NVMe. Its 32 GiB
-of RAM matches `m8gn.2xlarge`, so RAM cache and in-flight budgets carry over unchanged.
+of RAM matches `m8gn.2xlarge`, so the in-flight and metadata cache budgets carry over unchanged.
 
 The delta columns price the disk alone, against `m8gn.2xlarge` as the equivalent Graviton
 network-optimized instance with no instance store.
@@ -295,8 +295,8 @@ added instance its own eviction.
 
 `i8g.2xlarge` and `i4i.2xlarge` hold less than `im4gn` and have less network bandwidth, so
 neither has a case. `i7ie`, `i8g`, `i4i` and `is4gen` each carry more RAM than `im4gn`'s 32 GiB,
-which does not pay here. A RAM hit and a local disk hit both cross the NIC once, so a larger RAM
-cache buys latency rather than throughput. `i8g` is Graviton but not network-optimized; there is
+which does not pay here. A page-cache hit and a local disk hit both cross the NIC once, so more
+memory buys latency rather than throughput. `i8g` is Graviton but not network-optimized; there is
 no `i8gn`.
 
 Build for aarch64 on a Graviton host, and keep one architecture within a fleet; nothing in the
@@ -640,10 +640,6 @@ Three more settings to choose rather than inherit:
   a multipart object of any size is write-cached, and eviction reclaims any excess afterwards.
   Clients switch to multipart well below 256 MiB, so size the device against your real upload
   sizes rather than that figure.
-- **`cache.ram_cache_enabled` defaults to `false`.** On local NVMe a RAM hit and a disk hit both
-  cross the NIC once, so the RAM cache saves latency and disk reads rather than bandwidth. To use
-  it, enable it and set `cache.max_ram_cache_size` (512 MiB by default) against the instance's
-  memory. It is force-disabled when `get_ttl` is `0`, with a log line saying so.
 
 If your fleet mixes instance families, each family needs its own `max_cache_size`, so a fleet of
 one instance type is simpler to operate.
@@ -717,8 +713,6 @@ cache:
   max_cache_size: 3543348019200        # 3,300 GiB, taken from df
   eviction_trigger_percent: 95
   eviction_target_percent: 90          # narrowed from 80; ~170 GiB per pass
-  ram_cache_enabled: true              # defaults to false
-  max_ram_cache_size: 2147483648       # 2 GiB, against 32 GiB of instance memory
   write_cache_percent: 10.0
   # cache.shared_storage is deliberately absent: every default is correct here.
 ```

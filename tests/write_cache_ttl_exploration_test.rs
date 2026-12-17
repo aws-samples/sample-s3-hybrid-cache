@@ -33,8 +33,6 @@ fn create_cache_manager_get_ttl_zero(
 ) -> CacheManager {
     CacheManager::new_with_shared_storage(
         cache_dir.to_path_buf(),
-        false,
-        0,
         1024 * 1024 * 1024,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -55,7 +53,6 @@ fn create_cache_manager_get_ttl_zero(
         1_048_576,
         false,
         Duration::from_secs(10),
-        64,                                // ram_cache_shard_count
         std::time::Duration::from_secs(5), // upstream_first_byte_timeout
     )
 }
@@ -148,7 +145,9 @@ fn prop_bug_condition_first_get_returns_expired(input: BugConditionInput) -> Tes
         // THE FIX: Call refresh_write_cache_ttl BEFORE check_object_expiration.
         // This mimics the fixed code path in http_proxy.rs where the synchronous
         // transition runs before the freshness check.
-        let _ = cache_manager.refresh_write_cache_ttl(&cache_key).await;
+        let _ = cache_manager
+            .refresh_write_cache_ttl(&cache_key, None)
+            .await;
 
         let result = disk_cache_manager
             .check_object_expiration(&cache_key, Duration::ZERO)

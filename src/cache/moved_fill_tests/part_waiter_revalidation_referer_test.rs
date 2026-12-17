@@ -48,7 +48,6 @@ fn config() -> Arc<Config> {
     config.cache.head_ttl = Duration::from_secs(0);
     config.cache.download_coordination.enabled = true;
     config.cache.download_coordination.wait_timeout_secs = 10;
-    config.cache.ram_cache_enabled = false;
     Arc::new(config)
 }
 
@@ -59,8 +58,6 @@ async fn cache_with_part(
     let temp_dir = TempDir::new().expect("tempdir");
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         temp_dir.path().to_path_buf(),
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -81,7 +78,6 @@ async fn cache_with_part(
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     ));
     let disk_cache_manager = Arc::new(tokio::sync::RwLock::new(

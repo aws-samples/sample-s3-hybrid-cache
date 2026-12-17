@@ -14,7 +14,6 @@ use tempfile::TempDir;
 fn create_test_config(cache_dir: &str) -> Config {
     let mut config = Config::default();
     config.cache.cache_dir = PathBuf::from(cache_dir);
-    config.cache.ram_cache_enabled = false; // Disable RAM cache for clearer disk cache testing
     config.cache.max_cache_size = 1024 * 1024 * 100; // 100MB
     config.cache.write_cache_enabled = true;
     config
@@ -117,8 +116,6 @@ async fn test_get_object_part_bypasses_cache() -> Result<(), Box<dyn std::error:
 
     let cache_manager = CacheManager::new_with_shared_storage(
         config.cache.cache_dir.clone(),
-        false,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         s3_proxy::cache::CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -139,7 +136,6 @@ async fn test_get_object_part_bypasses_cache() -> Result<(), Box<dyn std::error:
         1_048_576,                          // compression_batch_size
         false,                              // evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     );
 
@@ -165,8 +161,6 @@ async fn test_metadata_operations_bypass_cache() -> Result<(), Box<dyn std::erro
 
     let cache_manager = CacheManager::new_with_shared_storage(
         config.cache.cache_dir.clone(),
-        false,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         s3_proxy::cache::CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -187,7 +181,6 @@ async fn test_metadata_operations_bypass_cache() -> Result<(), Box<dyn std::erro
         1_048_576,                          // compression_batch_size
         false,                              // evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     );
 
@@ -213,8 +206,6 @@ async fn test_cache_state_after_bypass_operations() -> Result<(), Box<dyn std::e
 
     let cache_manager = CacheManager::new_with_shared_storage(
         config.cache.cache_dir.clone(),
-        false,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         s3_proxy::cache::CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -235,7 +226,6 @@ async fn test_cache_state_after_bypass_operations() -> Result<(), Box<dyn std::e
         1_048_576,                          // compression_batch_size
         false,                              // evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     );
 
@@ -310,8 +300,6 @@ async fn test_head_object_is_cached() -> Result<(), Box<dyn std::error::Error>> 
 
     let cache_manager = CacheManager::new_with_shared_storage(
         config.cache.cache_dir.clone(),
-        false,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         s3_proxy::cache::CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -332,7 +320,6 @@ async fn test_head_object_is_cached() -> Result<(), Box<dyn std::error::Error>> 
         1_048_576,                          // compression_batch_size
         false,                              // evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     );
 

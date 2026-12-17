@@ -13,6 +13,7 @@
 //! One test per call site: the range path and the full-object path, each with the conditional
 //! request answered 500 (unexpected status) and failed outright (`Err`).
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::collections::HashMap;

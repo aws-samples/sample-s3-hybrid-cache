@@ -113,13 +113,12 @@ Most metrics are gauges with no per-metric dimensions. Two groups are exceptions
 | `cache.read_cache_size` | Gauge (bytes) | Non-staged bytes: read at least once. Fleet-wide |
 | `cache.read_cache_size_inverted_secs` | Gauge (seconds) | Seconds the staged figure has exceeded `cache.total_cache_size` without a break; `0` when it has not, and also `0` on a read where the fold's figure is unreadable. Non-zero means `cache.read_cache_size` is held at its last consistent value, or past about 87,300 s reported as `0`; alarm at 1,800 s (six passes of the 300 s staged fold). Restarts at `0` with the proxy; see [`read_cache_size_inverted_secs`](METRICS_REFERENCE.md#sizes-and-rates). Per-proxy |
 | `cache.write_cache_size` | Gauge (bytes) | Staged bytes: written through, not yet read. Fleet-wide |
-| `cache.ram_cache_size` | Gauge (bytes) | RAM cache size, counting copies of bytes also on disk. Per-proxy |
+| `cache.shard_state_reaped_total` | Gauge | Records under `metadata/_shard_state/` this proxy's size fold deleted for shards with no cached data left; see [`shard_state_reaped_total`](METRICS_REFERENCE.md#size-fold-figures). Per-proxy |
+| `cache.empty_shard_dirs_removed_total` | Gauge | Empty directories under `ranges/` and `metadata/` this proxy's size fold removed; see [`empty_shard_dirs_removed_total`](METRICS_REFERENCE.md#size-fold-figures). Per-proxy |
 
 The two disk gauges are disjoint and partition the volume, so
 `cache.total_cache_size = cache.read_cache_size + cache.write_cache_size` holds, except briefly after a same-key re-PUT or staged DELETE, when `cache.read_cache_size` is held at its last consistent value ([metrics reference](METRICS_REFERENCE.md)).
-`cache.ram_cache_size` is not part of that sum: it counts copies of bytes already on disk, and
-it is per-proxy where the other three are fleet-wide. Sum it across proxies for the fleet's RAM
-residency. Read the other three from one proxy rather than summing them: they are already
+Read these three from one proxy rather than summing them: they are already
 fleet-wide, so a sum multiplies them by the proxy count.
 
 That rule assumes the fleet shares one cache volume, which is what makes every proxy report the
@@ -137,16 +136,6 @@ by roughly the proxy count. See [What to alarm on](LOCAL_NVME_CACHE.md#what-to-a
 | `eviction_coordination.eviction_lock_held_secs` | Gauge (seconds) | How long this proxy has held the global eviction lock, `0` when it does not hold it. Per-proxy |
 | `cache.s3_requests_saved` | Gauge | S3 requests avoided (disk hits + metadata hits) |
 | `cache.bytes_served_from_cache` | Gauge (bytes) | S3 transfer bytes saved |
-
-### RAM cache
-
-| Metric | Type | Description |
-|--------|------|-------------|
-| `cache.ram_cache_hits` | Gauge | RAM range cache lookups that found the key, not bytes served. The etag comparison that can reject the entry as a stale version runs afterwards, so a rejected entry counts here too. See [RAM cache fields](METRICS_REFERENCE.md#ram-tier) |
-| `cache.ram_cache_misses` | Gauge | RAM range cache misses |
-| `cache.ram_cache_evictions` | Gauge | RAM range cache evictions |
-| `cache.ram_cache_entries` | Gauge | Entries resident in the RAM cache, one per cached extent, a level. Per-proxy |
-| `cache.ram_cache_eligibility_skips_total` | Gauge | RAM admissions declined because the key's `ram_cache_eligible` resolved `false`. Per-proxy. See [RAM cache fields](METRICS_REFERENCE.md#ram-tier) |
 
 ### Metadata cache
 
@@ -166,7 +155,7 @@ by roughly the proxy count. See [What to alarm on](LOCAL_NVME_CACHE.md#what-to-a
 | `cache.corruption_metadata_total` | Gauge | Corrupted metadata files detected |
 | `cache.corruption_missing_range_total` | Gauge | Missing range files detected |
 | `cache.disk_full_events_total` | Gauge | Cache writes refused with `ENOSPC`: range data files (whole or streamed), request-path `.meta` writes, journal appends, the eviction index, eviction work lists and orphan reclamation checkpoints. Consolidator and orphan-sweep `.meta` writes, cache-hit journal flushes and other accounting state files are not counted; see [ERROR_HANDLING.md: Disk Space Exhaustion](ERROR_HANDLING.md#3-disk-space-exhaustion) |
-| `cache.metadata_lock_retry_exhausted_total` | Gauge | Callers that exhausted `lock_max_retries` waiting for a metadata slot lock and gave up. The retry count bounds the wait; the metadata lock protocol has no timeout |
+| `cache.metadata_lock_retry_exhausted_total` | Gauge | Callers that exhausted `lock_max_retries` waiting for a metadata slot lock and gave up. The retries and their backoff bound both the attempts and the wait; `lock_acquire_wait_budget` does not apply to these callers |
 | `cache.incomplete_uploads_evicted` | Gauge | Incomplete multipart uploads evicted from the write cache |
 | `cache.consumed_bytes` | Gauge (bytes) | Real `statvfs`-derived bytes consumed on the cache volume's file system. Observability only, not a capacity authority. Per-proxy file system, `0` on a read failure. Compare against `cache.total_cache_size` yourself only with the scope mismatch in mind; see [Metrics reference](METRICS_REFERENCE.md) |
 | `cache.capacity_guard.declines_total` | Gauge (count) | GET-miss fills and full-object stores declined because the cache volume was near `disk_safety_free_space_floor`. The client request is served either way. Per-proxy |
@@ -183,9 +172,11 @@ by roughly the proxy count. See [What to alarm on](LOCAL_NVME_CACHE.md#what-to-a
 | `cache.ttl_revalidations_total` | Gauge | TTL-driven conditional revalidations against S3 |
 | `cache.ttl_revalidations_304_total` | Gauge | Those revalidations S3 answered `304` |
 | `cache.ttl_revalidations_200_total` | Gauge | Those revalidations S3 answered with the object's data (`200` or `206`) |
-| `cache.metadata_read_stale_handles_total` | Gauge | Stale file handle errors (`ESTALE`) observed while reading a `.meta`, including retried ones. Should read `0`. Per-proxy |
-| `cache.metadata_read_stale_handle_misses_total` | Gauge | `.meta` reads a stale handle turned into an S3 fetch after retries. Should read `0`. Per-proxy |
+| `cache.metadata_read_stale_handles_total` | Gauge | Stale file handle errors (`ESTALE`) the disk cache's range lookup observed while reading a `.meta`, including retried ones. Per-proxy; see [Stale file handles on metadata reads](METRICS_REFERENCE.md#stale-file-handles-on-metadata-reads) |
+| `cache.metadata_read_stale_handle_misses_total` | Gauge | Range-lookup `.meta` reads a stale handle turned into an S3 fetch after retries. Per-proxy |
 | `cache.tee_abandoned_total_put` | Gauge | Streamed PUT and UploadPart bodies whose cache writer stalled for up to 5 s, less when the write's 1-second cache budget is spent; the upload went to S3 uncached. Per-proxy |
+| `cache.get_miss_commit_backlog_full_total` | Gauge | Streamed GET misses served from S3 uncached because the GET-miss commit backlog was full; see [`get_miss_commit_backlog_full_total`](METRICS_REFERENCE.md#cache-tee-backpressure). Per-proxy |
+| `cache.buffered_fill_backlog_full_total` | Gauge | Ranges fetched into memory and served uncached because the GET-miss commit backlog was full; see [`buffered_fill_backlog_full_total`](METRICS_REFERENCE.md#cache-tee-backpressure). Per-proxy |
 | `cache.volume_stall_breaker_open` | Gauge | `1` while this proxy treats its cache volume as stalled (see [Metrics reference](METRICS_REFERENCE.md)). Per-proxy |
 | `cache.volume_stall_breaker_trips_total` | Gauge | Times this proxy has started treating its cache volume as stalled. Per-proxy |
 | `cache.metadata_heal_overwrite_total` | Gauge | Unparseable `.meta` documents a fill replaced or removed. Read against `cache.corruption_metadata_total`. Per-proxy |
@@ -425,7 +416,7 @@ All gauges, per-proxy, always recorded. See
 | `orphan_reclaim.enabled` | Gauge (1 or 0) | Whether this proxy has started the orphan rotation: 1 once its cache is initialized |
 | `orphan_reclaim.found` | Gauge (count) | Range files no `.meta` listed when scanned, since process start |
 | `orphan_reclaim.reclaimed` | Gauge (count) | Candidates unlinked after `confirmed_absent` evidence |
-| `orphan_reclaim.bytes_reclaimed` | Gauge (bytes) | On-disk size of the unlinked candidates. Not a reduction of the accounted cache size |
+| `orphan_reclaim.bytes_reclaimed` | Gauge (bytes) | On-disk size of the unlinked candidates. Each is also subtracted from the accounted cache size |
 | `orphan_reclaim.skipped_unconfirmed` | Gauge (count) | Candidates kept on unconfirmed evidence or an error, because the file is less than 10 minutes old, because its object has a multipart upload in progress or the uploads in progress could not be read in full, because a different file replaced it after it was judged, or because a proxy that is not yet ready joined the fleet during the pass |
 | `orphan_reclaim.kept_listed` | Gauge (count) | Candidates kept because the `.meta` listed them under the key's lock |
 | `orphan_reclaim.journal_evidence_total` | Gauge (count), attribute `result` | One series per outcome: `confirmed_absent`, `journal_present`, `peer_unavailable`, `indeterminate`. All four are recorded every export |
@@ -468,11 +459,10 @@ for what each figure means and which to alarm on.
 
 ### Page cache
 
-The page-aligned range caching figures are exported as eight gauges:
+The page-aligned range caching figures are exported as six gauges:
 `page_cache.widened_requests`, `page_cache.bytes_prefetched`,
-`page_cache.amplification_ratio`, `page_cache.page_hits`, `page_cache.skipped_signed_range`,
-`page_cache.fallbacks`, `page_cache.ram_page_promotions` and
-`page_cache.ram_page_promotion_skipped`. `page_cache.amplification_ratio` is recorded only once
+`page_cache.amplification_ratio`, `page_cache.page_hits`, `page_cache.skipped_signed_range`
+and `page_cache.fallbacks`. `page_cache.amplification_ratio` is recorded only once
 a request has been widened, so the series has a gap until then rather than reading `1.0`. See
 [Page cache fields](METRICS_REFERENCE.md#page_cache) and
 [Page-aligned range caching](CACHE_READ_PATHS.md#page-aligned-range-caching).
@@ -492,7 +482,6 @@ backend:
 | `write_cache.ledger_entries`, `ledger_entries_age_secs`, `journal_unparseable_lines_retained` | [`write_cache`](METRICS_REFERENCE.md#write_cache) |
 | `cache.origin_marker_mismatch_bypasses_total`, `origin_marker_unparseable_bypasses_total`, `origin_marker_unresolved_bypasses_total`, `uncacheable_aws_host_bypasses_total` | [Origin marker bypasses](METRICS_REFERENCE.md#origin-marker-bypasses) |
 | `coalescing.fetcher_completions_success`, `fetcher_completions_error` | [`coalescing`](METRICS_REFERENCE.md#coalescing) |
-| `cache.ram_cache_hit_rate_percent` | Derive it from `cache.ram_cache_hits` and `cache.ram_cache_misses`, both of which *are* exported |
 
 **Some sections are partially exported.** `write_cache.ledger_repair_*` has instruments for the
 rotation's scheduling and outcome signals (reachability, projected rotation time, budget

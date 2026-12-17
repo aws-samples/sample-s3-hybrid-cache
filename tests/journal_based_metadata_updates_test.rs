@@ -49,10 +49,10 @@ fn create_test_metadata(cache_key: &str, range_start: u64, range_end: u64) -> Ne
 }
 
 /// Test 10.1: Multi-instance contention
-/// Spawn multiple tasks doing concurrent TTL refreshes
+/// Spawn multiple tasks doing concurrent access updates
 /// Verify no corruption and all updates eventually applied
 #[tokio::test]
-async fn test_multi_instance_concurrent_ttl_refreshes() {
+async fn test_multi_instance_concurrent_access_updates() {
     let temp_dir = TempDir::new().unwrap();
     let cache_key = "test-bucket/test-object";
 
@@ -71,19 +71,18 @@ async fn test_multi_instance_concurrent_ttl_refreshes() {
         buffers.push(buffer);
     }
 
-    // Spawn concurrent tasks to record TTL refreshes
+    // Spawn concurrent tasks to record access updates
     let mut handles = Vec::new();
-    for (instance_idx, buffer) in buffers.iter().enumerate() {
+    for buffer in buffers.iter() {
         let buffer_clone = buffer.clone();
         let cache_key_clone = cache_key.to_string();
 
         let handle = tokio::spawn(async move {
-            // One flush window per update: refreshes of one key inside a window coalesce
+            // One flush window per update: hits on one stored range inside a window coalesce
             // into one line, and this test counts one line per update.
-            for update_idx in 0..updates_per_instance {
-                let ttl = Duration::from_secs(3600 + (instance_idx * 100 + update_idx) as u64);
+            for _ in 0..updates_per_instance {
                 buffer_clone
-                    .record_ttl_refresh(&cache_key_clone, ttl)
+                    .record_access_update(&cache_key_clone, 0, 8388607, 1)
                     .await
                     .unwrap();
                 buffer_clone.force_flush().await.unwrap();
@@ -148,9 +147,9 @@ async fn test_multi_instance_concurrent_ttl_refreshes() {
         "Consolidator should see all entries from all instances"
     );
 
-    // Verify all entries are TtlRefresh operations
+    // Verify all entries are AccessUpdate operations
     for entry in &all_entries {
-        assert_eq!(entry.operation, JournalOperation::TtlRefresh);
+        assert_eq!(entry.operation, JournalOperation::AccessUpdate);
         assert_eq!(entry.cache_key, cache_key);
     }
 }
@@ -184,7 +183,7 @@ async fn test_concurrent_writes_no_corruption() {
         let handle = tokio::spawn(async move {
             for _ in 0..10 {
                 buffer_clone
-                    .record_ttl_refresh(&cache_key_clone, Duration::from_secs(3600))
+                    .record_access_update(&cache_key_clone, 0, 8388607, 1)
                     .await
                     .unwrap();
                 buffer_clone.force_flush().await.unwrap();
@@ -233,10 +232,10 @@ async fn test_consolidation_cleanup_on_success() {
         10000,
     );
 
-    // Record some TTL refreshes
-    for i in 0..5 {
+    // Record some access updates
+    for _ in 0..5 {
         buffer
-            .record_ttl_refresh(cache_key, Duration::from_secs(3600 + i * 100))
+            .record_access_update(cache_key, 0, 8388607, 1)
             .await
             .unwrap();
     }
@@ -334,17 +333,16 @@ async fn test_consolidation_preserves_entries_with_missing_range_files() {
         10000,
     );
 
-    // Record TTL refreshes for two different ranges
-    // Range 1: 0-8388607 (will have range file)
-    // Range 2: 8388608-16777215 (will NOT have range file - simulates NFS caching delay)
-    // Two flush windows: identical refreshes inside one window coalesce into one line.
+    // Record access updates in two flush windows (hits on one stored range inside one window
+    // coalesce into one line). Object-level entries validate against the `.meta`, so the
+    // missing range file for 8388608-16777215 below does not hold them back.
     buffer
-        .record_ttl_refresh(cache_key, Duration::from_secs(3600))
+        .record_access_update(cache_key, 0, 8388607, 1)
         .await
         .unwrap();
     buffer.force_flush().await.unwrap();
     buffer
-        .record_ttl_refresh(cache_key, Duration::from_secs(3600))
+        .record_access_update(cache_key, 0, 8388607, 1)
         .await
         .unwrap();
     buffer.force_flush().await.unwrap();
@@ -415,15 +413,15 @@ async fn test_consolidation_preserves_entries_with_missing_range_files() {
     let result = consolidator.consolidate_object(cache_key).await.unwrap();
     assert!(result.success, "Consolidation should succeed");
 
-    // Both TTL refresh entries should be consolidated (validated via metadata file, not range file)
+    // Both access update entries should be consolidated (validated via metadata file, not range file)
     assert_eq!(
         result.entries_consolidated, 2,
-        "Both TTL refresh entries should be consolidated (validated via metadata file, not range file)"
+        "Both access update entries should be consolidated (validated via metadata file, not range file)"
     );
     assert_eq!(
         result.consolidated_entries.len(),
         2,
-        "Both TTL refresh entries should be consolidated (validated via metadata file, not range file)"
+        "Both access update entries should be consolidated (validated via metadata file, not range file)"
     );
 
     // Clean up ONLY the consolidated entries
@@ -444,88 +442,6 @@ async fn test_consolidation_preserves_entries_with_missing_range_files() {
     assert_eq!(
         final_entry_count, 0,
         "Journal should be empty after all entries are consolidated and cleaned up"
-    );
-}
-
-/// Test that consolidation applies TTL refresh entries correctly
-#[tokio::test]
-async fn test_consolidation_applies_ttl_refresh() {
-    let temp_dir = TempDir::new().unwrap();
-    let cache_key = "test-bucket/ttl-refresh-object";
-
-    // Create initial metadata with a range and a SHORT TTL so the refresh extends it
-    let mut initial_metadata = create_test_metadata(cache_key, 0, 8388607);
-    initial_metadata.expires_at = SystemTime::now() + Duration::from_secs(60);
-    let initial_expires_at = initial_metadata.expires_at;
-
-    let metadata_base_dir = temp_dir.path().join("metadata");
-    let metadata_path =
-        s3_proxy::disk_cache::get_sharded_path(&metadata_base_dir, cache_key, ".meta").unwrap();
-    if let Some(parent) = metadata_path.parent() {
-        tokio::fs::create_dir_all(parent).await.unwrap();
-    }
-    let json = serde_json::to_string_pretty(&initial_metadata).unwrap();
-    tokio::fs::write(&metadata_path, json).await.unwrap();
-
-    // Create range file
-    let range_base_dir = temp_dir.path().join("ranges");
-    let range_path =
-        s3_proxy::disk_cache::get_sharded_path(&range_base_dir, cache_key, "_0-8388607.bin")
-            .unwrap();
-    if let Some(parent) = range_path.parent() {
-        tokio::fs::create_dir_all(parent).await.unwrap();
-    }
-    tokio::fs::write(&range_path, b"test data").await.unwrap();
-
-    // Create buffer and record TTL refresh with longer TTL
-    let buffer = CacheHitUpdateBuffer::with_config(
-        temp_dir.path().to_path_buf(),
-        "ttl-refresh-instance".to_string(),
-        Duration::from_secs(60),
-        10000,
-    );
-
-    let new_ttl = Duration::from_secs(7200); // 2 hours
-    buffer.record_ttl_refresh(cache_key, new_ttl).await.unwrap();
-    buffer.force_flush().await.unwrap();
-
-    // Create consolidator and run consolidation
-    let journal_manager = Arc::new(JournalManager::new(
-        temp_dir.path().to_path_buf(),
-        "consolidator".to_string(),
-    ));
-    let lock_manager = Arc::new(MetadataLockManager::new(
-        temp_dir.path().to_path_buf(),
-        Duration::from_secs(30),
-        3,
-    ));
-    let consolidator = JournalConsolidator::new(
-        temp_dir.path().to_path_buf(),
-        journal_manager,
-        lock_manager,
-        ConsolidationConfig::default(),
-    );
-
-    let result = consolidator.consolidate_object(cache_key).await.unwrap();
-    assert!(result.success, "Consolidation should succeed");
-    assert_eq!(
-        result.entries_consolidated, 1,
-        "Should have consolidated 1 entry"
-    );
-
-    // Read updated metadata and verify TTL was refreshed
-    let updated_content = tokio::fs::read_to_string(&metadata_path).await.unwrap();
-    let updated_metadata: NewCacheMetadata = serde_json::from_str(&updated_content).unwrap();
-
-    assert_eq!(updated_metadata.ranges.len(), 1);
-    let updated_expires_at = updated_metadata.expires_at;
-
-    // The new expires_at should be later than the initial one
-    assert!(
-        updated_expires_at > initial_expires_at,
-        "TTL should have been refreshed: initial={:?}, updated={:?}",
-        initial_expires_at,
-        updated_expires_at
     );
 }
 

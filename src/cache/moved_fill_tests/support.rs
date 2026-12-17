@@ -11,7 +11,6 @@ use std::collections::HashMap;
 
 /// A full-object fill through the production witnessed store, then one consolidation of the
 /// key's journal so its `.meta` is visible to a read at once.
-#[allow(async_fn_in_trait)]
 pub(super) trait StoreResponseExt {
     async fn store_response(
         &self,
@@ -65,9 +64,7 @@ pub(super) use super::common::{
 /// directly: `prepare_range_store`, a captured witness and `PreparedRangeFill::finish`
 /// (`DiskCacheManager::store_range_witnessed_outcome`). A fill the manager declines stores
 /// nothing and is not an error, as the tests that probe admission expect.
-#[allow(async_fn_in_trait)]
 pub(super) trait StoreRangeExt {
-    #[allow(clippy::too_many_arguments)]
     async fn store_range(
         &mut self,
         cache_key: &str,

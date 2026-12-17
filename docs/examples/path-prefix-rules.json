@@ -4,13 +4,11 @@
     {
       "pattern": "my-bucket/static/assets/**",
       "get_ttl": "7d",
-      "compression_enabled": true,
-      "ram_cache_eligible": true
+      "compression_enabled": true
     },
     {
       "pattern": "my-bucket/temp/**",
-      "get_ttl": "30s",
-      "ram_cache_eligible": false
+      "get_ttl": "30s"
     },
     {
       "pattern": "my-bucket/logs/**",

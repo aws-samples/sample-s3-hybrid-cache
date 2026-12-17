@@ -43,7 +43,7 @@ const UNSATISFIABLE_FLOOR: u64 = u64::MAX / 8;
 const GUARD_DISABLED: u64 = 0;
 
 async fn manager(temp: &TempDir, floor: u64) -> DiskCacheManager {
-    let mut m = DiskCacheManager::new(temp.path().to_path_buf(), true, 1024, false, 1_048_576);
+    let mut m = DiskCacheManager::new(temp.path().to_path_buf(), true, false, 1_048_576);
     m.set_disk_safety_free_space_floor(floor);
     m.initialize().await.unwrap();
     m

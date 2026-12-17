@@ -45,7 +45,6 @@ fn test_config(cache_dir: std::path::PathBuf) -> Arc<Config> {
     config.cache.cache_dir = cache_dir;
     config.cache.get_ttl = Duration::ZERO;
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.max_cache_size = 64 * 1024 * 1024;
     Arc::new(config)
 }
@@ -59,8 +58,6 @@ async fn make_cache_infra(
 ) {
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         config.cache.cache_dir.clone(),
-        false,
-        0,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -81,7 +78,6 @@ async fn make_cache_infra(
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     ));
     // CacheManager initialization requires its configured disk-cache manager to
@@ -94,7 +90,6 @@ async fn make_cache_infra(
     let disk_cache = Arc::new(tokio::sync::RwLock::new(DiskCacheManager::new(
         config.cache.cache_dir.clone(),
         false,
-        0,
         config.cache.write_cache_enabled,
         config.cache.compression_batch_size,
     )));
@@ -409,10 +404,10 @@ async fn merge_ranges_with_fallback_refetches_holey_cached_extents() {
     let stub: Arc<dyn S3ClientApi + Send + Sync> = Arc::new(
         StubS3Client::new().with_default(
             StubResponse::with_status(StatusCode::PARTIAL_CONTENT)
-                .with_body(Bytes::copy_from_slice(&BODY[..30])),
+                .with_body(Bytes::copy_from_slice(&BODY[..30]))
+                .with_header("content-range", format!("bytes 0-29/{}", BODY.len())),
         ),
     );
-
     let merged = range_handler
         .merge_ranges_with_fallback(
             cache_key,
@@ -624,7 +619,6 @@ fn ledger_test_config(cache_dir: std::path::PathBuf) -> Arc<Config> {
     config.cache.cache_dir = cache_dir;
     config.cache.get_ttl = Duration::from_secs(3600);
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.max_cache_size = 64 * 1024 * 1024;
     Arc::new(config)
 }

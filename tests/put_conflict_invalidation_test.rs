@@ -1,3 +1,4 @@
+#[path = "common/common.rs"]
 mod common;
 
 use s3_proxy::{cache::CacheManager, Result};
@@ -32,7 +33,7 @@ fn find_range_files_for_key(ranges_dir: &std::path::Path, cache_key: &str) -> Ve
 #[tokio::test]
 async fn test_put_invalidates_existing_complete_cache() -> Result<()> {
     let temp_dir = TempDir::new()?;
-    let cache_manager = CacheManager::new_with_defaults(temp_dir.path().to_path_buf(), false, 0);
+    let cache_manager = CacheManager::new_with_defaults(temp_dir.path().to_path_buf());
 
     let path = "/test-bucket/test-object";
     let cache_key = CacheManager::generate_cache_key(path, None);
@@ -136,7 +137,7 @@ async fn test_put_invalidates_existing_complete_cache() -> Result<()> {
 #[tokio::test]
 async fn test_put_deletes_range_files_on_conflict() -> Result<()> {
     let temp_dir = TempDir::new()?;
-    let cache_manager = CacheManager::new_with_defaults(temp_dir.path().to_path_buf(), false, 0);
+    let cache_manager = CacheManager::new_with_defaults(temp_dir.path().to_path_buf());
 
     let path = "/test-bucket/test-object";
     let cache_key = CacheManager::generate_cache_key(path, None);

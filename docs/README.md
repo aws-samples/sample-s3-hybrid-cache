@@ -38,6 +38,9 @@ After that, the [configuration reference](CONFIGURATION.md) lists every field, a
   sizing, and NLB configuration for cross-Region and non-AWS origins.
 - [Upgrading](UPGRADING.md): the upgrade contract, per-release manual steps and default
   changes, and rolling back from 3.0.0.
+- [Verification suite](VERIFICATION.md): run the suite against a test deployment after a change or an
+  upgrade. It covers the prerequisites, the configuration file, the five outcomes, destructive groups,
+  a containerized local environment and troubleshooting.
 - [Changelog](../CHANGELOG.md): what changed in each release from 3.0.0. Earlier releases are
   in the [pre-3.0.0 changelog](../changelog-pre-v3.md).
 - [Shared storage](SHARED_STORAGE.md): running a fleet on one cache volume: the mount options
@@ -89,8 +92,7 @@ After that, the [configuration reference](CONFIGURATION.md) lists every field, a
   - [Eviction](EVICTION.md): how the proxy reclaims space, the eviction algorithm and the
     admission window
 - [Compression](COMPRESSION.md): the compression decision, the built-in denylist, the
-  store-mode frame contract, and
-  [compression in the RAM cache](COMPRESSION.md#ram-cache-compression-optimization).
+  and the store-mode frame contract.
 - [Connection pooling](CONNECTION_POOLING.md): pooling, IP distribution, health tracking and
   recovery probing, and TCP socket options.
 - [Multipart uploads](MULTIPART_UPLOAD.md): how multipart uploads are cached, and the

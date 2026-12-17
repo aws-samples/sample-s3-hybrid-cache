@@ -274,8 +274,6 @@ fn test_extract_vhs_accelerate_with_dots_rejected() {
 // **Validates: Requirements 7.1, 7.2, 7.3, 8.1, 8.2**
 // ============================================================================
 
-use s3_proxy::http_proxy::detect_path_style_alias;
-
 // ----------------------------------------------------------------------------
 // Path-style preservation (Requirement 7.1)
 //
@@ -340,41 +338,15 @@ fn test_preservation_regional_access_point_cache_key() {
 
 #[test]
 fn test_preservation_mrap_cache_key() {
-    // MRAP host: <alias>.accesspoint.s3-global.amazonaws.com
+    // MRAP host: <alias>.mrap.accesspoint.s3-global.amazonaws.com
     let key = CacheManager::generate_cache_key(
         "/key",
-        Some("mfzwi23gnjvgw.accesspoint.s3-global.amazonaws.com"),
+        Some("mfzwi23gnjvgw.mrap.accesspoint.s3-global.amazonaws.com"),
     );
     assert_eq!(
         key, "mfzwi23gnjvgw.mrap/key",
         "MRAP host should keep the .mrap reserved-suffix cache key"
     );
-}
-
-#[test]
-fn test_preservation_path_style_ap_alias_detection_runs_first() {
-    // Path-style AP alias: Host is the base AP domain and the first path
-    // segment is the alias ending in `-s3alias`. The alias router
-    // (`detect_path_style_alias`) is invoked in `handle_request` BEFORE any
-    // cache-key generation, so it must still detect this shape and return the
-    // reconstructed upstream host + cache-key prefix unchanged.
-    //
-    // This is the guard that ensures AP path-style detection continues to run
-    // BEFORE virtual-hosted bucket extraction — the virtual-hosted helper is
-    // never reached for this Host because (a) the alias router rewrites the
-    // Host before cache-key generation, and (b) even if reached, the base AP
-    // domain doesn't match any virtual-hosted suffix.
-    let host = "s3-accesspoint.us-east-1.amazonaws.com";
-    let path = "/myalias-s3alias/key";
-
-    let alias =
-        detect_path_style_alias(host, path).expect("path-style AP alias should still be detected");
-    assert_eq!(
-        alias.upstream_host, "myalias-s3alias.s3-accesspoint.us-east-1.amazonaws.com",
-        "AP path-style detection should reconstruct upstream host from the alias segment"
-    );
-    assert_eq!(alias.forwarded_path, "/key");
-    assert_eq!(alias.cache_key_prefix, "myalias-s3alias");
 }
 
 // ----------------------------------------------------------------------------
@@ -566,7 +538,7 @@ fn regional_ap_host(name: &str, account: &str, region: &str) -> String {
 
 /// Helper: build an MRAP host.
 fn mrap_host(alias: &str) -> String {
-    format!("{}.accesspoint.s3-global.amazonaws.com", alias)
+    format!("{}.mrap.accesspoint.s3-global.amazonaws.com", alias)
 }
 
 /// Helper: build a regional virtual-hosted S3 host.
@@ -729,14 +701,6 @@ fn test_preservation_pbt_ap_vs_accelerate_no_collision() {
 // 5. `src/connection_pool.rs` owns DNS resolution and endpoint-override IP
 //    distribution. It accepts the hostname as input and returns IPs — it does
 //    not read or modify any Host header.
-//
-// 6. The existing `detect_path_style_alias` helper in `http_proxy.rs` DOES
-//    reconstruct an upstream Host from a path prefix for AP/MRAP path-style
-//    aliases (`s3-accesspoint.<region>.amazonaws.com` + `/myalias-s3alias/…`
-//    becomes Host `myalias-s3alias.s3-accesspoint.<region>.amazonaws.com`).
-//    This behaviour is orthogonal to this spec — it only fires on the base
-//    AP/MRAP domains, never on accelerate / regional virtual-hosted /
-//    legacy Hosts — and is unchanged.
 //
 // **Conclusion:** for every supported virtual-hosted Host variant in this
 // spec (`*.s3-accelerate.amazonaws.com`, `*.s3-accelerate.dualstack.amazonaws.com`,

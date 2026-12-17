@@ -1,0 +1,91 @@
+# A single-proxy test environment for the verification suite: one proxy and two RustFS servers on this machine,
+# every published port bound to 127.0.0.1. Nothing here holds AWS credentials; the suite runs with the local test
+# credentials below and reaches no AWS endpoint.
+#
+#   origin    RustFS, the S3-compatible origin the upstream-override groups use (origins.* in verify.conf).
+#             It listens on :9000 and owns the network namespace the proxy joins, so the proxy and this
+#             machine both reach it as 127.0.0.1:9000, as in the local recipe of docs/GETTING_STARTED.md.
+#   s3        RustFS standing in for S3: the bucket in s3.bucket, at 198.18.71.10:3128 on the compose network
+#             (proxy.endpoint_url). It listens on 3128 because the suite sends a request pinned to a proxy to
+#             <proxy host>:<the port of proxy.endpoint_url>. This machine reaches it direct at 127.0.0.1:9100.
+#   s3-proxy  the proxy, built from this checkout as docs/DOCKER.md describes, in proxy_only mode.
+#
+# RustFS (https://github.com/rustfs/rustfs, Apache License 2.0) is pulled as its published image, pinned by the
+# digest of its multi-architecture index (amd64 and arm64); nothing of it is built or kept here. Its web console
+# is turned off (RUSTFS_CONSOLE_ENABLE), so each RustFS container listens on its S3 port only. Each keeps its
+# data in an anonymous volume on /data, which `docker compose down -v` (down.sh) removes.
+#
+# Before `docker compose up`, export the four variables below (up.sh does the rest):
+#   LOCAL_S3_ACCESS_KEY, LOCAL_S3_SECRET_KEY  local test values of your choosing; both RustFS servers use them as
+#                                             their root credentials, and so does the suite.
+#   LOCAL_UID, LOCAL_GID                      $(id -u) and $(id -g): the proxy runs as you, so the suite can read
+#                                             and write the cache and log directories it bind-mounts.
+#
+# To reach any of these from another machine, use an SSH local port forward; do not widen a publish.
+#
+# The publishes are loopback only, but the listeners inside the containers also answer on their addresses on
+# the compose network: the S3 stand-in at 198.18.71.10:3128, and the RustFS origin and every proxy listener at
+# 198.18.71.20. This machine can always reach those addresses. Docker Engine 28.0 and later drop packets that
+# another host routes to a container's address. On an older engine, a host on your network that routes
+# 198.18.71.0/24 to this machine reaches them too, and the proxy's listeners ask for no credentials. Run this
+# environment on Docker Engine 28.0 or later, or on a machine whose firewall drops forwarded traffic to
+# 198.18.71.0/24.
+name: hybrid-cache-verify
+services:
+  origin:
+    image: docker.io/rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+    environment:
+      RUSTFS_ACCESS_KEY: ${LOCAL_S3_ACCESS_KEY:?set LOCAL_S3_ACCESS_KEY to a local test value}
+      RUSTFS_SECRET_KEY: ${LOCAL_S3_SECRET_KEY:?set LOCAL_S3_SECRET_KEY to a local test value}
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ENABLE: "false"
+    # The proxy shares this namespace (network_mode below), so its listeners are published here too.
+    ports:
+      - "127.0.0.1:9000:9000"   # RustFS origin, direct (origins.s3_compatible_endpoint)
+      - "127.0.0.1:3128:3128"   # proxy forward listener (proxy.http_proxy_url)
+      - "127.0.0.1:8080:8080"   # proxy health
+      - "127.0.0.1:9090:9090"   # proxy metrics
+      - "127.0.0.1:8081:8081"   # proxy dashboard
+    networks:
+      verify:
+        ipv4_address: 198.18.71.20
+  s3:
+    image: docker.io/rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+    environment:
+      RUSTFS_ACCESS_KEY: ${LOCAL_S3_ACCESS_KEY:?set LOCAL_S3_ACCESS_KEY to a local test value}
+      RUSTFS_SECRET_KEY: ${LOCAL_S3_SECRET_KEY:?set LOCAL_S3_SECRET_KEY to a local test value}
+      RUSTFS_ADDRESS: ":3128"
+      RUSTFS_CONSOLE_ENABLE: "false"
+    ports:
+      - "127.0.0.1:9100:3128"   # the S3 stand-in, direct (s3.direct_endpoint_url)
+    networks:
+      verify:
+        ipv4_address: 198.18.71.10
+  s3-proxy:
+    build:
+      context: .
+      dockerfile: proxy.Dockerfile
+      additional_contexts:
+        # The repository root, which holds Cargo.toml and src/.
+        source: ${HYBRID_CACHE_SOURCE:-../..}
+    image: hybrid-cache-verify-proxy:local
+    # restart.command in verify.conf restarts the proxy by this name.
+    container_name: s3-proxy
+    network_mode: "service:origin"
+    user: "${LOCAL_UID:?set LOCAL_UID to $(id -u)}:${LOCAL_GID:?set LOCAL_GID to $(id -g)}"
+    depends_on:
+      - origin
+      - s3
+    volumes:
+      - ./config.yaml:/etc/s3-proxy/config.yaml:ro
+      - ./cache:/var/lib/s3-proxy/cache     # cache_volume.path
+      - ./logs:/var/lib/s3-proxy/logs       # logs.access_log_dir is logs/access
+      - ./state:/var/lib/s3-proxy/state     # logging.local_state_dir
+networks:
+  verify:
+    # 198.18.0.0/15 is reserved for network testing, so it is unlikely to clash with a network this machine
+    # already routes. The S3 stand-in needs a fixed address: proxy.endpoint_url names it by IP, which also makes
+    # the AWS CLI use path-style requests.
+    ipam:
+      config:
+        - subnet: 198.18.71.0/24

@@ -65,7 +65,7 @@ async fn test_property_get_freshness_vs_current_get_ttl() {
 
     let temp_dir = TempDir::new().unwrap();
     let cache_manager =
-        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
     cache_manager.initialize().await.unwrap();
 
     // Generate inputs upfront with quickcheck's Gen
@@ -349,7 +349,7 @@ async fn test_property_class_b_invalidation_removes_cached_copy() {
 
     let temp_dir = TempDir::new().unwrap();
     let cache_manager =
-        DiskCacheManager::new(temp_dir.path().to_path_buf(), false, 1024, false, 1_048_576);
+        DiskCacheManager::new(temp_dir.path().to_path_buf(), false, false, 1_048_576);
     cache_manager.initialize().await.unwrap();
 
     let mut g = Gen::new(100);

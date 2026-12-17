@@ -56,8 +56,6 @@ use tempfile::TempDir;
 fn manager_without_background_tasks(cache_dir: PathBuf) -> Arc<CacheManager> {
     let manager = Arc::new(CacheManager::new_with_all_ttls(
         cache_dir,
-        false, // RAM cache disabled: force the disk answer
-        0,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
         true,

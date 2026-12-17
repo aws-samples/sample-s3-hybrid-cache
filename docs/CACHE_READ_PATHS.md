@@ -10,21 +10,11 @@ Caches complete objects from GET requests, under the cache key `{bucket}/{object
 
 ### Range cache
 
-Caches byte ranges independently, in both the RAM cache and the disk cache. The disk cache key is `{bucket}/{object_key}:range:{start}-{end}` and the RAM cache key is `{cache_key}:range:{start}:{end}`.
+Caches byte ranges independently in the disk cache, under the key `{bucket}/{object_key}:range:{start}-{end}`. The operating system's page cache keeps hot range files in memory, so a repeated read of a hot range is served from memory.
 
 Caching ranges lets the proxy keep only the parts of a large file that clients read, and lets an interrupted download resume from cached bytes. Video seeking and columnar reads over large datasets are the typical workloads.
 
 All ranges of one object share one expiration time. When `get_ttl` expires for an object, all of its cached ranges expire together, even though they are stored separately.
-
-#### RAM cache integration for ranges
-
-Both the streaming path (ranges at or above `cache.disk_streaming_threshold`, default 1 MiB) and the buffered path (ranges below it) use the RAM cache:
-
-1. **Lookup**: before choosing between the streaming and buffered paths, the proxy checks the RAM cache under the range's key.
-2. **RAM hit**: the proxy serves the bytes from memory as a buffered `206` response, with no disk I/O.
-3. **RAM miss, disk hit**: after serving from disk, the proxy promotes the range to the RAM cache so later requests are served from memory. A range is promoted only when the object's ETag is known, so a later hit can check the RAM entry against the current version.
-4. **Streaming promotion**: while streaming from disk, the proxy collects the chunks and promotes them to the RAM cache when the stream completes.
-5. **Size guard**: promotion is bounded by the capacity of one RAM cache shard (`max_ram_cache_size / effective_shard_count`), not by `max_ram_cache_size` as a whole. At the defaults that is 64 MiB, not 512 MiB. A larger range skips promotion and no buffer is allocated. See [RAM sizing and the admission ceiling](CONFIGURATION.md#ram-sizing-and-the-admission-ceiling).
 
 ### Intelligent range merging
 
@@ -164,7 +154,7 @@ A client whose SigV4 `SignedHeaders` lists `range` must reach S3 with that heade
 | A merge or fallback refetch would need a different `Range` | Fetch the needed extent | Forward the client's request unchanged; the cached entry is kept |
 | Complete-range fetch after a merge failure | Rewritten to the requested extent | The client's header is forwarded as sent, suffix and open-ended forms included |
 
-Invalidating the whole key drops its RAM ranges, its range files and its metadata through the same accounted path a version change takes, so the cache size stays correct. Every one of these cases answers the client from S3 rather than with a `500` or `502`. The hole fetcher itself refuses a signed `Range`, so a caller that missed one of the routes above still cannot send a rewritten header.
+Invalidating the whole key drops its range files and its metadata through the same accounted path a version change takes, so the cache size stays correct. Every one of these cases answers the client from S3 rather than with a `500` or `502`. The hole fetcher itself refuses a signed `Range`, so a caller that missed one of the routes above still cannot send a rewritten header.
 
 The proxy checks range data from an upstream response before storing it. A body shorter than the requested range is stored as a shorter range when S3's `Content-Range`, or a `200` carrying the whole object from byte 0, shows that the object ends there. A streamed body cut short under a matching `Content-Range` is still stored as a shorter range when at least `cache.partial_range_commit_ratio` (default `0.5`) of the requested bytes arrived in order; see [Cache safety](CONNECTION_POOLING.md#cache-safety). Any other short body is not stored, and a range without an `ETag` is never stored over metadata that has one.
 
@@ -277,7 +267,7 @@ cache:
 
 #### Disk-only storage
 
-Write-cached objects are stored on disk only, which keeps the RAM cache for read traffic. A later GET can promote a write-cached object to the RAM cache. Capacity tracking counts the compressed size, which is what the object takes on disk.
+Write-cached objects are stored on disk. Capacity tracking counts the compressed size, which is what the object takes on disk.
 
 #### Limitations
 
@@ -370,11 +360,11 @@ Two consequences to expect:
 
 Each row, and each reason within the third, has its own counter under `inflight_memory` on `/metrics` and in the OTLP export: `buffered_serve_sliced_streams_total`, `buffered_serve_degraded_chained_stream_total`, and a `buffered_serve_degraded_*` counter per forward or heal reason. Serves that stayed inside the limit are counted by materialized size in `buffered_serve_size_{le_64kib,le_1mib,le_8mib,gt_8mib}_total`, with the largest single buffer in `buffered_serve_peak_materialised_bytes` and the no-`Range` whole-object share of those buckets in `buffered_serve_full_object_total`. A `buffered_serve_size_gt_8mib_total` above zero, or a peak above 8,388,608, means something materialized past the limit every serve is checked against; report it as a defect. See [`inflight_memory`](METRICS_REFERENCE.md#inflight_memory).
 
-Page widening is the one cached read this limit does not govern, because it holds a page rather than an extent. [Disk footprint](#disk-footprint) and [RAM cache uses the page as its unit](#ram-cache-uses-the-page-as-its-unit) give the figure that bounds it instead.
+Page widening is the one cached read this limit does not govern, because it holds a page rather than an extent. [Disk footprint](#disk-footprint) and [Page size bound](#page-size-bound) give the figure that bounds it instead.
 
 ## Page-aligned range caching
 
-Page-aligned range caching, also called range read widening, turns an eligible small ranged GET into a fetch of the fixed-size, aligned page that contains it. The proxy caches the whole page, on disk and in RAM, and serves the client exactly the bytes it asked for. Later small reads in the same page are served with no S3 round trip, whether they come from the same reader, a re-run or another reader of the same cache. Concurrent small reads in one page share one fetch.
+Page-aligned range caching, also called range read widening, turns an eligible small ranged GET into a fetch of the fixed-size, aligned page that contains it. The proxy caches the whole page on disk and serves the client exactly the bytes it asked for. Later small reads in the same page are served with no S3 round trip, whether they come from the same reader, a re-run or another reader of the same cache. Concurrent small reads in one page share one fetch.
 
 The access pattern it targets is a read of the file's trailing footer followed by clustered reads at scattered offsets, as columnar readers (Parquet, ORC) produce. Caching the footer is the special case where the read lands in the object's last page. The proxy never parses object content to detect this; it works only from the request's byte offsets.
 
@@ -401,7 +391,7 @@ Widening is never enabled globally. It is off unless a `cache_rules.json` rule t
 ```
 
 - `page_widening` (bool, default `false`): turns widening on for the keys the rule matches.
-- `page_size` (bytes, default `16777216`, which is 16 MiB, when the rule enables widening without setting it): the page size `P` of the grid. It must be greater than 0 and at most `67108864` (64 MiB), the RAM admission ceiling described below. That check binds a rule that enables widening. A rule that sets only `page_size` is not rejected, so a widened key that matches both rules can inherit an out-of-range value. Such a value is clamped to 64 MiB, and an inherited `page_size: 0` resolves to the 16 MiB default. The rules file still loads, and each clamp logs a warning naming the rule's index; lower the value to silence it.
+- `page_size` (bytes, default `16777216`, which is 16 MiB, when the rule enables widening without setting it): the page size `P` of the grid. It must be greater than 0 and at most `67108864` (64 MiB), the [page size bound](#page-size-bound). That check binds a rule that enables widening. A rule that sets only `page_size` is not rejected, so a widened key that matches both rules can inherit an out-of-range value. Such a value is clamped to 64 MiB, and an inherited `page_size: 0` resolves to the 16 MiB default. The rules file still loads, and each clamp logs a warning naming the rule's index; lower the value to silence it.
 
 ### Operator warning: amplification is workload-dependent
 
@@ -421,20 +411,16 @@ For an eligible request:
 1. The requested range is mapped to the page or pages it overlaps on a fixed grid anchored at offset 0. The page index is `floor(start / P)`, and the page is `[page_index * P, page_index * P + P - 1]`, clamped to the object's last byte on the final page. A request near a page boundary overlaps two pages.
 2. A suffix request (`Range: bytes=-N`) is converted to its absolute range once the object size is known from cached metadata, then mapped to the pages it overlaps the same way. It is never widened to a single fixed "last page", which could be smaller than the requested suffix. When the size is not yet known, the proxy requests `bytes=-P` instead, which covers the requested bytes and ends at the object's end but is not aligned to the grid. Once the size is known, later suffix reads take the aligned path.
 3. A range request with a conditional that S3 must evaluate is not widened. By default that is every conditional; with `evaluate_conditions_from_cache`, it is anything other than an `If-Match` or `If-Range` naming the cached ETag. Such a request is forwarded with the client's own range, and S3's response is returned unchanged. In that mode, an `If-Match` or `If-Range` that matches the cached ETag is widened like an unconditional request. A `206` response is sliced to the client's original range and the page is cached. A `200` with the full object is passed through unchanged, and is never sliced or cached as a page.
-4. The proxy fetches only bytes it does not hold and that no in-flight fetch for the same page is already retrieving; such fetches share the in-flight tracker used for other cache misses. When a request overlaps two pages, each page is a separate fetch. The pages are filled one at a time, each released before the next is filled, so at most one page is held in memory. A page's RAM promotion finishes before the next page is loaded, and only the last page's promotion runs after the response is returned. A cold read that straddles two pages therefore pays two upstream round trips in sequence, where one merged request would pay one.
+4. The proxy fetches only bytes it does not hold and that no in-flight fetch for the same page is already retrieving; such fetches share the in-flight tracker used for other cache misses. When a request overlaps two pages, each page is a separate fetch. The pages are filled one at a time, each released before the next is filled, so at most one page is held in memory. A cold read that straddles two pages therefore pays two upstream round trips in sequence, where one merged request would pay one.
 5. If the page fetch fails, with an error status or a network error, the proxy retries the client's original range, serves it normally and skips caching for that request. Widening never turns a request that would otherwise succeed into a failure.
-6. The client always receives exactly the bytes it requested: a `206 Partial Content` response whose `Content-Range` and `Content-Length` match its original request, sliced from the page.
+6. The client always receives exactly the bytes it requested: a `206 Partial Content` response whose `Content-Range` and `Content-Length` match its original request, sliced from the page. Its other headers are the object headers S3 sent for the version the page's bytes belong to, whether the page was fetched for this request or was already cached. They include `ETag`, `Last-Modified`, `Content-Type` and `x-amz-meta-*`; [S3 response header handling](CACHE_FRESHNESS.md#s3-response-header-handling) lists them.
 
 ### Disk footprint
 
 A page is stored through the same range-store path as any other cached range, with no separate on-disk format, and it works with the existing range merging and consolidation. A single small read on a widened key caches a whole page, though, not only the requested bytes, so widening increases the disk space each object takes. Size `max_cache_size` with that in mind for the keys where widening is on.
 
-### RAM cache uses the page as its unit
-
-When widening is on for a key, the RAM cache stores and looks up data by the containing page's bounds, not by the client's requested range. A read inside a page looks up that page and slices the requested bytes from it. Promotion to the RAM cache promotes the whole page. On the page path, a page is promoted on a later disk hit, not on the cold fetch that first cached it. Each page is written to the RAM cache once per read, including a page stored as one extent, and only when its ETag is known. A page assembled from several cached extents is held in RAM as the page alone; the extents it was read from are not promoted under their own keys. RAM cache recency and frequency are recorded against the whole page, so any hit inside the page keeps the entire page resident. When widening is off for a key, the RAM cache works per range.
-
-The RAM cache admits any single entry up to 64 MiB (67,108,864 bytes, a compile-time constant rather than a configuration field), whether or not any key uses page widening. It does so by clamping the effective number of RAM cache shards so that `max_ram_cache_size / effective_shard_count` is at least 64 MiB, and logs a warning when the clamp reduces concurrency below the configured `ram_cache_shard_count`. See [RAM sizing and the admission ceiling](CONFIGURATION.md#ram-sizing-and-the-admission-ceiling) for the sizing guidance and the clamp formula, and the [example configuration](../config/config.example.yaml) for a worked example.
-
+### Page size bound
+A page holds at most 64 MiB (67,108,864 bytes, a compile-time constant rather than a configuration field). One widened request holds one page in memory, and the client's own range as well while it falls back to that range. When S3 answers with more than the page, for example the whole object, the request holds S3's whole answer, which the [in-flight memory ceiling](CONFIGURATION.md#in-flight-memory-ceiling) counts.
 ### Coalescing and coherency
 
 Concurrent small reads that overlap the same page on one proxy share one upstream fetch, keyed on the page's bounds rather than the client's requested range, and are served from the resulting cached page. Cached pages use the object's normal `get_ttl`; there is no separate TTL per page. All the pages of an object therefore expire together, and an ETag or version mismatch removes the whole object, cached pages included, like any other cached range.
@@ -449,9 +435,7 @@ These counters are under `page_cache` in `/metrics` and on the [dashboard](DASHB
 | `page_cache.bytes_prefetched` | Bytes fetched beyond what clients requested, with a derived amplification ratio |
 | `page_cache.page_hits` | Small reads served from an already cached page, with no S3 fetch |
 | `page_cache.skipped_signed_range` | Requests that were otherwise eligible but left unmodified because their `Range` was signed. Expected for AWS CLI and SDK traffic; see [Eligibility](#eligibility-which-clients-can-use-this) |
-| `page_cache.fallbacks` | Widened requests served with the client's original range from S3 instead: the page fetch failed or did not cover the requested bytes, the pages could not be shown to belong to one version of the object, or the object's length was not yet known |
-| `page_cache.ram_page_promotions` | Pages promoted to the RAM cache |
-| `page_cache.ram_page_promotion_skipped` | Pages not promoted to the RAM cache, for example because they exceeded the RAM budget |
+| `page_cache.fallbacks` | Widened requests served with the client's original range from S3 instead: the page fetch failed or did not cover the requested bytes, the pages could not be shown to belong to one version of the object, no stored headers were found for that version, or the object's length was not yet known |
 
 A widened request is also logged at `DEBUG` with the cache key, the requested range and the page range.
 
@@ -483,7 +467,7 @@ Only the full object, 0-50 MiB, remains
 Ranges carry no ETag of their own: the object's ETag in its `.meta` covers every cached range. When the caller of the range lookup already knows the object's current ETag, from S3 or from a fresher metadata read, the lookup compares it with the cached ETag before returning coverage:
 
 1. **Comparison**: the current ETag is compared with the cached object ETag, ignoring one balanced pair of quotes on either side.
-2. **Mismatch**: every cached range for the key is invalidated, on disk and in RAM, and the range is reported missing so it is fetched from S3.
+2. **Mismatch**: every cached range for the key is invalidated, and the range is reported missing so it is fetched from S3.
 3. **No current ETag**: when the caller has none, no comparison is made, and the TTL checks decide freshness.
 4. **No metadata**: there is nothing to compare, and the range is treated as missing.
 
@@ -568,7 +552,7 @@ A fully cached range is served from the cache whether or not `Range` is signed. 
 
 1. The proxy checks whether `range` is among the signed headers. The check runs only when the range has cache gaps.
 2. If it is, the proxy forwards the original request to S3 as received, plus one `Via` entry. Every signed header is forwarded exactly as received; the proxy adds only unsigned headers (`Via`, and `Referer` when enabled).
-3. The response streams to the client at once, with no buffering, and is cached in the background without delaying the client. A cache failure does not affect the response.
+3. The response streams to the client as S3 sends it and is written to the cache volume on the way, so it runs at most as fast as the volume writes. After the response, the proxy records the written range so later requests find it. A cache failure does not affect the response.
 4. Later requests for the same range are served from the cache with no S3 request.
 
 The first request fetches the full range from S3, the same as an unsigned cache miss.
@@ -633,7 +617,7 @@ Different request types for the same object proceed independently: a full-object
 
 A waiter waits up to `wait_timeout_secs` for the fetcher to finish:
 
-- **The fetcher succeeds**: the waiter tries the cache first, since the fetcher should have cached the data. On a hit, it serves the response from disk or RAM with no S3 request. If the lookup misses, for example because the metadata is not yet consolidated, it makes its own S3 fetch.
+- **The fetcher succeeds**: the waiter looks up what the fetcher cached and sends S3 its own signed conditional request with the cached `ETag`. On `304 Not Modified` it serves the cached bytes, and on `200` it serves S3's answer. If the lookup misses, for example because the metadata is not yet consolidated, it makes its own S3 fetch.
 - **The fetcher fails**: the waiter makes its own S3 fetch.
 - **The wait times out**: the waiter makes its own S3 fetch, whether it asked for a full object, a range, a part or a page. It logs `Download coordination: waiter had no answer from the fill within wait_timeout_secs, fetching from S3 itself` at WARN, naming the kind of waiter. Keep `wait_timeout_secs` at 60 or less, within the AWS CLI's 60-second read timeout.
 
@@ -705,7 +689,7 @@ Serving expired bytes therefore always means reaching for the second accessor an
 
 For page widening, `find_page_overlap` passes `FreshServe`. An extent the `.meta` lists is bounded by the `.meta`'s stored expiry, counted from when the bytes were cached. An extent still pending in a journal carries no expiry, so it is coverage only while its age since it was cached is within the live `get_ttl`. Its caller, `try_widened_range_request`, checks the currently resolved `get_ttl` against the object's live age (since it was cached or last confirmed by a `304`) once per request, before either widening branch runs. Checking once per page instead would multiply cache-volume reads by the page count and undo the point of widening. On expiry it returns `None` and hands the request to the unwidened path's own revalidation, rather than running a second conditional-request flow. An already cached widened key therefore honors a tightened or zeroed `get_ttl` on its next request, the same guarantee the mainline GET paths give.
 
-The RAM cache check in `fill_page`, made before `find_page_overlap`, is gated on `resolved.ram_cache_eligible`. When the caller supplies a known `current_etag`, it is compared with the RAM entry's own ETag before serving, and a mismatch invalidates the entry and falls through to disk. When `current_etag` is unknown, the common case for a cold request, the RAM entry is trusted for `cache.ram_cache_verification_interval` (default `1s`) and then checked again against the shared `.meta`. A key whose `get_ttl` is `"0s"` is never widened.
+A key whose `get_ttl` is `"0s"` is never widened.
 
 ## See also
 

@@ -24,9 +24,9 @@ S3 transfer bill but not the balancer's, so the balancer's share of the spend gr
 hit rate. A router on each client host takes the balancer out of the data path.
 
 **Routing by object and byte range.** A Layer 4 balancer picks a proxy per connection, so the
-same hot bytes end up in several proxies' RAM caches, and simultaneous misses for them reach
+same hot bytes end up in several proxies' page caches, and simultaneous misses for them reach
 S3 more than once. Hashing on the object and page gives each page one owner, so the fleet's
-RAM holds more distinct data and concurrent readers of one range share a fetch.
+memory holds more distinct data and concurrent readers of one range share a fetch.
 
 Everything on this page is sample code for you to evaluate, not a supported configuration.
 [Configure client routing](GETTING_STARTED.md#3-configure-client-routing) covers the simpler
@@ -43,11 +43,11 @@ prerequisite rather than an optimization.
 
 Routing by object and page buys two things.
 
-**RAM cache efficiency, on every repeat read.** Each proxy keeps its own RAM cache. Without
-affinity, a hot range is served by whichever proxy the connection landed on, so the same
-bytes are resident in several proxies' RAM at once. With every read of a page sent to one
-owner, each page occupies RAM once, so a fleet of N proxies holds up to N times as much
-distinct hot data in RAM. This needs no concurrency and no page-aligned range caching.
+**Memory efficiency, on every repeat read.** Each proxy's operating system keeps the cache
+files that proxy reads in its own page cache. Without affinity, a hot range is served by
+whichever proxy the connection landed on, so the same bytes are resident in several proxies'
+memory at once. With every read of a page sent to one owner, each page occupies memory once,
+so a fleet of N proxies holds up to N times as much distinct hot data in memory. This needs no concurrency and no page-aligned range caching.
 
 **Concurrent-miss coalescing, when reads overlap in time.** A proxy deduplicates in-flight
 misses within its own process, so coalescing applies only when several readers want the same
@@ -57,7 +57,7 @@ the real workload.
 
 [Page-aligned range caching](CACHE_READ_PATHS.md#page-aligned-range-caching) is opt-in per key
 pattern, and the proxy skips it when the client signs the `Range` header, as the AWS CLI and
-the official SDKs do. Those clients still get one owner per page, the RAM saving above, and
+the official SDKs do. Those clients still get one owner per page, the memory saving above, and
 coalescing of byte-identical concurrent ranges. They do not get adjacent ranges merged into
 one upstream fetch.
 
@@ -292,9 +292,9 @@ haproxy -c -f /etc/haproxy/haproxy.cfg && systemctl reload haproxy
 
 `option redispatch` in the `defaults` block sends a retried request to a different server,
 which suits most backends. In an affinity backend one member owns each page, so a
-redispatched retry reaches a member that does not own it. With the RAM cache enabled, that member keeps a second copy of
-the page in RAM, and on [local NVMe](LOCAL_NVME_CACHE.md) it also fetches the bytes from the
-origin. The `cache_fleet` backend therefore sets `no option redispatch`, and a retry goes back
+redispatched retry reaches a member that does not own it. That member keeps a second copy of
+the page in its page cache, and on [local NVMe](LOCAL_NVME_CACHE.md) it also fetches the bytes
+from the origin. The `cache_fleet` backend therefore sets `no option redispatch`, and a retry goes back
 to the owner.
 
 `retries 2` stays, because HAProxy's default `retry-on` is `conn-failure`: a retry fires only
@@ -387,7 +387,7 @@ for one page against three members, the average is 8:
 A request that spills still succeeds. What a spill costs depends on where the cache lives.
 
 **When the fleet shares a cache volume, a spill costs little.** The spill target reads the
-same bytes off the same volume, so a spill costs some RAM locality, not correctness. 150 is a
+same bytes off the same volume, so a spill costs some memory locality, not correctness. 150 is a
 reasonable starting point. Tune it under real concurrency: concentration appears only when
 requests overlap, so a sequential test shows one member whatever the setting.
 

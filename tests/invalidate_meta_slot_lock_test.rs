@@ -52,7 +52,7 @@ static BUDGET_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 const TEST_BUDGET: Duration = Duration::from_millis(300);
 
 fn disk_cache(dir: &TempDir) -> DiskCacheManager {
-    DiskCacheManager::new(dir.path().to_path_buf(), false, 1024, false, 1_048_576)
+    DiskCacheManager::new(dir.path().to_path_buf(), false, false, 1_048_576)
 }
 
 /// Seed one cached range for `cache_key` by writing the `.meta` and the `.bin` **directly**,

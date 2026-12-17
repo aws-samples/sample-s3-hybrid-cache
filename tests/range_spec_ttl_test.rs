@@ -5,7 +5,7 @@
 
 use s3_proxy::cache_types::RangeSpec;
 use s3_proxy::compression::CompressionAlgorithm;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 #[test]
 fn test_range_spec_new_constructor() {
@@ -25,37 +25,6 @@ fn test_range_spec_new_constructor() {
     assert_eq!(range.compressed_size, 1024);
     assert_eq!(range.uncompressed_size, 1024);
     assert_eq!(range.access_count, 1);
-}
-
-#[test]
-fn test_range_spec_record_access() {
-    let now = SystemTime::now();
-    let mut range = RangeSpec {
-        start: 0,
-        end: 1024,
-        file_path: "test.bin".to_string(),
-        compression_algorithm: CompressionAlgorithm::Lz4,
-        compressed_size: 1024,
-        uncompressed_size: 1024,
-        created_at: now - Duration::from_secs(3600),
-        last_accessed: now - Duration::from_secs(1800),
-        access_count: 5,
-        staged: None,
-        unservable: false,
-        file_identity: None,
-    };
-
-    let old_last_accessed = range.last_accessed;
-    let old_access_count = range.access_count;
-
-    // Record access
-    range.record_access();
-
-    // last_accessed should be updated
-    assert!(range.last_accessed > old_last_accessed);
-
-    // access_count should be incremented
-    assert_eq!(range.access_count, old_access_count + 1);
 }
 
 #[test]

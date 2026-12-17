@@ -59,10 +59,10 @@ This page explains how Hybrid Cache for Amazon S3 is built: its design principle
 │           └────────────┬───────────┘                        │              │
 │                        ▼                                    │              │
 │           ┌───────────────────────────┐                     │              │
-│           │        RAM Cache          │                     │              │
-│           │  - Metadata + ranges      │                     │              │
-│           │  - Compression            │                     │              │
-│           │  - Eviction               │                     │              │
+│           │      Metadata Cache       │                     │              │
+│           │  - Parsed .meta files     │                     │              │
+│           │  - HEAD answers           │                     │              │
+│           │  - Entry-count bound      │                     │              │
 │           └─────────────┬─────────────┘                     │              │
 └─────────────────────────┼───────────────────────────────────┼──────────────┘
                           │                                   │
@@ -98,7 +98,6 @@ src/
 ├── cache_initialization_coordinator.rs # Coordinated cache initialization
 ├── capacity_manager.rs  # Cache capacity checks and bypass decisions
 ├── disk_cache.rs        # Disk cache with streaming support
-├── ram_cache.rs         # Sharded RAM cache (Arc<Bytes>, per-shard tokio RwLock, TinyLFU)
 ├── metadata_cache.rs    # RAM cache for NewCacheMetadata objects
 ├── write_cache_manager.rs # Write-cache capacity, eviction, and incomplete upload cleanup
 ├── bucket_settings.rs   # Hot-reloadable glob rules from cache_rules.json
@@ -215,8 +214,7 @@ where
 - The client does not wait for a whole large object to buffer, so SDK throughput timeouts do not apply
 - The first byte reaches the client as soon as S3 sends it
 
-**RAM Cache Integration**: Both streaming and buffered paths check RAM cache before disk I/O. On a RAM hit, the streaming path serves data directly from memory as a buffered response. On a RAM miss, the streaming path reads from disk through one fixed-size queue of chunks and keeps no copy of the range ([Memory impact](CONFIGURATION.md#memory-impact)). When a response that served one whole cached range ends cleanly, the proxy reads the range's stored frame from disk again and promotes it to RAM cache. Promotion is bounded by **per-shard** capacity (`max_ram_cache_size / effective_shard_count`, 64 MiB at defaults), not by `max_ram_cache_size` as a whole; see [RAM sizing and the admission ceiling](CONFIGURATION.md#ram-sizing-and-the-admission-ceiling).
-
+**Cache hit reads**: both the streaming and the buffered path read from the cache volume. The streaming path reads through one fixed-size queue of chunks and keeps no copy of the range ([Memory impact](CONFIGURATION.md#memory-impact)). The operating system's page cache keeps hot range files in memory, so a repeated read of a hot range is served from memory.
 ### 2. Bucket-first hash-based sharding
 
 **Problem**: Flat directory structure doesn't scale beyond 10K files per directory.
@@ -257,17 +255,12 @@ The real function is `get_sharded_path` in `src/disk_cache.rs`.
 
 ### 3. Multi-tier caching strategy
 
-**RAM Cache (TinyLFU)**:
-- Range data from both streaming and buffered paths
-- Served from memory, with no disk or network read
-- Frequency-based eviction
-- Configurable size limits
-- Streaming path checks RAM before disk, promotes to RAM after disk hits
-- Sharded into `ram_cache_shard_count` independent `tokio::sync::RwLock` partitions (default 8), keyed by `blake3(cache_key) % shard_count`, so concurrent reads of different keys do not contend
-- Stores data as `Arc<Bytes>` for O(1) zero-copy reads; the shard lock is released before decompression and response construction
-- Access counters (`last_accessed`, `access_count`, hit/miss) are atomics updated under a shared read lock; TinyLFU victim scoring (`shard_find_tinylfu_victim`) reads them at eviction time, so a read maintains no ordering structure
-- See [RAM cache concurrency model](CACHE_INTERNALS.md#ram-cache-concurrency-model)
-
+**Metadata cache (RAM)**:
+- Parsed `.meta` documents for HEAD answers and GET freshness checks
+- Bounded by `cache.metadata_cache.max_entries`; an entry older than `refresh_interval` is read again from the cache volume
+- See [RAM metadata cache](CACHE_INTERNALS.md#ram-metadata-cache)
+**Operating system page cache**:
+- Keeps hot range files in memory, so the proxy holds no second copy of object data
 **Disk Cache (LZ4 Compressed)**:
 - All object data stored as ranges
 - Content-aware compression
@@ -282,40 +275,25 @@ The real function is `get_sharded_path` in `src/disk_cache.rs`.
 ### 3a. Range read-path map
 
 `http_proxy.rs` and `cache.rs` each contain several similarly-named range read
-paths that differ in exactly the details that matter for cache-tier
-participation. Which tier a path reaches is not visible at its call site: RAM
-access happens one level down, inside `CacheManager`, so searching a file for
-`ram_cache` understates its RAM participation. This map records, per entry
-point, what actually happens.
-
-| Entry point | Consults RAM? | Promotes to RAM? | RAM key | Reserves against the in-flight ledger? |
-|---|---|---|---|---|
-| `serve_range_from_cache` → RAM pre-check hit (`http_proxy.rs`) | Yes, an exact-key lookup before the streaming decision | n/a (already resident) | `generate_ram_range_key` (colon grammar) | **No** |
-| `serve_range_from_cache` (streaming, `http_proxy.rs`) | Only via the buffered/RAM pre-check before the streaming decision | Yes, for one whole cached range once its response ends cleanly, by reading the stored frame from disk again | `generate_ram_range_key` (colon grammar) | **No**; its memory is a fixed cost per hit instead ([Memory impact](CONFIGURATION.md#memory-impact)) |
-| `serve_range_from_cache_buffered` (`http_proxy.rs`) | Yes: `get_cached_range_data` → single-range branch checks RAM directly | Yes, on disk hit | `generate_ram_range_key` (colon grammar) | **Yes**: the requested range length, held by `PermitBody` until the client drains or disconnects |
-| `serve_full_object_from_cache` (`http_proxy.rs`) | Yes, via `get_cached_range_data` | Yes, on disk hit | `generate_ram_range_key` (colon grammar) | **Yes**: the full object length, held by `PermitBody` |
-| `get_cached_range_data` → single-range branch | Yes | Yes, on disk hit | `generate_ram_range_key` (colon grammar) | Only its own recovery fetch, scoped to that fetch |
-| `get_cached_range_data` → merge branch → `RangeHandler::merge_range_segments` → `extract_bytes_from_cached_range_tiered` → `CacheManager::load_range_data_with_cache` | Yes, **per cached segment** | Yes, per segment on disk hit | `generate_ram_range_key` (colon grammar), keyed on each segment's stored-range bounds | Only its own fallback fetch, scoped to that fetch |
-| `fill_page` (page mode) → `load_page_from_cache` | Yes: page-keyed RAM lookup (`get_range_from_ram_cache_hit` with page bounds) | Yes, on disk hit only, never on the cold S3-fetch fill | `generate_ram_range_key` (colon grammar), keyed on page bounds, not the client's sub-range | **No** |
-
+paths. Every one of them reads cached bytes from the cache volume. This map records,
+per entry point, whether it reserves against the in-flight ledger.
+| Entry point | Reserves against the in-flight ledger? |
+|---|---|
+| `serve_range_from_cache` (streaming, `http_proxy.rs`) | **No**; its memory is a fixed cost per hit instead ([Memory impact](CONFIGURATION.md#memory-impact)) |
+| `serve_range_from_cache_buffered` (`http_proxy.rs`) | **Yes**: the requested range length, held by `PermitBody` until the client drains or disconnects |
+| `serve_full_object_from_cache` (`http_proxy.rs`) | **Yes**: the full object length, held by `PermitBody` |
+| `get_cached_range_data` → single-range branch | Its recovery fetch claims through the caller's reservation |
+| `get_cached_range_data` → merge branch → `RangeHandler::merge_range_segments` | Its fallback fetch claims through the caller's reservation |
+| `forward_range_request_to_s3` (a partly cached range) | **Yes**: the requested range length, taken before the missing parts are fetched and held by `PermitBody`; the merge's complete-refetch fallback claims through it |
+| `fetch_widened_suffix_size_unknown` (page mode) | **Yes**: the bucket rule's `page_size`, taken by `try_widened_range_request` before the widened suffix is fetched and held by `PermitBody`; when the ceiling refuses it, the read takes the un-widened path |
+| `serve_widened_pages` (page mode) → `fill_page` | **Yes**: the largest Page's length, taken by `try_widened_range_request` before any Page is loaded or fetched and held by `PermitBody`; when the ceiling refuses it, the read takes the un-widened path |
 Notes:
-- **A request covering an object's entire byte range does not reach the buffered
-  path.** The RAM lookup is keyed on the exact `(cache_key, start, end)` triple,
-  and caching a full object registers it under the whole-object range key. So
-  `Range: bytes=0-<size-1>` is an exact-key RAM hit: served with `X-Cache: HIT`
-  and no ledger reservation. Only a partial range the RAM cache has not seen
-  reaches `serve_range_from_cache_buffered`.
-- The two reserving paths hold their claim on the response body, so it lasts until
-  the body is delivered or the client disconnects. Every other reservation in this
-  table is scoped to an upstream fetch. See [in-flight memory](METRICS.md)
+- Every reserving path holds its claim on the response body, so it lasts until
+  the body is delivered or the client disconnects. See [in-flight memory](METRICS.md)
   when sizing a ceiling.
-- Every path in the table shares the **same RAM key grammar**:
-  `generate_ram_range_key` in `cache.rs`, colon-separated. Range files on disk
-  use a separate, hyphen-separated name (`{object}_{start}-{end}.bin`).
-- `merge_range_segments` itself never mentions RAM. The tier access is
-  inside `extract_bytes_from_cached_range_tiered`, one call down.
+- Range files on disk are named `{object}_{start}-{end}.bin`.
 - See [Caching](CACHING.md) for the maintained description of what gets
-  cached and why; this map is about *which code path* reaches which tier, not
+  cached and why; this map is about code paths, not
   about cache semantics.
 
 ### 4. Stateless proxy architecture
@@ -431,7 +409,7 @@ Each proxy works independently; the cache volume is the only integration point.
 ### GET request processing
 
 1. **Request Validation**: Parse and validate incoming request
-2. **Cache Lookup**: Check RAM cache for metadata
+2. **Cache Lookup**: Check the RAM metadata cache
 3. **Range Analysis**: Determine required byte ranges
 4. **Cache Hit Path**: Serve from cache if available
 5. **Download Coordination**: On cache miss, coalesce with any in-flight fetch for the same resource
@@ -478,8 +456,7 @@ For the full multipart upload state machine, correctness gates, concurrency sema
 
 [Performance](../README.md#performance) in the project README has the measured throughput and request-time figures. This section states what each path does.
 
-- **RAM cache hit**: served from process memory, with no disk or network read.
-- **Disk cache hit**: read from the cache volume, so its latency is the volume's latency for the range size.
+- **Disk cache hit**: read from the cache volume, so its latency is the volume's latency for the range size. A range file the operating system's page cache holds is read from memory instead.
 - **Cache miss**: an S3 request plus the proxy's own processing.
 - **Streaming**: a response streams through without being buffered whole, so memory use does not grow with object size.
 - **Compression**: LZ4 runs on every cache write. The space saved depends on the content; already-compressed formats are stored in uncompressed frames at about 1:1 ([Compression](COMPRESSION.md)).
@@ -651,7 +628,7 @@ Mitigation at the bucket/client layer (not the proxy):
 **Not Recommended For**:
 - A cache shared by clients that must not see each other's data. The proxy cannot tell clients apart, and cache hits are served without consulting S3. Run a separate proxy and cache volume per trust domain.
 - Public-facing or untrusted network deployments
-- Environments requiring per-object access control between clients (unless using TTL=0)
+- Environments requiring per-object access control between clients (unless using TTL=0). A bucket or IAM policy that allows or denies reads by object tag (`s3:ExistingObjectTag`) is per-object access control: with a TTL above zero, cache hits are served without S3 evaluating it. With a zero TTL S3 evaluates it on every read, and the zero TTL must cover every key that can carry the tag (usually the whole bucket), because cache rules match keys, not tags.
 
 ### Destination policy (SSRF protection)
 

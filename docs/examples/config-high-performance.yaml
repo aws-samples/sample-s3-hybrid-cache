@@ -1,5 +1,5 @@
-# Large-cache configuration: a 1 TiB disk cache and a 10 GiB RAM cache, with
-# the connection pool and dashboard refresh settings shown below.
+# Large-cache configuration: a 1 TiB disk cache, with the connection pool and
+# dashboard refresh settings shown below.
 #
 # Verified to load with: s3-proxy --config docs/examples/config-high-performance.yaml
 
@@ -16,8 +16,6 @@ cache:
   # it is why the logs below sit on a separate mount rather than beside the cache.
   cache_dir: "/mnt/cache"
   max_cache_size: 1099511627776     # 1 TiB
-  ram_cache_enabled: true
-  max_ram_cache_size: 10737418240   # 10 GiB
   eviction_algorithm: "tinylfu"
   eviction_trigger_percent: 95
   eviction_target_percent: 80

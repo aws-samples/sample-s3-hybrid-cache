@@ -9,6 +9,7 @@
 //! status, then assert that no marker file and no shard directory for the bucket remain. The
 //! bucket's `_origin.json` origin marker (`origin_identity`), written on a miss before the change as
 //! well, is the one entry allowed under the bucket's metadata directory.
+#[path = "common/common.rs"]
 mod common;
 
 use std::path::{Path, PathBuf};

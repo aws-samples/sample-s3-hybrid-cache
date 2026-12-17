@@ -55,7 +55,6 @@ fn unquote(s: &str) -> &str {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 struct Seen {
     range: Option<String>,
     if_match: Option<String>,
@@ -337,7 +336,6 @@ fn config(coordination: bool) -> Arc<Config> {
     let mut config = Config::default();
     config.cache.download_coordination.enabled = coordination;
     config.cache.download_coordination.wait_timeout_secs = 10;
-    config.cache.ram_cache_enabled = false;
     // Skip the range path's early full-object shortcut so the range lookup runs.
     config.cache.full_object_check_threshold = 512;
     Arc::new(config)
@@ -347,8 +345,6 @@ async fn make_infra(config: &Arc<Config>) -> (TempDir, Arc<CacheManager>, Arc<Ra
     let temp_dir = TempDir::new().expect("tempdir");
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         temp_dir.path().to_path_buf(),
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -369,7 +365,6 @@ async fn make_infra(config: &Arc<Config>) -> (TempDir, Arc<CacheManager>, Arc<Ra
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     ));
     let disk_cache_manager = Arc::new(tokio::sync::RwLock::new(
@@ -492,7 +487,6 @@ async fn seed_v1_extent_with_etag(
 }
 
 #[derive(Debug)]
-#[allow(dead_code)] // `etag` and `content_range` are read through `{:?}` only
 struct Served {
     status: StatusCode,
     etag: Option<String>,
@@ -565,7 +559,6 @@ impl Harness {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn range_get(
         &self,
         key: &str,
@@ -1846,7 +1839,6 @@ impl Harness {
     async fn with_default_coordination() -> Self {
         let mut config = Config::default();
         config.cache.download_coordination.enabled = true;
-        config.cache.ram_cache_enabled = false;
         config.cache.full_object_check_threshold = 512;
         let config = Arc::new(config);
         let (t, cache_manager, range_handler) = make_infra(&config).await;
@@ -1863,7 +1855,6 @@ impl Harness {
         let mut config = Config::default();
         config.cache.download_coordination.enabled = true;
         config.cache.download_coordination.wait_timeout_secs = wait_secs;
-        config.cache.ram_cache_enabled = false;
         config.cache.full_object_check_threshold = 512;
         let config = Arc::new(config);
         let (t, cache_manager, range_handler) = make_infra(&config).await;
@@ -1884,7 +1875,6 @@ impl Harness {
             .cache
             .download_coordination
             .max_waiter_resubscriptions = 0;
-        config.cache.ram_cache_enabled = false;
         config.cache.full_object_check_threshold = 512;
         let config = Arc::new(config);
         let (t, cache_manager, range_handler) = make_infra(&config).await;

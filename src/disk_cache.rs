@@ -784,16 +784,6 @@ impl PendingRangePublish {
     }
 }
 
-/// How a journal-only range fill acquires the key's slot lock before publishing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SlotWait {
-    /// Wait up to `lock_acquire_wait_budget`.
-    WithinBudget,
-    /// One non-blocking attempt; on contention the fill is skipped. For callers that hold
-    /// the `DiskCacheManager` `RwLock` and must not wait while holding it.
-    TryOnce,
-}
-
 /// A buffered range fill whose `.tmp` is written and whose publish remains, returned by
 /// [`DiskCacheManager::prepare_range_store`].
 ///
@@ -828,10 +818,6 @@ impl PreparedRangeFill {
     /// rename the `.bin` visible if the published `.meta` is the same version, journal it and
     /// credit it. Call it after dropping any `DiskCacheManager` guard.
     pub async fn finish(self) -> Result<()> {
-        self.finish_with_slot_wait(SlotWait::WithinBudget).await
-    }
-
-    pub(crate) async fn finish_with_slot_wait(self, slot_wait: SlotWait) -> Result<()> {
         let PreparedRangeFill {
             cache_dir,
             meta_path,
@@ -875,7 +861,6 @@ impl PreparedRangeFill {
             end,
             &object_metadata.etag,
             pending,
-            slot_wait,
             &fill_witness,
             journal_consolidator.as_ref(),
         )
@@ -896,7 +881,9 @@ impl PreparedRangeFill {
         // Write the journal entry (references the now-existing range file). Size tracking is
         // handled by consolidation from journal entries; JournalOnly avoids lock contention,
         // and object_metadata lets consolidation create a `.meta` with response_headers.
-        let mut writer = hybrid_writer.lock().await;
+        // The writer mutex is held only to clone the writer, so concurrent fills' lines join
+        // one grouped append; the slot lock (`published`) is held until this fill's line is in.
+        let writer = hybrid_writer.lock().await.clone();
         if let Err(e) = writer
             .write_range_metadata_witnessed(
                 cache_key,
@@ -908,7 +895,6 @@ impl PreparedRangeFill {
             )
             .await
         {
-            drop(writer);
             error!(
                 "HybridMetadataWriter failed, removing the unjournalled range file: key={}, \
                  range={}-{}, error={}",
@@ -917,7 +903,8 @@ impl PreparedRangeFill {
             published.unpublish(cache_key, start, end);
             return Err(e);
         }
-        drop(writer);
+        #[cfg(test)]
+        journal_before_release_seam::observe(&cache_dir, cache_key);
         drop(published);
 
         debug!(
@@ -933,9 +920,13 @@ impl PreparedRangeFill {
         // cross-instance over-counting on shared storage.
         if let Some(consolidator) = &journal_consolidator {
             if !range_already_existed {
-                consolidator
-                    .size_accumulator()
-                    .add_range(cache_key, start, end, compressed_size);
+                // This call's rename created the file, under the slot lock the publish held.
+                consolidator.size_accumulator().add_created_range(
+                    cache_key,
+                    start,
+                    end,
+                    compressed_size,
+                );
                 // **No write-cache credit here, and that is a guard rather than an
                 // omission.** This site writes no `Write_Ledger` entry, so a staged
                 // credit would produce a staged range the fold's candidate set cannot
@@ -1074,6 +1065,41 @@ pub(crate) mod range_rename_pause {
         if let Some(p) = p {
             p.reached.notify_one();
             p.resume.notified().await;
+        }
+    }
+}
+/// Test seam at [`DiskCacheManager::store_range_shared_witnessed`]'s entry: for a key a test
+/// watches, records the address and length of the buffer the store was handed, so a test can
+/// tell a share of the served buffer from a copy. Outside `cfg(test)` there is no call.
+#[cfg(test)]
+pub(crate) mod store_input_seam {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    /// Per watched cache key, `(address, length)` of each buffer a store was handed.
+    type Seen = HashMap<String, Vec<(usize, usize)>>;
+    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+    pub(crate) fn watch(cache_key: &str) {
+        SEEN.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(cache_key.to_string(), Vec::new());
+    }
+    /// `(address, length)` of each buffer a store of `cache_key` was handed, in order.
+    pub(crate) fn seen(cache_key: &str) -> Vec<(usize, usize)> {
+        SEEN.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(cache_key).cloned())
+            .unwrap_or_default()
+    }
+    pub(super) fn record(cache_key: &str, data: &[u8]) {
+        if let Some(seen) = SEEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|m| m.get_mut(cache_key))
+        {
+            seen.push((data.as_ptr() as usize, data.len()));
         }
     }
 }
@@ -1270,12 +1296,6 @@ pub fn metadata_read_stale_handle_misses_total() -> u64 {
     METADATA_READ_STALE_HANDLE_MISSES_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Is this I/O error a stale NFS file handle?
-///
-/// Unchanged from the predicate the read loop has always used: raw errno 116 (Linux `ESTALE`) or
-/// a message naming it. Note that errno 116 is Linux-specific — macOS's `ESTALE` is 70 and its
-/// message is "Stale NFS file handle", which neither string arm matches — so on a non-Linux host
-/// this predicate does not fire. The proxy's supported deployment targets are Linux.
 /// Decode a range file of one or more concatenated LZ4 frames into a buffer sized
 /// exactly `expected` up front, so the output never grows by doubling (a 16 MiB
 /// range decoded through an unsized buffer can briefly hold 32 MiB of capacity).
@@ -1411,6 +1431,12 @@ fn decode_lz4_open_file_exact(
     Ok((file_len, (out.len() == expected).then_some(out)))
 }
 
+/// Is this I/O error a stale NFS file handle?
+///
+/// Unchanged from the predicate the read loop has always used: raw errno 116 (Linux `ESTALE`) or
+/// a message naming it. Note that errno 116 is Linux-specific — macOS's `ESTALE` is 70 and its
+/// message is "Stale NFS file handle", which neither string arm matches — so on a non-Linux host
+/// this predicate does not fire. The proxy's supported deployment targets are Linux.
 fn is_stale_file_handle(e: &std::io::Error) -> bool {
     e.raw_os_error() == Some(116)
         || e.to_string().contains("stale file handle")
@@ -1773,6 +1799,10 @@ struct RangeRemovalCandidate {
     /// entry carries as its `range_file_path`.
     relative_path: String,
     source: RemovalCandidateSource,
+    /// Whether the naming record classifies the range staged, through the shared predicate the
+    /// credit sites use, so an unlink debits `write_cache_size` exactly for the ranges the
+    /// staging tier was charged for.
+    counts_as_staged: bool,
 }
 
 /// The outcome of one [`DiskCacheManager::remove_all_ranges_detailed`] pass, in enough detail
@@ -2577,7 +2607,6 @@ enum HealCause {
 }
 
 /// The body of [`heal_damaged_range`].
-#[allow(clippy::too_many_arguments)] // One flag per caller-visible difference; a struct would only rename them.
 async fn heal_damaged_range_once(
     cache_dir: &Path,
     consolidator: Option<&Arc<crate::journal_consolidator::JournalConsolidator>>,
@@ -2603,7 +2632,7 @@ async fn heal_damaged_range_once(
         None => return RangeHealOutcome::NotListed,
     };
     let cache_key = meta.cache_key.clone();
-    let locator = DiskCacheManager::new(cache_dir.to_path_buf(), true, 4096, false, 1_048_576);
+    let locator = DiskCacheManager::new(cache_dir.to_path_buf(), true, false, 1_048_576);
     let listed = meta.ranges.iter().find(|r| {
         r.start == damaged.start
             && r.end == damaged.end
@@ -2837,7 +2866,7 @@ pub struct DiskCacheManager {
     /// When set, metadata writes go through the hybrid writer for multi-instance coordination
     hybrid_metadata_writer: Option<Arc<Mutex<HybridMetadataWriter>>>,
     /// Optional CacheHitUpdateBuffer for shared storage mode
-    /// When set, cache-hit updates (TTL refresh, access updates) go through the buffer
+    /// When set, cache-hit access updates go through the buffer
     cache_hit_update_buffer: Option<Arc<CacheHitUpdateBuffer>>,
     /// Optional JournalConsolidator for direct size tracking
     /// When set, size is updated directly when storing new ranges (bypasses journal-based tracking)
@@ -2888,11 +2917,10 @@ pub struct DiskCacheManager {
 }
 
 impl DiskCacheManager {
-    /// Create a new disk cache manager
+    /// Create a new disk cache manager.
     pub fn new(
         cache_dir: PathBuf,
         compression_enabled: bool,
-        compression_threshold: usize,
         write_cache_enabled: bool,
         compression_batch_size: usize,
     ) -> Self {
@@ -2900,10 +2928,7 @@ impl DiskCacheManager {
             cache_dir,
             #[cfg(test)]
             folds_after_store: false,
-            compression_handler: CompressionHandler::new(
-                compression_threshold,
-                compression_enabled,
-            ),
+            compression_handler: CompressionHandler::new(compression_enabled),
             metrics_manager: None,
             size_tracker: None,
             write_cache_enabled,
@@ -2957,7 +2982,6 @@ impl DiskCacheManager {
     ///
     /// A free function over the tracker and cache directory rather than a method, so
     /// [`PreparedIncrementalCommit::finish`] can call it with no `DiskCacheManager` guard held.
-    #[allow(clippy::too_many_arguments)] // Each is a distinct piece of the committed fill.
     fn record_fill_visibility_at(
         tracker: Option<&Arc<crate::fill_visibility_tracker::FillVisibilityTracker>>,
         cache_dir: &Path,
@@ -3022,7 +3046,6 @@ impl DiskCacheManager {
     pub(crate) fn new_with_shared_stats(
         cache_dir: PathBuf,
         compression_enabled: bool,
-        compression_threshold: usize,
         write_cache_enabled: bool,
         compression_batch_size: usize,
         stats_source: &CompressionHandler,
@@ -3030,15 +3053,11 @@ impl DiskCacheManager {
         let mut manager = Self::new(
             cache_dir,
             compression_enabled,
-            compression_threshold,
             write_cache_enabled,
             compression_batch_size,
         );
-        manager.compression_handler = CompressionHandler::new_with_shared_stats(
-            compression_threshold,
-            compression_enabled,
-            stats_source,
-        );
+        manager.compression_handler =
+            CompressionHandler::new_with_shared_stats(compression_enabled, stats_source);
         manager
     }
 
@@ -3123,7 +3142,7 @@ impl DiskCacheManager {
     }
 
     /// Set cache hit update buffer for shared storage mode
-    /// When set, cache-hit updates (TTL refresh, access updates) go through the buffer
+    /// When set, cache-hit access updates go through the buffer
     pub(crate) fn set_cache_hit_update_buffer(&mut self, buffer: Arc<CacheHitUpdateBuffer>) {
         info!("CacheHitUpdateBuffer enabled for DiskCacheManager - journal-based cache-hit updates active");
         self.cache_hit_update_buffer = Some(buffer);
@@ -3349,12 +3368,7 @@ impl DiskCacheManager {
                 .record_access_update(cache_key, range_start, range_end, 1)
                 .await
         } else {
-            // No buffer configured (single instance mode), skip access recording
-            // Access counts will be updated directly during cache operations
-            debug!(
-                "No cache hit update buffer configured, skipping access recording for {}",
-                cache_key
-            );
+            // Every production manager has the buffer (`create_configured_disk_cache_manager`).
             Ok(())
         }
     }
@@ -3388,10 +3402,9 @@ impl DiskCacheManager {
     ///
     /// # Removal markers are honoured here, and NOT at the callers
     ///
-    /// Six consuming sites reach the journal through this one function
-    /// (`find_cached_ranges`' two fallback branches; `RangeHandler::load_range_data_from_new_storage`
-    /// and `load_range_frame_from_new_storage`; `HttpProxy::find_page_overlap` and
-    /// `serve_range_from_cache`). `invalidate_all_ranges` deletes a range's `.bin` and
+    /// Five consuming sites reach the journal through this one function
+    /// (`find_cached_ranges`' two fallback branches; `RangeHandler::load_range_data_from_new_storage`;
+    /// `HttpProxy::find_page_overlap` and `serve_range_from_cache`). `invalidate_all_ranges` deletes a range's `.bin` and
     /// writes a `JournalOperation::Remove` marker for it, so without the suppression
     /// below this function reports coverage for a file that is gone. A check at the
     /// callers would be a six-way obligation one site will forget, which is the
@@ -3437,8 +3450,8 @@ impl DiskCacheManager {
     /// `HttpProxy::serve_range_from_cache` — and there a suppressed range becomes a
     /// `ProxyError::CacheError`/a buffered-path fallback instead. Every one of those
     /// degrades (complete S3 refetch via `merge_ranges_with_fallback`, an S3 range
-    /// refetch in `get_cached_range_data`, the buffered serve path, or a skipped RAM
-    /// promotion); none surfaces to a client. In practice the paired coverage lookup
+    /// refetch in `get_cached_range_data`, or the buffered serve path); none surfaces to a
+    /// client. In practice the paired coverage lookup
     /// declines first, so the resolution arm is reached only if a marker lands between
     /// the two calls.
     ///
@@ -3496,16 +3509,24 @@ impl DiskCacheManager {
             .collect())
     }
 
-    /// The object length a pending journal `Add` of version `etag` (quote-insensitive)
-    /// recorded from the S3 response its bytes arrived in; 0 when none did. Page widening
-    /// promotes a Page to RAM under this length before any `.meta` lists the Page.
-    pub(crate) async fn pending_journal_object_size(&self, cache_key: &str, etag: &str) -> u64 {
+    /// The object metadata a pending journal `Add` of version `etag` (quote-insensitive)
+    /// recorded from the S3 response its bytes arrived in, one that names the object's length;
+    /// `None` when none did. Page widening serves a journal-pending Page under this length and
+    /// this head before any `.meta` lists the Page. It is the first such `Add` in directory and
+    /// line order, while the fold writes the newest (`new_metadata_from_journal_entries`); both
+    /// name the same version, so two `Add`s of one ETag can differ only in headers that do not
+    /// identify it, such as `Last-Modified` or `x-amz-meta-*`.
+    pub(crate) async fn pending_journal_object_metadata(
+        &self,
+        cache_key: &str,
+        etag: &str,
+    ) -> Option<crate::cache_types::ObjectMetadata> {
         if !self.is_shared_storage_mode() {
-            return 0;
+            return None;
         }
         let journals_dir = self.cache_dir.join("metadata").join("_journals");
         let Ok(entries) = std::fs::read_dir(&journals_dir) else {
-            return 0;
+            return None;
         };
         for journal_entry in entries.flatten() {
             let path = journal_entry.path();
@@ -3523,17 +3544,17 @@ impl DiskCacheManager {
                 ) {
                     continue;
                 }
-                if let Some(m) = entry.object_metadata.as_ref() {
+                if let Some(m) = entry.object_metadata {
                     if m.content_length > 0
-                        && !crate::cache::CacheManager::is_append_md5_entry(m)
+                        && !crate::cache::CacheManager::is_append_md5_entry(&m)
                         && crate::revalidation::etags_equal_ignoring_quotes(&m.etag, etag)
                     {
-                        return m.content_length;
+                        return Some(m);
                     }
                 }
             }
         }
-        0
+        None
     }
     /// The pending journal `Add` for exactly `start..=end` whose recorded ETag is `label`
     /// (quote-insensitive), never one whose extent is conflicting. A streaming serve that
@@ -4184,7 +4205,6 @@ impl DiskCacheManager {
     /// manager declines leaves nothing to publish, which is an error here so a seed that
     /// stored nothing fails the test. Not compiled into the binary.
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn store_range_witnessed(
         &mut self,
         cache_key: &str,
@@ -4217,7 +4237,6 @@ impl DiskCacheManager {
     /// [`Self::store_range_witnessed`] reporting whether a fill was published: `false` when the
     /// manager declined the fill (admission, danger band) and nothing was stored.
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn store_range_witnessed_outcome(
         &mut self,
         cache_key: &str,
@@ -4233,8 +4252,7 @@ impl DiskCacheManager {
         // fold the key's journal after the fill so its `.meta` is visible at once.
         if self.hybrid_metadata_writer.is_none() {
             self.folds_after_store = true;
-            let manager =
-                crate::cache::CacheManager::new_with_defaults(self.cache_dir.clone(), false, 0);
+            let manager = crate::cache::CacheManager::new_with_defaults(self.cache_dir.clone());
             let configured = manager.create_configured_disk_cache_manager();
             self.hybrid_metadata_writer = configured.hybrid_metadata_writer.clone();
             // A test that installed its own consolidator keeps it: it reads that one's
@@ -4279,7 +4297,6 @@ impl DiskCacheManager {
     /// first, as the request path captures one before its S3 request. Not compiled into the
     /// binary.
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn prepare_range_store_witnessed(
         &mut self,
         cache_key: &str,
@@ -4326,7 +4343,6 @@ impl DiskCacheManager {
     /// writer is an error: only a test configuration lacks one.
     ///
     /// Returns `None` when nothing remains: the fill was declined.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn prepare_range_store(
         &mut self,
         cache_key: &str,
@@ -4457,7 +4473,7 @@ impl DiskCacheManager {
         // P1 — the danger-band publication guard (cache-eviction-at-scale task 36).
         //
         // This is the boundary, not a call site: this function has two production callers
-        // (`store_range_shared_witnessed`, which has five in `http_proxy.rs`, and
+        // (`store_range_shared_witnessed`, which has four in `http_proxy.rs`, and
         // `store_part_as_range_witnessed`) and is where the range GET-miss fill (P5) and page
         // widening (P6) land, so one check here covers three of U4's nine paths and no
         // alternate route bypasses it. The full-object store is not one of them: it is
@@ -4575,47 +4591,49 @@ impl DiskCacheManager {
                 ProxyError::CacheError(format!("Failed to create ranges directory: {}", e))
             })?;
         }
-
+        #[cfg(test)]
+        race_range_dir_removal();
         // Write to temporary file (keep it as .tmp until metadata is updated). Synced here,
         // before either arm below, because the direct arm renames the `.meta` naming this
         // file before the `.bin` itself; see `write_synced`.
-        let written =
-            match write_synced_identity_exclusive(&range_tmp_path, &compressed_data, cache_key) {
-                Ok(written) => written,
-                // Logged once, with the key and the path, where it was found (R12.2): the fill is
-                // refused, not a failed write.
-                Err(e) if is_identity_unavailable(&e) => {
-                    return Err(ProxyError::CacheError(e.to_string()));
+        let written = match retry_after_dir_removed(range_file_path.parent(), || {
+            write_synced_identity_exclusive(&range_tmp_path, &compressed_data, cache_key)
+        }) {
+            Ok(written) => written,
+            // Logged once, with the key and the path, where it was found (R12.2): the fill is
+            // refused, not a failed write.
+            Err(e) if is_identity_unavailable(&e) => {
+                return Err(ProxyError::CacheError(e.to_string()));
+            }
+            Err(e) => {
+                // Clean up tmp file on failure, unless it is not this fill's file.
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
+                    let _ = std::fs::remove_file(&range_tmp_path);
                 }
-                Err(e) => {
-                    // Clean up tmp file on failure, unless it is not this fill's file.
-                    if e.kind() != std::io::ErrorKind::AlreadyExists {
-                        let _ = std::fs::remove_file(&range_tmp_path);
-                    }
 
-                    // Check if this is a disk space exhaustion error
-                    // Requirement 8.3: Handle disk space exhaustion
-                    if note_disk_full(&e, "prepare_range_store.bin_tmp") {
-                        error!(
+                // Check if this is a disk space exhaustion error
+                // Requirement 8.3: Handle disk space exhaustion
+                if note_disk_full(&e, "prepare_range_store.bin_tmp") {
+                    error!(
                     "Disk space exhausted: key={}, range={}-{}, attempted_size={} bytes, error={}",
                     cache_key, start, end, compressed_size, e
                 );
-                        return Err(ProxyError::CacheError(format!(
-                            "Disk space exhausted: {}",
-                            e
-                        )));
-                    } else {
-                        error!(
+                    return Err(ProxyError::CacheError(format!(
+                        "Disk space exhausted: {}",
+                        e
+                    )));
+                } else {
+                    error!(
                         "Failed to write range tmp file: key={}, range={}-{}, path={:?}, error={}",
                         cache_key, start, end, range_tmp_path, e
                     );
-                        return Err(ProxyError::CacheError(format!(
-                            "Failed to write range tmp file: {}",
-                            e
-                        )));
-                    }
+                    return Err(ProxyError::CacheError(format!(
+                        "Failed to write range tmp file: {}",
+                        e
+                    )));
                 }
-            };
+            }
+        };
 
         let write_duration = write_start.elapsed();
         debug!(
@@ -4785,6 +4803,8 @@ impl DiskCacheManager {
                 ProxyError::CacheError(format!("Failed to create ranges directory: {}", e))
             })?;
         }
+        #[cfg(test)]
+        race_range_dir_removal();
 
         // Unique temp name with a random suffix for concurrent write safety within this
         // process, and host + pid so the dead-instance reaper can judge a leftover:
@@ -4793,17 +4813,19 @@ impl DiskCacheManager {
         let tmp_path =
             crate::cache::instance_scoped_range_tmp_path(&range_file_path, Some(random_suffix));
 
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true) // O_CREAT|O_EXCL — refuses symlinks and pre-existing files
-            .open(&tmp_path)
-            .map_err(|e| {
-                note_disk_full(&e, "incremental_range.create_tmp");
-                ProxyError::CacheError(format!(
-                    "Failed to create incremental tmp file {:?}: {}",
-                    tmp_path, e
-                ))
-            })?;
+        let file = retry_after_dir_removed(range_file_path.parent(), || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true) // O_CREAT|O_EXCL — refuses symlinks and pre-existing files
+                .open(&tmp_path)
+        })
+        .map_err(|e| {
+            note_disk_full(&e, "incremental_range.create_tmp");
+            ProxyError::CacheError(format!(
+                "Failed to create incremental tmp file {:?}: {}",
+                tmp_path, e
+            ))
+        })?;
 
         debug!(
             "Begin incremental range write: key={}, range={}-{}, tmp={:?}, compression={}",
@@ -4982,21 +5004,27 @@ impl DiskCacheManager {
 
     /// A buffered GET-miss range fill guarded by its version witness: [`Self::prepare_range_store`]
     /// under the write guard (admission, compression and the `.tmp` write), then
-    /// [`PreparedRangeFill::finish_with_slot_wait`] with the guard dropped before the slot-lock
+    /// [`PreparedRangeFill::finish`] with the guard dropped before the slot-lock
     /// wait, the witness attached to the publish.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// Takes `data` by value and drops it once the prepare has written it: the finish (the
+    /// slot-lock wait, the rename and the journal append) reads paths and metadata only
+    /// ([`PreparedRangeFill`]), so a store waiting there holds none of the range's bytes. A
+    /// caller that shares the buffer it serves keeps the allocation alive only as long as its
+    /// own share.
     pub(crate) async fn store_range_shared_witnessed(
         lock: &tokio::sync::RwLock<Self>,
         cache_key: &str,
         start: u64,
         end: u64,
-        data: &[u8],
+        data: bytes::Bytes,
         object_metadata: crate::cache_types::ObjectMetadata,
         ttl: Duration,
         compression_enabled: bool,
         fill_witness: crate::cache::FillWitness,
-        slot_wait: SlotWait,
     ) -> Result<()> {
+        #[cfg(test)]
+        store_input_seam::record(cache_key, &data);
         let prepared = {
             let mut disk_cache = lock.write().await;
             disk_cache
@@ -5004,7 +5032,7 @@ impl DiskCacheManager {
                     cache_key,
                     start,
                     end,
-                    data,
+                    &data,
                     object_metadata,
                     ttl,
                     compression_enabled,
@@ -5012,8 +5040,10 @@ impl DiskCacheManager {
                 )
                 .await?
         };
+        // The `.tmp` holds the bytes now; the publish needs none of them.
+        drop(data);
         match prepared {
-            Some(fill) => fill.finish_with_slot_wait(slot_wait).await,
+            Some(fill) => fill.finish().await,
             None => Ok(()),
         }
     }
@@ -5116,6 +5146,7 @@ impl PreparedIncrementalCommit {
             fill_witness,
         } = self;
         // The slot lock, when the publish took one, is held through the journal append below.
+        let created_under_slot_lock = matches!(publish, IncrementalPublish::UnderSlotLock(_));
         let (range_already_existed, published) = match publish {
             IncrementalPublish::UnderSlotLock(pending) => {
                 match publish_range_fill_under_slot_lock_at(
@@ -5126,7 +5157,6 @@ impl PreparedIncrementalCommit {
                     range_spec.end,
                     &object_metadata.etag,
                     pending,
-                    SlotWait::WithinBudget,
                     &fill_witness,
                     journal_consolidator.as_ref(),
                 )
@@ -5161,8 +5191,11 @@ impl PreparedIncrementalCommit {
         let committed_at = SystemTime::now();
         // Write journal entry (same pattern as `PreparedRangeFill::finish`)
         if let Some(hybrid_writer) = &hybrid_writer {
-            let mut hw = hybrid_writer.lock().await;
-            if let Err(e) = hw
+            // The writer mutex is held only to clone the writer, so concurrent fills' lines join
+            // one grouped append. The slot lock (`published`) is held until this fill's line is
+            // in the journal.
+            let writer = hybrid_writer.lock().await.clone();
+            if let Err(e) = writer
                 .write_range_metadata_witnessed(
                     &cache_key,
                     range_spec,
@@ -5173,7 +5206,6 @@ impl PreparedIncrementalCommit {
                 )
                 .await
             {
-                drop(hw);
                 error!(
                     "Journal write failed for incremental range, removing the unjournalled range \
                      file: key={}, range={}-{}, error={}",
@@ -5199,17 +5231,30 @@ impl PreparedIncrementalCommit {
                 ttl,
                 committed_at,
             );
+            #[cfg(test)]
+            journal_before_release_seam::observe(&cache_dir, &cache_key);
             drop(published);
 
             // Track size via in-memory accumulator
             if let Some(consolidator) = &journal_consolidator {
-                if !range_already_existed {
+                if !range_already_existed && created_under_slot_lock {
+                    // This call's rename created the file, under the slot lock: see
+                    // `SizeAccumulator::add_created_range`.
+                    consolidator.size_accumulator().add_created_range(
+                        &cache_key,
+                        start,
+                        end,
+                        compressed_size,
+                    );
+                } else if !range_already_existed {
                     consolidator.size_accumulator().add_range(
                         &cache_key,
                         start,
                         end,
                         compressed_size,
                     );
+                }
+                if !range_already_existed {
                     // Same guard as `PreparedRangeFill::finish`, and for the same reason: no
                     // ledger append happens here, so a staged credit would be invisible to
                     // the fold and to staging eviction.
@@ -5875,7 +5920,6 @@ async fn stamp_fresh_write_marker_off_worker(
 /// Takes no `DiskCacheManager`, so [`PreparedRangeFill::finish`] and
 /// [`PreparedIncrementalCommit::finish`] call it after the caller has dropped its guard.
 /// `meta_path` is the key's `.meta` path (`get_new_metadata_file_path`).
-#[allow(clippy::too_many_arguments)]
 async fn publish_range_fill_under_slot_lock_at(
     cache_dir: &Path,
     meta_path: &Path,
@@ -5884,43 +5928,13 @@ async fn publish_range_fill_under_slot_lock_at(
     end: u64,
     fill_etag: &str,
     pending: PendingRangePublish,
-    slot_wait: SlotWait,
     fill_witness: &crate::cache::FillWitness,
     journal_consolidator: Option<&Arc<crate::journal_consolidator::JournalConsolidator>>,
 ) -> Result<Option<PublishedFill>> {
     #[cfg(test)]
     range_rename_pause::before_publish(cache_key).await;
-    let _slot = match slot_wait {
-        SlotWait::WithinBudget => {
-            crate::metadata_lock_manager::acquire_slot_lock_within_budget(cache_dir, cache_key)
-                .await?
-        }
-        SlotWait::TryOnce => {
-            let dir = cache_dir.to_path_buf();
-            let key = cache_key.to_string();
-            match tokio::task::spawn_blocking(move || {
-                crate::metadata_lock_manager::try_acquire_slot_lock(&dir, &key)
-            })
-            .await
-            {
-                Ok(Ok(lock)) => lock,
-                Ok(Err(e)) => {
-                    debug!(
-                        "Range fill skipped (slot lock not immediately available): key={}, \
-                             range={}-{}, error={}",
-                        cache_key, start, end, e
-                    );
-                    return Ok(None);
-                }
-                Err(e) => {
-                    return Err(ProxyError::CacheError(format!(
-                        "Metadata slot lock task failed: cache_key={}, error={}",
-                        cache_key, e
-                    )));
-                }
-            }
-        }
-    };
+    let _slot =
+        crate::metadata_lock_manager::acquire_slot_lock_within_budget(cache_dir, cache_key).await?;
     // The version witness, before anything is renamed: a write or delete of the key
     // acknowledged after this fill's S3 request began replaced the marker's token.
     if !fill_witness.holds(meta_path) {
@@ -6157,6 +6171,189 @@ fn predates_write_marker(meta_path: &Path, existing: &std::fs::Metadata) -> bool
     match (existing.modified(), marker.modified()) {
         (Ok(file), Ok(marker)) => file < marker,
         _ => false,
+    }
+}
+
+/// The most slots the GET-miss commit backlog ([`try_take_get_miss_commit_slot`]) has.
+///
+/// 600 = 4 x 30 commits/s x 5 s. On EFS, 3.0.8 drained GET-miss commits at the 30 fills/s it
+/// was offered, which is the drain rate measured for a shared volume at matched load. 5 s is
+/// the slot-lock wait budget, past which a queued commit is dropped anyway. The factor of 4 is
+/// headroom, so the backlog fills only on a volume that drains commits well below that rate.
+/// With group commit at 40 fills/s on EFS it never filled.
+///
+/// A proxy whose `server.max_concurrent_requests` is lower has that many slots instead
+/// ([`get_miss_commit_backlog_slots_for`]).
+pub const GET_MISS_COMMIT_BACKLOG: usize = 600;
+
+/// The process's backlog and its slot count, set once: by [`size_get_miss_commit_backlog`] at
+/// startup, or at [`GET_MISS_COMMIT_BACKLOG`] slots by a fill in a process that never sized it.
+static GET_MISS_COMMIT_BACKLOG_SLOTS: std::sync::OnceLock<(usize, Arc<tokio::sync::Semaphore>)> =
+    std::sync::OnceLock::new();
+
+/// Streamed GET-miss fills not cached because the commit backlog was full, since process start.
+static GET_MISS_COMMIT_BACKLOG_FULL_TOTAL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// Buffered range fills not cached because the commit backlog was full, since process start.
+static BUFFERED_FILL_BACKLOG_FULL_TOTAL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The backlog's slots for a proxy whose `server.max_concurrent_requests` is
+/// `max_concurrent_requests`: the smaller of that and [`GET_MISS_COMMIT_BACKLOG`]. A streamed
+/// GET-miss cache write whose cache volume is slower than S3 holds up to about 46 MiB at the
+/// default `compression_batch_size` (`za_streamed_get_miss_is_within_the_miss_allowance`,
+/// `tests/buffered_serve_memory_bound_test.rs`), so no more of them run at once than the proxy
+/// admits requests, and never more than 600.
+pub fn get_miss_commit_backlog_slots_for(max_concurrent_requests: usize) -> usize {
+    max_concurrent_requests.min(GET_MISS_COMMIT_BACKLOG)
+}
+
+/// Size the process's backlog from `server.max_concurrent_requests`, once: `HttpProxy::new`
+/// calls it at startup, before any request. Returns the slots in force. A backlog already
+/// sized, by an earlier proxy in this process or by a fill in a process no proxy sized, keeps
+/// its size.
+pub fn size_get_miss_commit_backlog(max_concurrent_requests: usize) -> usize {
+    let slots = get_miss_commit_backlog_slots_for(max_concurrent_requests);
+    GET_MISS_COMMIT_BACKLOG_SLOTS
+        .get_or_init(|| (slots, Arc::new(tokio::sync::Semaphore::new(slots))))
+        .0
+}
+
+fn get_miss_commit_backlog_state() -> &'static (usize, Arc<tokio::sync::Semaphore>) {
+    GET_MISS_COMMIT_BACKLOG_SLOTS.get_or_init(|| {
+        (
+            GET_MISS_COMMIT_BACKLOG,
+            Arc::new(tokio::sync::Semaphore::new(GET_MISS_COMMIT_BACKLOG)),
+        )
+    })
+}
+
+/// The process's GET-miss commit backlog: [`get_miss_commit_backlog_slots`] slots, one held by
+/// each streamed GET-miss fill from the start of its cache write to the end of its commit, in
+/// place of a share of the request's concurrency permit.
+pub fn get_miss_commit_backlog() -> &'static Arc<tokio::sync::Semaphore> {
+    &get_miss_commit_backlog_state().1
+}
+
+/// The slots in the process's GET-miss commit backlog.
+pub fn get_miss_commit_backlog_slots() -> usize {
+    get_miss_commit_backlog_state().0
+}
+
+/// A slot in the GET-miss commit backlog, taken without waiting. `None` when every slot is
+/// held: the caller serves the response uncached and calls
+/// [`note_get_miss_commit_backlog_full`].
+pub(crate) fn try_take_get_miss_commit_slot() -> Option<tokio::sync::OwnedSemaphorePermit> {
+    Arc::clone(get_miss_commit_backlog())
+        .try_acquire_owned()
+        .ok()
+}
+
+/// Count, and log at debug, a streamed GET-miss fill skipped because the backlog was full.
+pub(crate) fn note_get_miss_commit_backlog_full(cache_key: &str) {
+    GET_MISS_COMMIT_BACKLOG_FULL_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    debug!(
+        "Skipping cache write for GET response: cache_key={}, the GET-miss commit backlog is \
+         full ({} slots)",
+        cache_key,
+        get_miss_commit_backlog_slots()
+    );
+}
+
+/// Streamed GET-miss fills skipped because the commit backlog was full, since process start:
+/// `/metrics` `cache.get_miss_commit_backlog_full_total`.
+pub fn get_miss_commit_backlog_full_total() -> u64 {
+    GET_MISS_COMMIT_BACKLOG_FULL_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// Count, and log at debug, a buffered range fill skipped because the backlog was full: the
+/// missing parts of a partly cached range, a page-widened suffix, or a missing range file's
+/// refetch. Its response is served as it would have been; its bytes are not cached.
+pub(crate) fn note_buffered_fill_backlog_full(cache_key: &str) {
+    BUFFERED_FILL_BACKLOG_FULL_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    debug!(
+        "Skipping cache write for buffered range fill: cache_key={}, the GET-miss commit \
+         backlog is full ({} slots)",
+        cache_key,
+        get_miss_commit_backlog_slots()
+    );
+}
+/// Buffered range fills skipped because the commit backlog was full, since process start:
+/// `/metrics` `cache.buffered_fill_backlog_full_total`.
+pub fn buffered_fill_backlog_full_total() -> u64 {
+    BUFFERED_FILL_BACKLOG_FULL_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Test seam at a fill's slot release: for a cache directory a test watches, records whether
+/// the key's `Add` line is in a journal file at the moment just before the fill drops its
+/// slot lock. Outside `cfg(test)` there is no call and no code.
+#[cfg(test)]
+pub(crate) mod journal_before_release_seam {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    /// Per watched cache directory, `(cache key, its Add was journaled)` per release seen.
+    type Observations = HashMap<PathBuf, Vec<(String, bool)>>;
+    static WATCHED: Mutex<Option<Observations>> = Mutex::new(None);
+    pub(crate) fn watch(cache_dir: &Path) -> Guard {
+        WATCHED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(cache_dir.to_path_buf(), Vec::new());
+        Guard(cache_dir.to_path_buf())
+    }
+
+    pub(crate) struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(m) = WATCHED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                m.remove(&self.0);
+            }
+        }
+    }
+
+    /// `(cache key, its Add was journaled)` per release seen, in order.
+    pub(crate) fn observed(cache_dir: &Path) -> Vec<(String, bool)> {
+        WATCHED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(cache_dir).cloned())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn observe(cache_dir: &Path, cache_key: &str) {
+        let watched = WATCHED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|m| m.contains_key(cache_dir));
+        if !watched {
+            return;
+        }
+        let journals = cache_dir.join("metadata").join("_journals");
+        let mut present = false;
+        for file in std::fs::read_dir(&journals).into_iter().flatten().flatten() {
+            if !file.file_name().to_string_lossy().ends_with(".journal") {
+                continue;
+            }
+            let text = std::fs::read_to_string(file.path()).unwrap_or_default();
+            present |= text.lines().any(|line| {
+                serde_json::from_str::<crate::journal_manager::JournalEntry>(line).is_ok_and(|e| {
+                    e.cache_key == cache_key
+                        && e.operation == crate::journal_manager::JournalOperation::Add
+                })
+            });
+        }
+        if let Some(seen) = WATCHED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|m| m.get_mut(cache_dir))
+        {
+            seen.push((cache_key.to_string(), present));
+        }
     }
 }
 
@@ -6515,7 +6712,6 @@ impl DiskCacheManager {
     ///
     /// Every early return drops the guard here too, including the error paths, because the guard
     /// is bound for the whole function.
-    #[allow(clippy::too_many_arguments)]
     fn delete_ranges_under_slot_lock(
         meta_lock: crate::metadata_lock_manager::MetadataLock,
         cache_key: &str,
@@ -7771,7 +7967,7 @@ impl DiskCacheManager {
 
         // A range written before 3.0.0 records no file identity, and such a release could
         // store the body of an S3 error reply as a range's bytes. Checked here, before any
-        // caller serves the bytes or promotes them to RAM.
+        // caller serves the bytes.
         if range_spec.file_identity.is_none()
             && range_spec.uncompressed_size <= LEGACY_ERROR_BODY_MAX_BYTES
             && looks_like_s3_error_document(&decompressed_data)
@@ -7809,110 +8005,6 @@ impl DiskCacheManager {
         );
 
         Ok(decompressed_data)
-    }
-
-    /// Load the raw (still-encoded) frame bytes for a range, without decompressing.
-    ///
-    /// Mirrors `load_range_data`'s path-safety check, existence check, and
-    /// `tokio::fs::read` + compressed-size warn, but skips decompression and the
-    /// decompressed-size/range-size validation — the caller gets the on-disk frame
-    /// bytes verbatim plus the range's tagged algorithm.
-    ///
-    /// Used by the RAM-tier range-promotion path (compression-content-aware-fix
-    /// Requirement 9) so promoting a range to RAM does not require decompressing
-    /// then re-storing uncompressed bytes: the frame is copied through as-is.
-    pub(crate) async fn load_range_frame(
-        &self,
-        range_spec: &crate::cache_types::RangeSpec,
-    ) -> Result<(Vec<u8>, crate::compression::CompressionAlgorithm)> {
-        // Security (Req 10): reject file_path if it is absolute, contains ".." traversal,
-        // or would escape cache_dir/ranges/. Treat as cache miss.
-        if !is_safe_relative_file_path(&range_spec.file_path) {
-            warn!(
-                "Range frame read: rejected unsafe file_path={:?} (path traversal attempt), treating as cache miss",
-                range_spec.file_path
-            );
-            return Err(ProxyError::CacheError(format!(
-                "Range file path rejected (unsafe): {} (cache miss - will fetch from S3)",
-                range_spec.file_path
-            )));
-        }
-        let range_file_path = self.cache_dir.join("ranges").join(&range_spec.file_path);
-
-        debug!(
-            "Loading range frame (no decompression): file={}, range={}-{}, compression={:?}",
-            range_spec.file_path,
-            range_spec.start,
-            range_spec.end,
-            range_spec.compression_algorithm
-        );
-
-        // Check if range file exists
-        if !range_file_path.exists() {
-            debug!(
-                "Range file missing (will fetch from S3): file={}, path={:?}, range={}-{}",
-                range_spec.file_path, range_file_path, range_spec.start, range_spec.end
-            );
-            if let Some(metrics_manager) = &self.metrics_manager {
-                metrics_manager
-                    .read()
-                    .await
-                    .record_missing_range_file()
-                    .await;
-            }
-            return Err(ProxyError::CacheError(format!(
-                "Range file not found: {} (cache miss - will fetch from S3)",
-                range_spec.file_path
-            )));
-        }
-
-        // Nor from a file a read on this proxy found damaged.
-        if marked_damaged_range_file(&range_file_path).is_some() {
-            return Err(marked_damaged_range_error(range_spec));
-        }
-
-        // Read frame bytes on a blocking thread, through a descriptor whose identity is the
-        // listing's: a frame from another file is not promoted.
-        let read_path = range_file_path.clone();
-        let listed = range_spec.file_identity;
-        let read = tokio::task::spawn_blocking(move || read_range_file_checked(&read_path, listed))
-            .await
-            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
-        let frame_data = match read {
-            Ok(Err(wrong)) => {
-                return Err(self.refuse_wrong_range_file(range_spec, wrong).await);
-            }
-            Ok(Ok((data, _stamp))) => {
-                debug!(
-                    "Range frame file read: file={}, size={} bytes",
-                    range_spec.file_path,
-                    data.len()
-                );
-                data
-            }
-            Err(e) => {
-                error!(
-                    "Failed to read range file: file={}, path={:?}, error={}",
-                    range_spec.file_path, range_file_path, e
-                );
-                return Err(ProxyError::CacheError(format!(
-                    "Failed to read range file {}: {}",
-                    range_spec.file_path, e
-                )));
-            }
-        };
-
-        // Verify frame size matches what we expect (warn only — the file may have been
-        // updated concurrently; the frame decoder is the real correctness gate on read).
-        let frame_size = frame_data.len();
-        if frame_size as u64 != range_spec.compressed_size {
-            warn!(
-                "Frame size mismatch: file={}, range={}-{}, expected={} bytes, actual={} bytes, continuing_anyway",
-                range_spec.file_path, range_spec.start, range_spec.end, range_spec.compressed_size, frame_size
-            );
-        }
-
-        Ok((frame_data, range_spec.compression_algorithm.clone()))
     }
 
     /// Whether `range_spec`'s range file is a safe relative path that exists on disk and is
@@ -8389,269 +8481,16 @@ impl DiskCacheManager {
         Ok(metadata)
     }
 
-    /// Update range access statistics with file locking
-    /// Implements Requirements 1.2, 4.1, 4.2, 4.3, 4.4, 7.1, 7.2, 7.3, 7.4, 7.5
-    ///
-    /// In shared storage mode:
-    /// - Uses CacheHitUpdateBuffer to buffer access updates in RAM
-    /// - Periodically flushed to per-instance journal file
-    /// - Consolidated by background task into metadata files
-    ///
-    /// In single instance mode:
-    /// - Direct metadata write (existing behavior)
-    ///
-    /// This method:
-    /// 1. In shared storage mode: buffers update via CacheHitUpdateBuffer
-    /// 2. In single instance mode:
-    ///    a. Acquires exclusive file lock on metadata file (60s timeout)
-    ///    b. Reads current metadata
-    ///    c. Updates only the specific range's last_accessed and access_count
-    ///    d. Writes updated metadata using in-place editing (no fsync for performance)
-    ///    e. Releases lock
-    ///
-    /// Performance: Target < 5ms per update (Requirement 7.1)
-    pub async fn update_range_access(
-        &mut self,
-        cache_key: &str,
-        range_start: u64,
-        range_end: u64,
-    ) -> Result<()> {
-        // In shared storage mode, use the cache hit update buffer
-        if let Some(buffer) = &self.cache_hit_update_buffer {
-            debug!(
-                "Using journal-based access update: key={}, range={}-{}",
-                cache_key, range_start, range_end
-            );
-            return buffer
-                .record_access_update(cache_key, range_start, range_end, 1)
-                .await;
-        }
-
-        // Single instance mode: direct metadata write
-        self.update_range_access_direct(cache_key, range_start, range_end)
-            .await
-    }
-
-    /// Direct range access update (single instance mode)
-    /// Used when shared storage mode is disabled
-    async fn update_range_access_direct(
-        &mut self,
-        cache_key: &str,
-        range_start: u64,
-        range_end: u64,
-    ) -> Result<()> {
-        let operation_start = std::time::Instant::now();
-        debug!(
-            "Starting range access update: key={}, range={}-{}, operation=update_range_access",
-            cache_key, range_start, range_end
-        );
-
-        let metadata_path = self.get_new_metadata_file_path(cache_key);
-        // The lock lives in the SHARED slot namespace (`metadata_lock_manager::slot_lock_path`),
-        // not at a per-key `{key}.meta.lock`. A per-key lock file that nobody writes a payload
-        // into was the state the retired stale-detection branches judged stale, and every such
-        // branch then unlinked the live holder's file. The slot file is never unlinked.
-
-        // Check if metadata file exists
-        if !metadata_path.exists() {
-            debug!(
-                "Metadata file not found for access update: key={}, path={:?}, result=skip",
-                cache_key, metadata_path
-            );
-            return Ok(());
-        }
-
-        // Acquire the key's metadata slot lock with a SINGLE non-blocking attempt, held as a
-        // guard for the rest of the function.
-        //
-        // A single attempt is the behaviour, not an implementation detail: a contended slot
-        // means a live peer is mid-write, and an access-statistics update is worth skipping
-        // rather than waiting for. So this path is bounded by construction and the wait budget
-        // never applies to it.
-        //
-        // There is no stale branch. The refusal arm used to judge staleness by the lock file's
-        // mtime and then `remove_file` it, which is unsound twice over: nothing ever advances
-        // that mtime (the file carries no payload and is only flocked, never written), so the
-        // predicate was satisfied by any lock file older than the threshold whether or not a
-        // holder was live; and `flock` binds to the open file description, not the path, so
-        // unlinking the path released nothing and merely gave the next opener an independent
-        // lock on a different inode. A `flock` cannot go stale: the kernel releases it on
-        // process death and the NFSv4.1 server releases it on lease expiry.
-        let lock_start = std::time::Instant::now();
-        let _meta_lock =
-            match crate::metadata_lock_manager::try_acquire_slot_lock(&self.cache_dir, cache_key) {
-                Ok(lock) => {
-                    debug!(
-                        "Acquired exclusive lock for access update: key={}, wait_time={:.2}ms",
-                        cache_key,
-                        lock_start.elapsed().as_secs_f64() * 1000.0
-                    );
-                    lock
-                }
-                Err(e) => {
-                    debug!(
-                        "Metadata slot lock held by a peer, skipping update: key={}, error={}",
-                        cache_key, e
-                    );
-                    return Ok(());
-                }
-            };
-
-        // Read metadata
-        let read_start = std::time::Instant::now();
-        let mut metadata = match self.load_metadata_new(cache_key).await {
-            Ok(meta) => {
-                let read_duration = read_start.elapsed();
-                debug!(
-                    "Metadata loaded for access update: key={}, ranges={}, duration={:.2}ms",
-                    cache_key,
-                    meta.ranges.len(),
-                    read_duration.as_secs_f64() * 1000.0
-                );
-                meta
-            }
-            Err(e) => {
-                error!(
-                    "Failed to load metadata for access update: key={}, error={}",
-                    cache_key, e
-                );
-                return Err(e);
-            }
-        };
-
-        // Find and update the specific range
-        let update_start = std::time::Instant::now();
-        let mut range_found = false;
-        for range in &mut metadata.ranges {
-            if range.start == range_start && range.end == range_end {
-                range.record_access();
-                range_found = true;
-                debug!(
-                    "Range access recorded: key={}, range={}-{}, access_count={}, last_accessed={:?}",
-                    cache_key, range_start, range_end, range.access_count, range.last_accessed
-                );
-                break;
-            }
-        }
-
-        if !range_found {
-            debug!(
-                "Range not found for access update: key={}, range={}-{}, result=skip",
-                cache_key, range_start, range_end
-            );
-            return Ok(());
-        }
-
-        let update_duration = update_start.elapsed();
-        debug!(
-            "Range access statistics updated: key={}, range={}-{}, duration={:.2}ms",
-            cache_key,
-            range_start,
-            range_end,
-            update_duration.as_secs_f64() * 1000.0
-        );
-
-        // Write updated metadata by temp + rename (Requirement 7.2, 7.3)
-        let write_start = std::time::Instant::now();
-        let json = serde_json::to_string_pretty(&metadata).map_err(|e| {
-            error!(
-                "Failed to serialize metadata for access update: key={}, error={}",
-                cache_key, e
-            );
-            ProxyError::CacheError(format!("Failed to serialize metadata: {}", e))
-        })?;
-
-        write_atomic_blocking(&metadata_path, json.as_bytes()).map_err(|e| {
-            crate::disk_cache::note_disk_full(&e, "range_access.meta");
-            error!(
-                "Failed to write metadata for access update: key={}, path={:?}, error={}",
-                cache_key, metadata_path, e
-            );
-            ProxyError::CacheError(format!("Failed to write metadata: {}", e))
-        })?;
-        // No fsync for performance (Requirement 7.3)
-
-        let write_duration = write_start.elapsed();
-        debug!(
-            "Metadata written for access update: key={}, duration={:.2}ms",
-            cache_key,
-            write_duration.as_secs_f64() * 1000.0
-        );
-
-        // The lock is released by `_meta_lock`'s `Drop` at the end of this function
-        // (Requirement 4.5). Every early return above releases it the same way, which is why
-        // the explicit unlock on each of them is gone rather than merely unnecessary — one
-        // missed path was all it took to leak a hold.
-        let total_duration = operation_start.elapsed();
-        debug!(
-            "Range access update completed: key={}, range={}-{}, total_duration={:.2}ms",
-            cache_key,
-            range_start,
-            range_end,
-            total_duration.as_secs_f64() * 1000.0
-        );
-
-        // Check if we met the performance target (Requirement 7.1)
-        if total_duration.as_millis() > 45 {
-            warn!(
-                "Range access update exceeded performance target: key={}, range={}-{}, duration={:.2}ms, target=45ms",
-                cache_key, range_start, range_end, total_duration.as_secs_f64() * 1000.0
-            );
-        }
-
-        Ok(())
-    }
-
-    /// Refresh the object-level TTL for a cached object.
-    /// Uses the journal/buffer system in shared storage mode, or falls back to direct write.
-    /// Moves stored expiry only; the live GET age is untouched. An origin `304` uses
-    /// [`Self::record_origin_validation`] instead, which also re-anchors the age.
-    pub async fn refresh_object_ttl(
-        &mut self,
-        cache_key: &str,
-        new_ttl: std::time::Duration,
-    ) -> Result<()> {
-        // `fill_visibility.hits_total`. This function's one `src/` caller is the full-object
-        // Mode B `If-Match` arm (`http_proxy.rs`), which calls it immediately before serving the
-        // cached ranges without a live-TTL `Fresh` verdict, so when the metadata it serves was
-        // this instance's fill-visibility record, this is the one place the serve can be counted.
-        // The post-`304` arms count the same way in `record_origin_validation`.
-        if !new_ttl.is_zero() {
-            if let Some(tracker) = &self.fill_visibility_tracker {
-                if tracker
-                    .vouches(cache_key, &self.get_new_metadata_file_path(cache_key))
-                    .await
-                {
-                    tracker.record_hit();
-                }
-            }
-        }
-
-        // In shared storage mode, use the cache hit update buffer
-        if let Some(buffer) = &self.cache_hit_update_buffer {
-            debug!(
-                "Using journal-based object TTL refresh: key={}, new_ttl={:.2}s",
-                cache_key,
-                new_ttl.as_secs_f64()
-            );
-            return buffer.record_ttl_refresh(cache_key, new_ttl).await;
-        }
-
-        // Single instance mode: direct metadata write
-        self.refresh_object_ttl_direct(cache_key, new_ttl).await
-    }
-
     /// Record an origin `304` for a cached object: stored expiry moves to `now + new_ttl`
     /// and the live GET age re-anchors to now (`NewCacheMetadata::record_origin_validation`).
     ///
     /// Called by the full-object and range post-`304` arms (`http_proxy.rs`). The Mode B
     /// `If-Match` arm must NOT call this: it serves on a comparison against the cache's own
     /// ETag, which establishes nothing about the origin, and re-anchoring there would extend
-    /// unvalidated serving for another `get_ttl`. It calls [`Self::refresh_object_ttl`].
+    /// unvalidated serving for another `get_ttl`. It writes nothing.
     ///
-    /// Always a direct locked write, including in shared-storage mode. The journal's
-    /// `TtlRefresh` operation carries a TTL and nothing else, so the consolidator cannot tell
-    /// a `304` from a Mode B hit. The write is a single non-blocking lock attempt; a
+    /// Always a direct locked write, including in shared-storage mode: no journal operation
+    /// re-anchors the live age. The write is a single non-blocking lock attempt; a
     /// contended slot or an absent `.meta` skips it, which costs one extra revalidation on
     /// the next read and never extends freshness.
     ///
@@ -8669,8 +8508,8 @@ impl DiskCacheManager {
         new_ttl: std::time::Duration,
         asked_at: std::time::SystemTime,
     ) -> Result<()> {
-        // `fill_visibility.hits_total`, as in `refresh_object_ttl`: this serve is counted here
-        // because no live-TTL `Fresh` verdict counted it.
+        // `fill_visibility.hits_total`: this serve is counted here because no live-TTL `Fresh`
+        // verdict counted it.
         if !new_ttl.is_zero() {
             if let Some(tracker) = &self.fill_visibility_tracker {
                 if tracker
@@ -8681,32 +8520,21 @@ impl DiskCacheManager {
                 }
             }
         }
-        self.write_object_ttl_locked(cache_key, new_ttl, Some(asked_at))
+        self.write_object_ttl_locked(cache_key, new_ttl, asked_at)
             .await
     }
 
-    /// Directly refresh the object-level TTL by loading metadata, updating expires_at, and writing back.
-    pub(crate) async fn refresh_object_ttl_direct(
-        &mut self,
-        cache_key: &str,
-        new_ttl: std::time::Duration,
-    ) -> Result<()> {
-        self.write_object_ttl_locked(cache_key, new_ttl, None).await
-    }
-
-    /// The locked `.meta` read-modify-write behind [`Self::refresh_object_ttl_direct`] and
-    /// [`Self::record_origin_validation`]. `origin_validated` is the instant an origin `304`'s
-    /// conditional request was sent, and selects whether the live GET age re-anchors as well
-    /// as stored expiry.
+    /// The locked `.meta` read-modify-write behind [`Self::record_origin_validation`].
+    /// `asked_at` is the instant an origin `304`'s conditional request was sent.
     async fn write_object_ttl_locked(
         &self,
         cache_key: &str,
         new_ttl: std::time::Duration,
-        origin_validated: Option<std::time::SystemTime>,
+        asked_at: std::time::SystemTime,
     ) -> Result<()> {
         let operation_start = std::time::Instant::now();
         info!(
-            "Starting object TTL refresh: key={}, new_ttl={:.2}s, operation=refresh_object_ttl",
+            "Starting object TTL refresh: key={}, new_ttl={:.2}s, operation=record_origin_validation",
             cache_key,
             new_ttl.as_secs_f64()
         );
@@ -8770,18 +8598,14 @@ impl DiskCacheManager {
             }
         };
 
-        // Refresh the object-level TTL, and on an origin `304` the live GET age too.
-        if let Some(asked_at) = origin_validated {
-            if !metadata.record_origin_validation_asked_at(new_ttl, asked_at) {
-                debug!(
-                    "Origin 304 predates a write that expired the entry, leaving it expired: \
-                     key={}",
-                    cache_key
-                );
-                return Ok(());
-            }
-        } else {
-            metadata.refresh_object_ttl(new_ttl);
+        // Refresh the object-level TTL and the live GET age.
+        if !metadata.record_origin_validation_asked_at(new_ttl, asked_at) {
+            debug!(
+                "Origin 304 predates a write that expired the entry, leaving it expired: \
+                 key={}",
+                cache_key
+            );
+            return Ok(());
         }
 
         // Write updated metadata
@@ -8793,28 +8617,17 @@ impl DiskCacheManager {
             ProxyError::CacheError(format!("Failed to serialize metadata: {}", e))
         })?;
 
-        if origin_validated.is_some() {
-            // Reached in shared-storage mode as well, where a peer may read this `.meta` at
-            // any moment, so publish by temp + rename rather than an in-place write that a
-            // reader could observe half-written.
-            write_atomic(&metadata_path, json.as_bytes())
-                .await
-                .inspect_err(|e| {
-                    error!(
-                        "Failed to write metadata for origin validation: key={}, path={:?}, error={}",
-                        cache_key, metadata_path, e
-                    );
-                })?;
-        } else {
-            write_atomic_blocking(&metadata_path, json.as_bytes()).map_err(|e| {
-                crate::disk_cache::note_disk_full(&e, "object_ttl_refresh.meta");
+        // Reached in shared-storage mode as well, where a peer may read this `.meta` at
+        // any moment, so publish by temp + rename rather than an in-place write that a
+        // reader could observe half-written.
+        write_atomic(&metadata_path, json.as_bytes())
+            .await
+            .inspect_err(|e| {
                 error!(
-                    "Failed to write metadata for object TTL refresh: key={}, path={:?}, error={}",
+                    "Failed to write metadata for origin validation: key={}, path={:?}, error={}",
                     cache_key, metadata_path, e
                 );
-                ProxyError::CacheError(format!("Failed to write metadata: {}", e))
             })?;
-        }
 
         // The lock is released by `_meta_lock`'s `Drop` at the end of this function, on every
         // path including the early returns above.
@@ -8843,6 +8656,9 @@ impl DiskCacheManager {
     /// 5. Removes the range from metadata
     /// 6. If no ranges remain, deletes the metadata file
     /// 7. Releases lock
+    /// 8. Debits the range file it unlinked from this instance's size accumulator, by the
+    ///    bytes the unlink removed, and from the write-cache figure when the `.meta` it read
+    ///    classifies the range staged
     pub async fn remove_invalidated_range(
         &self,
         cache_key: &str,
@@ -8896,6 +8712,9 @@ impl DiskCacheManager {
 
         // Whether this call unlinked the (parseable) `.meta`, which debits `cached_objects`.
         let mut meta_unlinked = false;
+        // The bytes this call's unlink of the range file removed, and the range's staged bytes
+        // when the `.meta` read above classifies it staged.
+        let mut unlinked: Option<(u64, Option<u64>)> = None;
 
         // Find the specific expired range
         let range_to_remove = metadata
@@ -8913,8 +8732,21 @@ impl DiskCacheManager {
             // Delete .bin file for this range (Requirement 9.4)
             let range_path = self.cache_dir.join("ranges").join(&range.file_path);
             if range_path.exists() {
+                // The bytes this unlink removes, read just before it, under the slot lock held
+                // above; the listing's size when the stat fails.
+                let on_disk = std::fs::metadata(&range_path)
+                    .map(|m| m.len())
+                    .unwrap_or(range.compressed_size);
                 match std::fs::remove_file(&range_path) {
                     Ok(_) => {
+                        unlinked = Some((
+                            on_disk,
+                            crate::cache_types::is_staged_range_spec(
+                                &range,
+                                metadata.object_metadata.is_write_cached,
+                            )
+                            .then_some(range.compressed_size),
+                        ));
                         debug!(
                             "Deleted range binary file: key={}, range={}-{}, path={:?}",
                             cache_key, range_start, range_end, range_path
@@ -9001,12 +8833,19 @@ impl DiskCacheManager {
             );
         }
 
-        // The `cached_objects` debit for the unlinked (parseable) `.meta`, after the slot is
+        // The debits for the unlinked range file and (parseable) `.meta`, after the slot is
         // released: `decrement_cached_objects` takes `size_state.lock`, and the slot is the
-        // innermost lock.
+        // innermost lock. A file already absent is not debited: whoever removed it debited it.
         drop(_meta_lock);
-        if meta_unlinked {
-            if let Some(consolidator) = &self.journal_consolidator {
+        if let Some(consolidator) = &self.journal_consolidator {
+            if let Some((bytes, staged)) = unlinked {
+                let accumulator = consolidator.size_accumulator();
+                accumulator.subtract_range(cache_key, range_start, range_end, bytes);
+                if let Some(staged) = staged {
+                    accumulator.subtract_write_cache(staged);
+                }
+            }
+            if meta_unlinked {
                 consolidator.decrement_cached_objects(1).await;
             }
         }
@@ -9022,46 +8861,6 @@ impl DiskCacheManager {
         Ok(())
     }
 
-    /// [`Self::check_object_expiration`] for a key that may have no document at all. `None`
-    /// when the key has neither a `.meta` nor a streamed fill this instance holds that no
-    /// consolidation cycle has folded and the tracker still accepts; asking the plain check
-    /// there logs a warning for an expected state. The tracker's
-    /// [`crate::fill_visibility_tracker::FillVisibilityTracker::lookup`] (a marker read and a
-    /// stat per `.bin`) runs once here, and its result is the verdict's basis.
-    pub(crate) async fn check_object_expiration_when_documented(
-        &self,
-        cache_key: &str,
-        current_get_ttl: std::time::Duration,
-    ) -> Result<Option<crate::cache_types::ObjectExpirationResult>> {
-        use crate::cache_types::ObjectExpirationResult;
-        if tokio::fs::try_exists(self.get_new_metadata_file_path(cache_key))
-            .await
-            .unwrap_or(true)
-        {
-            return self
-                .check_object_expiration(cache_key, current_get_ttl)
-                .await
-                .map(Some);
-        }
-        let Some(tracker) = &self.fill_visibility_tracker else {
-            return Ok(None);
-        };
-        let Some(tracked) = tracker.lookup(cache_key) else {
-            return Ok(None);
-        };
-        // A zero `get_ttl` never consults the tracker for a verdict: every read revalidates.
-        if current_get_ttl.is_zero() {
-            return Ok(Some(ObjectExpirationResult::Expired {
-                last_modified: None,
-                etag: None,
-            }));
-        }
-        let verdict = Self::expiration_verdict(cache_key, &tracked, current_get_ttl);
-        if matches!(verdict, ObjectExpirationResult::Fresh) {
-            tracker.record_hit();
-        }
-        Ok(Some(verdict))
-    }
     /// Check if a cached object is expired and needs conditional validation.
     /// Evaluates GET freshness against a caller-supplied TTL (`current_get_ttl`)
     /// rather than the stored `expires_at`. This ensures that a tightened or zeroed
@@ -9411,6 +9210,9 @@ impl DiskCacheManager {
                 end: range_spec.end,
                 compressed_size: range_spec.compressed_size,
                 resolved_path: self.cache_dir.join("ranges").join(&range_spec.file_path),
+                // A journal `Add` carries its range's recorded membership; a range fill's is
+                // never staged, a completed upload's is.
+                counts_as_staged: crate::cache_types::is_staged_range_spec(&range_spec, false),
                 relative_path: range_spec.file_path,
                 source: RemovalCandidateSource::Journal,
             })
@@ -9607,6 +9409,10 @@ impl DiskCacheManager {
                         resolved_path: self.cache_dir.join("ranges").join(&range_spec.file_path),
                         relative_path: range_spec.file_path.clone(),
                         source: RemovalCandidateSource::ConsolidatedMetadata,
+                        counts_as_staged: crate::cache_types::is_staged_range_spec(
+                            range_spec,
+                            meta.object_metadata.is_write_cached,
+                        ),
                     });
                 }
             }
@@ -9655,9 +9461,11 @@ impl DiskCacheManager {
         // The unlinks are blocking work on the shared volume, so they run on the blocking pool.
         // A caller holding the key's slot lock keeps holding it across the await.
         let key = cache_key.to_string();
-        let (removed_count, total_size_freed, failed_removals, failed_meta_extents, marker_entries) =
+        let (removed_count, total_size_freed, failed_removals, failed_meta_extents, marker_entries, debits) =
             tokio::task::spawn_blocking(move || {
         let cache_key = key.as_str();
+        // `(start, end, bytes the unlink removed, staged bytes)` for every file this call unlinked.
+        let mut debits: Vec<(u64, u64, u64, Option<u64>)> = Vec::new();
         for candidate in &candidates {
             debug!(
                 "Removing range file: key={}, range={}-{}, path={:?}, compressed_size={}, source={}",
@@ -9670,10 +9478,23 @@ impl DiskCacheManager {
             );
 
             if candidate.resolved_path.exists() {
+                // The bytes this unlink removes, read just before it, under the slot lock the
+                // caller holds; the naming record's size when the stat fails.
+                let on_disk = std::fs::metadata(&candidate.resolved_path)
+                    .map(|m| m.len())
+                    .unwrap_or(candidate.compressed_size);
                 match remove_range_file(&candidate.resolved_path) {
                     Ok(_) => {
                         removed_count += 1;
                         total_size_freed += candidate.compressed_size;
+                        debits.push((
+                            candidate.start,
+                            candidate.end,
+                            on_disk,
+                            candidate
+                                .counts_as_staged
+                                .then_some(candidate.compressed_size),
+                        ));
                         marker_entries.push((
                             cache_key.to_string(),
                             candidate.start,
@@ -9758,7 +9579,7 @@ impl DiskCacheManager {
                 ));
             }
         }
-        (removed_count, total_size_freed, failed_removals, failed_meta_extents, marker_entries)
+        (removed_count, total_size_freed, failed_removals, failed_meta_extents, marker_entries, debits)
             })
             .await
             .map_err(|e| {
@@ -9768,17 +9589,27 @@ impl DiskCacheManager {
                 ))
             })?;
 
+        // Debit every file this call unlinked, by the bytes the unlink removed, and the staged
+        // bytes of each the naming record classified staged. A file already absent is not
+        // debited: whoever removed it debited it. The `Remove` markers below carry no size.
+        if let Some(consolidator) = &self.journal_consolidator {
+            let accumulator = consolidator.size_accumulator();
+            for (start, end, bytes, staged) in &debits {
+                accumulator.subtract_range(cache_key, *start, *end, *bytes);
+                if let Some(staged) = staged {
+                    accumulator.subtract_write_cache(*staged);
+                }
+            }
+        }
+
         // The Removal_Marker, written AFTER the removals (R3.3). A crash between the two
         // leaves a deleted `.bin` with no marker, which degrades to pre-change behaviour —
         // a lookup reports coverage, the read path hard-errors on the missing file and the
         // caller refetches. Wasted work, not a stale serve. The reverse ordering would allow
         // a marker for a `.bin` that still exists.
         //
-        // NARROW scope deliberately: `JournalConsolidator::write_eviction_journal_entries`
-        // writes the `Remove` entries and nothing else. `CacheManager::debit_removed_ranges`
-        // would also debit `size_accumulator`, which would silently close the undebited-
-        // deletion gap this spec puts out of scope (range-invalidation-completeness:R5.4,
-        // owned by cache-eviction-at-scale) as a side effect of a marker write.
+        // `JournalConsolidator::write_eviction_journal_entries` writes the `Remove` entries and
+        // nothing else; the debits were taken above.
         //
         // No marker is written for a `.meta`-named file whose removal failed: the kept document
         // marks that extent unservable instead, and a later removal retries the unlink. A
@@ -9811,9 +9642,6 @@ impl DiskCacheManager {
                 }
             }
         }
-
-        // NOTE: Size tracking is now handled by JournalConsolidator through journal entries.
-        // The Remove operation in the journal contains the size delta.
 
         let total_duration = operation_start.elapsed();
 
@@ -9853,8 +9681,9 @@ impl DiskCacheManager {
     /// 5. Logs the invalidation action, distinguishing a partial removal from a complete one
     /// 6. Handles partial failures gracefully
     ///
-    /// It debits nothing and touches no RAM tier: size accounting follows the `Remove` markers,
-    /// and callers clear RAM ranges with `CacheManager::invalidate_ram_ranges`. Returns whether
+    /// It debits each range file it unlinks through this instance's size accumulator, and touches
+    /// no other in-memory state: callers clear this instance's fill-visibility record with
+    /// `CacheManager::invalidate_fill_visibility`. Returns whether
     /// the marker was stamped; a caller hands a `false`, or an `Err`, to the background stamp
     /// retry (`CacheManager::spawn_origin_change_stamp_retry`).
     ///
@@ -9915,8 +9744,8 @@ impl DiskCacheManager {
     ///
     /// The staleness is bounded by `cache.metadata_cache.refresh_interval` (default 5s), and the
     /// deletion does not repeat: with the disk `.meta` gone `get_object_etag` returns `None` on
-    /// the next read and the arm needs `Some`. `invalidate_ram_ranges` beside it clears the RAM
-    /// *range* tier only, so until the interval elapses the stale RAM document keeps claiming
+    /// the next read and the arm needs `Some`. `invalidate_fill_visibility` beside it clears the
+    /// fill-visibility record only, so until the interval elapses the stale RAM document keeps claiming
     /// coverage whose `.bin` files are gone, and those reads degrade to a complete refetch.
     ///
     /// That is `cache-coherency-invariants.md` § "Invariant 2's dangerous corollary" in its
@@ -10481,6 +10310,41 @@ pub fn get_sharded_path(
 /// `cache-eviction-at-scale` do not become a fifth and sixth inconsistency.
 ///
 /// Spec: cache-eviction-at-scale § 2.1.
+/// Run `create` and, when it fails with `NotFound` because the size fold removed the empty
+/// directory between this fill's `create_dir_all` and its temp-file create
+/// (`st_size_fold::remove_empty_shard_dirs`), create `dir` again and run it once more. One retry
+/// is enough: the fold removes only a leaf empty for an hour, and the one this re-creates is new.
+pub(crate) fn retry_after_dir_removed<T>(
+    dir: Option<&std::path::Path>,
+    mut create: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    match create() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match dir {
+            Some(dir) => {
+                std::fs::create_dir_all(dir)?;
+                create()
+            }
+            None => Err(e),
+        },
+        other => other,
+    }
+}
+
+// Test-only: a directory a range fill removes right after its `create_dir_all`, once, standing
+// in for the size fold's `rmdir` racing the fill.
+#[cfg(test)]
+thread_local! {
+    static RMDIR_AFTER_RANGE_DIR_CREATED: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn race_range_dir_removal() {
+    if let Some(dir) = RMDIR_AFTER_RANGE_DIR_CREATED.with(|h| h.borrow_mut().take()) {
+        let _ = std::fs::remove_dir(&dir);
+    }
+}
+
 pub(crate) async fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     use tokio::io::AsyncWriteExt;
 
@@ -10496,7 +10360,18 @@ pub(crate) async fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result
     let tmp = atomic_tmp_path(path);
 
     let write_result = async {
-        let mut file = tokio::fs::File::create(&tmp).await?;
+        // One retry when the size fold removed the directory after the `create_dir_all` above
+        // (`st_size_fold::remove_empty_shard_dirs`), as `retry_after_dir_removed` does.
+        let mut file = match tokio::fs::File::create(&tmp).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match path.parent() {
+                Some(parent) => {
+                    tokio::fs::create_dir_all(parent).await?;
+                    tokio::fs::File::create(&tmp).await?
+                }
+                None => return Err(e),
+            },
+            other => other?,
+        };
         file.write_all(bytes).await?;
         // Before the rename, never after: see the durability note above.
         file.sync_all().await?;
@@ -10518,7 +10393,7 @@ pub(crate) async fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result
     Ok(())
 }
 
-/// The temporary file [`write_atomic`] and [`write_atomic_blocking`] stage `path` at.
+/// The temporary file [`write_atomic`] stages `path` at.
 fn atomic_tmp_path(path: &std::path::Path) -> std::path::PathBuf {
     let host = hostname::get()
         .map(|h| h.to_string_lossy().to_string())
@@ -10536,20 +10411,6 @@ fn atomic_tmp_path(path: &std::path::Path) -> std::path::PathBuf {
         &host,
         std::process::id(),
     ))
-}
-/// [`write_atomic`] for a caller that holds a non-blocking lock and must not yield while it
-/// does: the single-instance `.meta` rewrites (`update_range_access_direct`,
-/// `refresh_object_ttl_direct`). Writes a temporary file and renames it over `path`, so a
-/// reader sees the old document or the new one whole. No `sync_all`: those rewrites keep their
-/// "no fsync for performance" contract (Requirement 7.3), and a crash before the data reaches
-/// the disk can leave a short document, which the read path classifies as a miss.
-fn write_atomic_blocking(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = atomic_tmp_path(path);
-    let result = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
 }
 /// Normalize cache key by removing leading slashes and ensuring consistent format
 ///
@@ -10775,7 +10636,7 @@ mod lz4_reader_capacity_tests {
         // Not a multiple of any block or frame size, so the last block and frame are short.
         const LEN: usize = (5 << 20) + 12_345;
         let dir = tempfile::tempdir().unwrap();
-        let mut dcm = DiskCacheManager::new(dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+        let mut dcm = DiskCacheManager::new(dir.path().to_path_buf(), true, false, 1_048_576);
         dcm.initialize().await.unwrap();
         let seed = vec![7u8; 4096];
         let meta = ObjectMetadata {
@@ -11251,8 +11112,6 @@ mod stale_file_handle_counter_tests {
         let body = runtime.block_on(async {
             let cache_manager = Arc::new(crate::cache::CacheManager::new(
                 temp_dir.path().join("cache"),
-                false,
-                0,
                 1024,
                 false,
             ));
@@ -11324,7 +11183,6 @@ mod tests {
         let manager = std::sync::Arc::new(DiskCacheManager::new(
             cache_dir.clone(),
             true,
-            1024,
             false,
             1_048_576,
         ));
@@ -11369,7 +11227,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
         let cache_key = "test-bucket/case50-invalidate";
         let object_metadata = ObjectMetadata {
@@ -11445,7 +11303,7 @@ mod tests {
     async fn invalidate_all_ranges_never_serves_an_extent_whose_unlink_failed() {
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
         let cache_key = "test-bucket/invalidate-retained/stale";
         let version = |etag: &str| crate::cache_types::ObjectMetadata {
@@ -11562,7 +11420,7 @@ mod tests {
     /// A `DiskCacheManager` with a hybrid writer, so range fills take the journal-only arm.
     fn hybrid_disk_cache(dir: &std::path::Path) -> DiskCacheManager {
         std::fs::create_dir_all(dir.join("metadata").join("_journals")).unwrap();
-        let mut dc = DiskCacheManager::new(dir.to_path_buf(), true, 1024, false, 1_048_576);
+        let mut dc = DiskCacheManager::new(dir.to_path_buf(), true, false, 1_048_576);
         let writer = crate::hybrid_metadata_writer::HybridMetadataWriter::new(Arc::new(
             crate::journal_manager::JournalManager::new(
                 dir.to_path_buf(),
@@ -11584,6 +11442,221 @@ mod tests {
         }
     }
 
+    /// A prepared streamed fill of `key`'s bytes 0-1023.
+    async fn prepared_streamed_fill(dc: &DiskCacheManager, key: &str) -> PreparedIncrementalCommit {
+        let mut writer = dc
+            .begin_incremental_range_write(key, 0, 1023, true)
+            .await
+            .expect("fixture: the streamed fill begins")
+            .expect("the capacity guard admits with an unconfigured floor");
+        DiskCacheManager::write_range_chunk(&mut writer, &[7u8; 1024]).unwrap();
+        let witness = dc
+            .capture_test_fill_witness(key)
+            .await
+            .expect("fixture: the witness is captured");
+        dc.prepare_incremental_commit(
+            writer,
+            object_metadata_a(),
+            Duration::from_secs(3600),
+            witness,
+        )
+        .expect("fixture: the fill is prepared")
+    }
+
+    /// Group commit: N concurrent streamed fill commits take fewer `.journal.lock` acquisitions
+    /// than N, and each commit's `Add` line is in the journal when it releases its slot lock.
+    /// Red side: `journal_manager::GROUP_COMMIT_OFF`, each fill appending its own line under its
+    /// own acquisition (N of them); the ordering half is a guard and passes there too.
+    ///
+    /// Vacuity: the commits must overlap at the append (the first acquisition sleeps 150 ms, and
+    /// the seam's peak of fill appends in flight must reach 2), and every commit must reach its
+    /// release (one observation per key). The count is of lock acquisitions, not of writes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_fill_commits_share_journal_lock_acquisitions_and_journal_before_release() {
+        const N: usize = 12;
+        let temp_dir = TempDir::new().unwrap();
+        let dc = hybrid_disk_cache(temp_dir.path());
+        dc.initialize().await.unwrap();
+        let mut slots = std::collections::HashSet::new();
+        let mut keys = Vec::new();
+        for i in 0.. {
+            if keys.len() == N {
+                break;
+            }
+            let key = format!("test-bucket/grouped-{i}");
+            if slots.insert(crate::metadata_lock_manager::slot_lock_path(
+                temp_dir.path(),
+                &key,
+            )) {
+                keys.push(key);
+            }
+        }
+        let mut fills = Vec::new();
+        for key in &keys {
+            fills.push(prepared_streamed_fill(&dc, key).await);
+        }
+        let journals = temp_dir.path().join("metadata").join("_journals");
+        let _release = journal_before_release_seam::watch(temp_dir.path());
+        let _group = crate::journal_manager::group_commit_seam::watch(
+            &journals,
+            Some(Duration::from_millis(150)),
+            None,
+        );
+        let tasks: Vec<_> = fills
+            .into_iter()
+            .map(|fill| tokio::spawn(fill.finish()))
+            .collect();
+        let mut results = Vec::new();
+        for task in tasks {
+            results.push(task.await.unwrap());
+        }
+        let counts = crate::journal_manager::group_commit_seam::counts(&journals);
+        let observed = journal_before_release_seam::observed(temp_dir.path());
+        println!("{N} commits: counts {counts:?}; observed {observed:?}");
+        assert!(
+            results.iter().all(|r| r.is_ok()),
+            "fixture: every commit succeeds ({results:?})"
+        );
+        assert!(
+            counts.peak_in_flight >= 2,
+            "fixture precondition: the commits overlapped at the append (counts {counts:?})"
+        );
+        assert_eq!(
+            observed.len(),
+            N,
+            "fixture precondition: every commit reached its slot release ({observed:?})"
+        );
+        let early: Vec<_> = observed
+            .iter()
+            .filter(|(_, journaled)| !journaled)
+            .collect();
+        assert!(
+            early.is_empty(),
+            "A COMMIT RELEASED ITS SLOT LOCK BEFORE ITS JOURNAL LINE WAS WRITTEN: {early:?}"
+        );
+        assert!(
+            counts.lock_acquisitions < N as u64,
+            "{N} CONCURRENT FILL COMMITS TOOK {} .journal.lock ACQUISITIONS: each appended its own \
+             line; every line was journaled before its slot release (counts {counts:?})",
+            counts.lock_acquisitions
+        );
+    }
+
+    /// A streamed fill whose grouped append is refused because shutdown closed the journal's
+    /// grouped appends returns the error and removes its `.bin`, so it leaves no file that no
+    /// journal names (which would keep a cold key unfillable for the orphan publish window).
+    #[tokio::test]
+    async fn a_fill_commit_refused_at_shutdown_removes_its_range_file() {
+        let temp_dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(temp_dir.path().join("metadata").join("_journals")).unwrap();
+        let journal_manager = Arc::new(crate::journal_manager::JournalManager::new(
+            temp_dir.path().to_path_buf(),
+            "case50-instance".to_string(),
+        ));
+        let mut dc = DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
+        dc.set_hybrid_metadata_writer(Arc::new(Mutex::new(
+            crate::hybrid_metadata_writer::HybridMetadataWriter::new(Arc::clone(&journal_manager)),
+        )));
+        dc.initialize().await.unwrap();
+        let key = "test-bucket/closed-at-shutdown";
+        let bin = dc.get_new_range_file_path(key, 0, 1023);
+        let fill = prepared_streamed_fill(&dc, key).await;
+        assert_eq!(journal_manager.close_grouped_appends(), 0);
+        let result = fill.finish().await;
+        assert!(
+            result.is_err(),
+            "the refused fill reports its append failed"
+        );
+        assert!(
+            !bin.exists(),
+            "A FILL REFUSED AT SHUTDOWN LEFT ITS UNJOURNALLED .bin AT {bin:?}"
+        );
+    }
+
+    /// D11: a fill whose range directory the size fold removes between its `create_dir_all` and
+    /// its temp-file create still caches, because it creates the directory again once.
+    ///
+    /// RED SIDE: no retry. The fill fails with `NotFound`.
+    #[tokio::test]
+    async fn a_fill_that_loses_its_directory_to_rmdir_still_caches() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut mgr = hybrid_disk_cache(temp_dir.path());
+        mgr.initialize().await.unwrap();
+        let key = "test-bucket/raced";
+        let body = vec![0x5Au8; 4096];
+        let bin = mgr.get_new_range_file_path(key, 0, 4095);
+        let leaf = bin.parent().unwrap().to_path_buf();
+        RMDIR_AFTER_RANGE_DIR_CREATED.with(|h| *h.borrow_mut() = Some(leaf.clone()));
+        let meta = crate::cache_types::ObjectMetadata {
+            etag: "\"raced\"".to_string(),
+            last_modified: "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
+            content_length: 4096,
+            upload_state: crate::cache_types::UploadState::Complete,
+            cumulative_size: 4096,
+            ..Default::default()
+        };
+        let prepared = mgr
+            .prepare_range_store_witnessed(
+                key,
+                0,
+                4095,
+                &body,
+                meta,
+                Duration::from_secs(3600),
+                false,
+            )
+            .await;
+        let raced = RMDIR_AFTER_RANGE_DIR_CREATED
+            .with(|h| h.borrow_mut().take())
+            .is_none();
+        assert!(raced, "fixture precondition: the race seam ran");
+        let fill = prepared
+            .expect("THE FILL THAT LOST ITS DIRECTORY TO rmdir FAILED")
+            .expect("fixture: the fill is prepared");
+        fill.finish().await.expect("the raced fill publishes");
+        assert!(bin.exists(), "the raced fill's .bin is not cached");
+    }
+    /// D11 for the streamed fill: a `begin_incremental_range_write` whose range directory the size
+    /// fold removes between its `create_dir_all` and its temp-file create still caches, because
+    /// it creates the directory again once.
+    ///
+    /// RED SIDE: no retry (`retry_after_dir_removed(None, ..)` in that function). The begin fails
+    /// with `NotFound`.
+    #[tokio::test]
+    async fn a_streamed_fill_that_loses_its_directory_to_rmdir_still_caches() {
+        let temp_dir = TempDir::new().unwrap();
+        let dc = hybrid_disk_cache(temp_dir.path());
+        dc.initialize().await.unwrap();
+        let key = "test-bucket/raced-streamed";
+        let bin = dc.get_new_range_file_path(key, 0, 1023);
+        let leaf = bin.parent().unwrap().to_path_buf();
+        RMDIR_AFTER_RANGE_DIR_CREATED.with(|h| *h.borrow_mut() = Some(leaf.clone()));
+        let begun = dc.begin_incremental_range_write(key, 0, 1023, true).await;
+        let raced = RMDIR_AFTER_RANGE_DIR_CREATED
+            .with(|h| h.borrow_mut().take())
+            .is_none();
+        assert!(raced, "fixture precondition: the race seam ran");
+        let mut writer = begun
+            .expect("THE STREAMED FILL THAT LOST ITS DIRECTORY TO rmdir FAILED")
+            .expect("the capacity guard admits with an unconfigured floor");
+        DiskCacheManager::write_range_chunk(&mut writer, &[4u8; 1024]).unwrap();
+        let witness = dc
+            .capture_test_fill_witness(key)
+            .await
+            .expect("fixture: the witness is captured");
+        let fill = dc
+            .prepare_incremental_commit(
+                writer,
+                object_metadata_a(),
+                Duration::from_secs(3600),
+                witness,
+            )
+            .expect("fixture: the fill is prepared");
+        fill.finish()
+            .await
+            .expect("the raced streamed fill publishes");
+        assert!(bin.exists(), "the raced streamed fill's .bin is not cached");
+    }
     /// R10.3: two fills of one range with different bytes, both prepared before either
     /// publishes, by two managers as `create_configured_disk_cache_manager` builds them. The first
     /// to finish must publish its own bytes. Red on a temp name shared by every fill of a range.
@@ -11637,7 +11710,7 @@ mod tests {
     /// write separate journal files, as two proxies sharing a volume do.
     fn hybrid_disk_cache_as(dir: &std::path::Path, instance: &str) -> DiskCacheManager {
         std::fs::create_dir_all(dir.join("metadata").join("_journals")).unwrap();
-        let mut dc = DiskCacheManager::new(dir.to_path_buf(), true, 1024, false, 1_048_576);
+        let mut dc = DiskCacheManager::new(dir.to_path_buf(), true, false, 1_048_576);
         let writer = crate::hybrid_metadata_writer::HybridMetadataWriter::new(Arc::new(
             crate::journal_manager::JournalManager::new(dir.to_path_buf(), instance.to_string()),
         ));
@@ -12085,8 +12158,7 @@ mod tests {
         meta.head_cached_at = Some(now);
         meta.head_expires_at = Some(now + Duration::from_secs(60));
         std::fs::write(&meta_path, serde_json::to_string(&meta).unwrap()).unwrap();
-        let cache_manager =
-            crate::cache::CacheManager::new_with_defaults(dir.to_path_buf(), false, 0);
+        let cache_manager = crate::cache::CacheManager::new_with_defaults(dir.to_path_buf());
         let head_ttl = Duration::from_secs(60);
         assert!(
             cache_manager
@@ -12107,7 +12179,7 @@ mod tests {
             "FIXTURE: the fold's other-version arm must have expired the document"
         );
         // A proxy with no RAM copy of the document, so the lookup reads the `.meta`.
-        let head = crate::cache::CacheManager::new_with_defaults(dir.to_path_buf(), false, 0)
+        let head = crate::cache::CacheManager::new_with_defaults(dir.to_path_buf())
             .get_head_cache_entry_unified(key, head_ttl)
             .await
             .unwrap();
@@ -12928,7 +13000,7 @@ mod tests {
     async fn test_cache_key_sanitization() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
         let unsafe_key = "bucket/path:with*special?chars<>|";
         let safe_key = cache_manager.sanitize_cache_key(unsafe_key);
@@ -12945,7 +13017,7 @@ mod tests {
     async fn test_cache_type_determination() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
         // Test basic cache types
         assert_eq!(
@@ -12985,7 +13057,7 @@ mod tests {
     async fn test_new_metadata_file_path_generation() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
         let cache_key = "test-bucket/test-object";
         let path = cache_manager.get_new_metadata_file_path(cache_key);
@@ -13023,7 +13095,7 @@ mod tests {
     async fn test_new_range_file_path_generation() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
         let cache_key = "test-bucket/test-object";
         let start = 0u64;
@@ -13065,7 +13137,7 @@ mod tests {
     async fn test_sanitize_cache_key_new_basic() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
         let key = "bucket:object";
         let sanitized = cache_manager.sanitize_cache_key_new(key);
@@ -13079,7 +13151,7 @@ mod tests {
     async fn test_sanitize_cache_key_new_special_characters() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
         // Test all special characters that need sanitization
         let key = "bucket:path/with?query&param=value";
@@ -13102,7 +13174,7 @@ mod tests {
     async fn test_sanitize_cache_key_new_filesystem_unsafe_chars() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
         // Test filesystem-unsafe characters
         let key = r#"bucket\path*with<special>chars|and"quotes"#;
@@ -13129,7 +13201,7 @@ mod tests {
     async fn test_sanitize_cache_key_new_url_special_chars() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
         // Test URL-related special characters
         let key = "bucket#fragment%20space{brace}[bracket]$dollar!exclaim";
@@ -13157,7 +13229,7 @@ mod tests {
     async fn test_sanitize_cache_key_new_whitespace() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
         // Test whitespace characters
         let key = "bucket with spaces\tand\ttabs\nand\nnewlines\rand\rreturns";
@@ -13180,7 +13252,7 @@ mod tests {
     async fn test_sanitize_cache_key_new_empty_string() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
         let key = "";
         let sanitized = cache_manager.sanitize_cache_key_new(key);
@@ -13191,7 +13263,7 @@ mod tests {
     async fn test_sanitize_cache_key_new_already_safe() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
         // Test key that's already safe
         let key = "bucket-object-name_with_underscores.and.dots";
@@ -13203,7 +13275,7 @@ mod tests {
     async fn test_path_generation_deterministic() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
         let cache_key = "test-bucket/test-object?query=value";
         let start = 1024u64;
@@ -13231,7 +13303,7 @@ mod tests {
     async fn test_path_generation_different_ranges() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
         let cache_key = "test-bucket/test-object";
 
@@ -13253,7 +13325,7 @@ mod tests {
     async fn test_path_generation_different_keys() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
         let start = 0u64;
         let end = 1023u64;
@@ -13272,7 +13344,7 @@ mod tests {
     async fn test_path_generation_large_ranges() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
         let cache_key = "test-bucket/large-object";
 
@@ -13291,7 +13363,7 @@ mod tests {
     async fn test_path_generation_full_object_as_range() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
         let cache_key = "test-bucket/test-object";
         let content_length = 10485760u64; // 10MB
@@ -13306,7 +13378,7 @@ mod tests {
     async fn test_path_generation_complex_s3_key() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
         // Complex S3 key with multiple path segments and special characters
         let cache_key = "my-bucket/path/to/deeply/nested/object-with-dashes_and_underscores.tar.gz?versionId=abc123&partNumber=5";
@@ -13344,7 +13416,7 @@ mod tests {
     async fn test_sanitize_cache_key_new_unicode() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
         // Test with unicode characters
         let key = "bucket:文件/объект/αρχείο";
@@ -13381,7 +13453,7 @@ mod tests {
         use crate::cache_types::ObjectMetadata;
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
         let cache_key = "test-bucket/unsynced-object";
         let probe = publish_sync_probe::register(temp_dir.path());
@@ -13414,7 +13486,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -13479,7 +13551,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         // Source handler holds the "canonical" stats Arc (stands in for the one
         // CacheManagerInner owns and /metrics snapshots).
-        let source = CompressionHandler::new(1024, true);
+        let source = CompressionHandler::new(true);
         let before = source.get_stats();
         assert_eq!(before.total_objects_compressed, 0);
         assert_eq!(before.total_objects_uncompressed, 0);
@@ -13487,7 +13559,6 @@ mod tests {
         let mut cache_manager = DiskCacheManager::new_with_shared_stats(
             temp_dir.path().to_path_buf(),
             true,
-            1024,
             false,
             1_048_576,
             &source,
@@ -13540,7 +13611,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -13598,7 +13669,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -13654,7 +13725,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -13721,7 +13792,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -13778,7 +13849,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -13844,7 +13915,6 @@ mod tests {
         let cache_manager = Arc::new(Mutex::new(DiskCacheManager::new(
             temp_dir.path().to_path_buf(),
             true,
-            1024,
             false,
             1_048_576,
         )));
@@ -13932,7 +14002,7 @@ mod tests {
     async fn test_get_metadata_nonexistent() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
 
         let cache_key = "test-bucket/nonexistent-object";
 
@@ -13950,7 +14020,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -14001,7 +14071,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -14061,7 +14131,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -14114,7 +14184,7 @@ mod tests {
     async fn test_get_metadata_corrupted_json() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -14136,7 +14206,7 @@ mod tests {
     async fn test_get_metadata_empty_file() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -14165,7 +14235,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/corrupted-object";
@@ -14196,7 +14266,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/wrong-schema-object";
@@ -14227,7 +14297,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/nonexistent-object";
@@ -14253,7 +14323,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/empty-metadata-object";
@@ -14291,7 +14361,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/ttl-zero-object";
@@ -14336,7 +14406,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/within-ttl-object";
@@ -14382,7 +14452,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/beyond-ttl-object";
@@ -14438,7 +14508,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/clock-skew-object";
@@ -14501,7 +14571,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/write-cached-no-last-modified";
@@ -14562,7 +14632,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/read-cached-no-last-modified";
@@ -14613,7 +14683,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/multipart-no-last-modified";
@@ -14663,7 +14733,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/write-cached-with-last-modified";
@@ -14708,7 +14778,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         // Cache key with special characters
@@ -14781,7 +14851,7 @@ mod tests {
         for stored_expired in [false, true] {
             let temp_dir = TempDir::new().unwrap();
             let mut cache_manager =
-                DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+                DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
             cache_manager.initialize().await.unwrap();
             let cache_key = "test-bucket/purpose-matrix";
 
@@ -14884,7 +14954,7 @@ mod tests {
     async fn find_cached_ranges_never_serves_an_unservable_extent() {
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
         let cache_key = "test-bucket/case51/unservable";
         let other_version_bytes = vec![9u8; 1024];
@@ -14973,7 +15043,7 @@ mod tests {
     async fn test_find_cached_ranges_no_metadata() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/nonexistent-object";
@@ -14996,7 +15066,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -15042,7 +15112,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -15092,7 +15162,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -15149,7 +15219,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -15195,7 +15265,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -15241,7 +15311,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -15297,7 +15367,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -15358,7 +15428,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -15423,7 +15493,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -15477,7 +15547,7 @@ mod tests {
     async fn test_find_cached_ranges_invalid_range() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -15493,7 +15563,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -15542,7 +15612,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -15623,7 +15693,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -15670,7 +15740,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -15735,7 +15805,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -15839,7 +15909,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -15925,7 +15995,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -15981,7 +16051,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -16039,7 +16109,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 100, false, 1_048_576); // Low threshold to force compression
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576); // Low threshold to force compression
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object.txt"; // .txt extension to enable compression
@@ -16104,7 +16174,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), false, 1024, false, 1_048_576); // Compression disabled
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), false, false, 1_048_576); // Compression disabled
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -16161,7 +16231,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         // Create a range spec pointing to a non-existent file
@@ -16193,7 +16263,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -16251,7 +16321,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -16306,7 +16376,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -16364,7 +16434,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 100, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let object_metadata = ObjectMetadata {
@@ -16427,7 +16497,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -16483,7 +16553,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -16541,7 +16611,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/test-object";
@@ -16603,7 +16673,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         // Manually create a range file with wrong size
@@ -16650,7 +16720,6 @@ mod tests {
         let cache_manager = Arc::new(Mutex::new(DiskCacheManager::new(
             temp_dir.path().to_path_buf(),
             true,
-            1024,
             false,
             1_048_576,
         )));
@@ -16726,162 +16795,6 @@ mod tests {
     // Tests for Full Object as Range Handling (Task 7)
     // ============================================================================
 
-    // Property-based tests using quickcheck
-    use quickcheck::TestResult;
-    use quickcheck_macros::quickcheck;
-
-    /// **Feature: journal-based-metadata-updates, Property 10: Single-Instance Direct Write Optimization**
-    /// *For any* cache-hit operation when shared_storage mode is disabled, the system may use
-    /// direct metadata writes for performance (bypassing the journal).
-    /// When shared_storage mode is enabled, the system shall use journal-based updates.
-    /// **Validates: Requirements 5.4, 5.5**
-    #[quickcheck]
-    fn prop_mode_dependent_ttl_refresh_behavior(
-        range_start: u64,
-        range_end_offset: u16,
-        ttl_secs: u16,
-        use_shared_storage: bool,
-    ) -> TestResult {
-        // Filter invalid inputs
-        if ttl_secs == 0 || range_end_offset == 0 {
-            return TestResult::discard();
-        }
-
-        let range_end = range_start.saturating_add(range_end_offset as u64);
-        let cache_key = "test-bucket/test-object";
-
-        let rt = tokio::runtime::Runtime::new().unwrap();
-
-        rt.block_on(async {
-            let temp_dir = tempfile::TempDir::new().unwrap();
-
-            // Create cache manager
-            let mut cache_manager = DiskCacheManager::new(
-                temp_dir.path().to_path_buf(),
-                true,  // compression_enabled
-                1024,  // compression_threshold
-                false, // write_cache_enabled
-                1_048_576, // compression_batch_size (default 1 MiB)
-            );
-
-            if use_shared_storage {
-                // Set up CacheHitUpdateBuffer for shared storage mode
-                let buffer = std::sync::Arc::new(
-                    crate::cache_hit_update_buffer::CacheHitUpdateBuffer::with_config(
-                        temp_dir.path().to_path_buf(),
-                        "test-instance".to_string(),
-                        Duration::from_secs(60), // Long interval to prevent auto-flush
-                        10000,
-                    )
-                );
-                cache_manager.set_cache_hit_update_buffer(buffer.clone());
-
-                // Property 1: In shared storage mode, cache_hit_update_buffer should be set
-                if cache_manager.get_cache_hit_update_buffer().is_none() {
-                    return TestResult::error("CacheHitUpdateBuffer should be set in shared storage mode");
-                }
-
-                // Call refresh_object_ttl
-                let result = cache_manager.refresh_object_ttl(
-                    cache_key,
-                    Duration::from_secs(ttl_secs as u64),
-                ).await;
-
-                // Should succeed (buffered in RAM)
-                if result.is_err() {
-                    return TestResult::error(format!(
-                        "refresh_object_ttl failed in shared storage mode: {:?}",
-                        result.err()
-                    ));
-                }
-
-                // Property 2: Entry should be buffered (not written directly to metadata)
-                let buffer_len = buffer.buffer_len().await;
-                if buffer_len != 1 {
-                    return TestResult::error(format!(
-                        "Expected 1 entry in buffer, got {}",
-                        buffer_len
-                    ));
-                }
-
-                // Property 3: No metadata file should be created (journal routing)
-                let metadata_path = cache_manager.get_new_metadata_file_path(cache_key);
-                if metadata_path.exists() {
-                    return TestResult::error("Metadata file should not be created in shared storage mode (journal routing)");
-                }
-            } else {
-                // Property 4: In single instance mode, cache_hit_update_buffer should be None
-                if cache_manager.get_cache_hit_update_buffer().is_some() {
-                    return TestResult::error("CacheHitUpdateBuffer should not be set in single instance mode");
-                }
-
-                // Create metadata file first (required for direct TTL refresh)
-                let metadata_path = cache_manager.get_new_metadata_file_path(cache_key);
-                if let Some(parent) = metadata_path.parent() {
-                    tokio::fs::create_dir_all(parent).await.unwrap();
-                }
-
-                // Create initial metadata with the range
-                let now = SystemTime::now();
-                let range_spec = crate::cache_types::RangeSpec {
-                    start: range_start,
-                    end: range_end,
-                    file_path: "test_range.bin".to_string(),
-                    compression_algorithm: CompressionAlgorithm::Lz4,
-                    compressed_size: range_end - range_start + 1,
-                    uncompressed_size: range_end - range_start + 1,
-                    created_at: now,
-                    last_accessed: now,
-                    access_count: 1,
-                    staged: None, unservable: false, file_identity: None,
-                };
-
-                let metadata = crate::cache_types::NewCacheMetadata {
-                    cache_key: cache_key.to_string(),
-                    object_metadata: crate::cache_types::ObjectMetadata::default(),
-                    ranges: vec![range_spec],
-                    created_at: now,
-                    expires_at: now + Duration::from_secs(3600),
-                    compression_info: crate::cache_types::CompressionInfo::default(),
-                    ..Default::default()
-                };
-
-                let json = serde_json::to_string_pretty(&metadata).unwrap();
-                tokio::fs::write(&metadata_path, json).await.unwrap();
-
-                // Call refresh_object_ttl
-                let result = cache_manager.refresh_object_ttl(
-                    cache_key,
-                    Duration::from_secs(ttl_secs as u64),
-                ).await;
-
-                // Should succeed (direct write)
-                if result.is_err() {
-                    return TestResult::error(format!(
-                        "refresh_object_ttl failed in single instance mode: {:?}",
-                        result.err()
-                    ));
-                }
-
-                // Property 5: Metadata file should be updated directly
-                if !metadata_path.exists() {
-                    return TestResult::error("Metadata file should exist after direct TTL refresh");
-                }
-
-                // Property 6: No journal file should be created
-                let journal_path = temp_dir.path()
-                    .join("metadata")
-                    .join("_journals")
-                    .join("test-instance.journal");
-                if journal_path.exists() {
-                    return TestResult::error("Journal file should not be created in single instance mode");
-                }
-            }
-
-            TestResult::passed()
-        })
-    }
-
     // ============================================================================
     // Tests for batch_delete_ranges (parallel file deletes) — Task 3.2
     // Requirements: 2.1, 2.4
@@ -16894,7 +16807,7 @@ mod tests {
         use crate::cache_types::CompressionInfo;
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/batch-delete-object";
@@ -17042,7 +16955,7 @@ mod tests {
         use crate::cache_types::CompressionInfo;
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/batch-delete-missing";
@@ -17220,7 +17133,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         // Plant a single-range object with its `.bin` on disk and a matching `.meta`.
@@ -17398,7 +17311,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         // Write random/corrupt bytes that are not valid LZ4
@@ -17457,7 +17370,7 @@ mod tests {
     async fn test_check_legacy_range_rejects_unsafe_path_without_reading() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
         let doc = b"<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code></Error>";
         tokio::fs::write(temp_dir.path().join("outside.bin"), doc)
@@ -17490,7 +17403,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
         let file_path = "test-bucket/legacy-corrupt_0-1023.bin";
         let range_file_path = temp_dir.path().join("ranges").join(file_path);
@@ -17600,7 +17513,7 @@ mod tests {
         let new_store =
             crate::compression::CompressionHandler::encode_store_mode_frame(b"new store tail")
                 .unwrap();
-        let mut h = crate::compression::CompressionHandler::new(0, true);
+        let mut h = crate::compression::CompressionHandler::new(true);
         let new_compressed = h
             .compress_with_algorithm(&compressible[..100_000], CompressionAlgorithm::Lz4)
             .unwrap()
@@ -17623,7 +17536,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cases: [(&str, &Vec<u8>, &Vec<u8>); 4] = [
@@ -17690,7 +17603,7 @@ mod tests {
     async fn incremental_range_writer_frames_declare_64_kib_blocks() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         for compression_enabled in [true, false] {
@@ -17720,7 +17633,7 @@ mod tests {
         use futures::StreamExt;
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
         let file_path = "test-bucket/counted-corrupt-object_0-1023.bin";
         let range_file_path = temp_dir.path().join("ranges").join(file_path);
@@ -17908,13 +17821,8 @@ mod tests {
         for form in ["truncate", "flip", "checksum"] {
             for shape in ["buffered", "streamed"] {
                 let temp_dir = TempDir::new().unwrap();
-                let mut dcm = DiskCacheManager::new(
-                    temp_dir.path().to_path_buf(),
-                    true,
-                    1024,
-                    false,
-                    1_048_576,
-                );
+                let mut dcm =
+                    DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
                 dcm.initialize().await.unwrap();
                 dcm.set_range_heal_limiter_for_test(Arc::new(RangeHealLimiter::new(
                     64,
@@ -17976,8 +17884,7 @@ mod tests {
         temp_dir: &TempDir,
         limit: u32,
     ) -> (DiskCacheManager, Arc<RangeHealLimiter>) {
-        let mut dcm =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+        let mut dcm = DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         dcm.initialize().await.unwrap();
         let limiter = Arc::new(RangeHealLimiter::new(
             limit,
@@ -18399,8 +18306,7 @@ mod tests {
     #[tokio::test]
     async fn a_heal_drops_the_healed_range_from_this_proxys_ram_metadata() {
         let temp_dir = TempDir::new().unwrap();
-        let cm =
-            crate::cache::CacheManager::new_with_defaults(temp_dir.path().to_path_buf(), false, 0);
+        let cm = crate::cache::CacheManager::new_with_defaults(temp_dir.path().to_path_buf());
         let mut reader = cm.create_configured_disk_cache_manager();
         reader.initialize().await.unwrap();
         let limiter = Arc::new(RangeHealLimiter::new(
@@ -18424,7 +18330,7 @@ mod tests {
             before.as_ref().is_some_and(lists)
                 && cm
                     .get_metadata_cache()
-                    .peek(cache_key)
+                    .get(cache_key)
                     .await
                     .is_some_and(|m| lists(&m)),
             "fixture precondition: this proxy's RAM metadata must list the range before the heal"
@@ -18456,7 +18362,7 @@ mod tests {
                 .iter()
                 .map(|r| (r.start, r.end))
                 .collect::<Vec<_>>()),
-            cm.get_metadata_cache().peek(cache_key).await.is_some()
+            cm.get_metadata_cache().get(cache_key).await.is_some()
         );
     }
 
@@ -18645,11 +18551,11 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         // Compress 0 bytes with LZ4 to get a valid empty compressed file
-        let mut compression_handler = CompressionHandler::new(0, true);
+        let mut compression_handler = CompressionHandler::new(true);
         let compression_result = compression_handler
             .compress_with_algorithm(&[], CompressionAlgorithm::Lz4)
             .unwrap();
@@ -18712,7 +18618,7 @@ mod tests {
     async fn test_stream_range_data_missing_file_error() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         // Create a RangeSpec pointing to a non-existent file
@@ -18791,8 +18697,7 @@ mod tests {
     async fn streaming_range_batch_write_enospc_is_counted_as_disk_full() {
         let temp_dir = TempDir::new().unwrap();
         // Batch size 1024: one 1024-byte chunk triggers `flush_batch` inside `write_range_chunk`.
-        let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1024);
+        let cache_manager = DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1024);
         cache_manager.initialize().await.unwrap();
 
         let mut writer = cache_manager
@@ -18826,7 +18731,7 @@ mod tests {
     async fn test_incremental_write_abort_cleanup() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/abort-test-object";
@@ -18893,7 +18798,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/size-mismatch-object";
@@ -18973,7 +18878,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.set_partial_range_commit_ratio(0.5);
         cache_manager.initialize().await.unwrap();
 
@@ -19041,7 +18946,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.set_partial_range_commit_ratio(0.5);
         cache_manager.initialize().await.unwrap();
 
@@ -19095,7 +19000,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         // Default ratio is 1.0 (exact-only); do NOT call set_partial_range_commit_ratio.
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/exact-only-object";
@@ -19129,7 +19034,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/single-byte-object";
@@ -19200,7 +19105,7 @@ mod tests {
     async fn test_incremental_write_concurrent_unique_tmp_paths() {
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/concurrent-object";
@@ -19279,7 +19184,7 @@ mod tests {
         // Small batch_size so the test is fast but still exercises the threshold.
         let batch_size = 8192usize;
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, batch_size);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, batch_size);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/below-batch-object";
@@ -19336,7 +19241,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let batch_size = 4096usize;
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, batch_size);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, batch_size);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/at-batch-object";
@@ -19390,7 +19295,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let batch_size = 4096usize;
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, batch_size);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, batch_size);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/residual-batch-object";
@@ -19505,7 +19410,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let batch_size = 4096usize;
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, batch_size);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, batch_size);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/no-compression-object";
@@ -19543,7 +19448,7 @@ mod tests {
         // The `.tmp` file's bytes must be a valid, decodable LZ4 frame (store
         // mode) rather than raw passthrough bytes.
         let on_disk = std::fs::read(&writer.tmp_path).unwrap();
-        let handler = crate::compression::CompressionHandler::new(10, true);
+        let handler = crate::compression::CompressionHandler::new(true);
         let decoded = handler
             .decompress_data(&on_disk)
             .expect("store-mode frame on disk must decode via the standard LZ4 frame decoder");
@@ -19576,7 +19481,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/producer-audit-store-range";
@@ -19631,7 +19536,7 @@ mod tests {
         );
 
         // And the bytes must be a valid, decodable LZ4 frame — never raw passthrough.
-        let handler = crate::compression::CompressionHandler::new(10, true);
+        let handler = crate::compression::CompressionHandler::new(true);
         let decoded = handler
             .decompress_data(&on_disk)
             .expect(".bin bytes from prepare_range_store must decode as a standard LZ4 frame");
@@ -19648,7 +19553,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let batch_size = 4096usize;
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, batch_size);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, batch_size);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/producer-audit-incremental-range";
@@ -19695,7 +19600,7 @@ mod tests {
         expected.extend_from_slice(&chunk1);
         expected.extend_from_slice(&chunk2);
         expected.extend_from_slice(&chunk3);
-        let handler = crate::compression::CompressionHandler::new(10, true);
+        let handler = crate::compression::CompressionHandler::new(true);
         let decoded = handler
             .decompress_data(&on_disk)
             .expect("concatenated LZ4 frames from finalize_incremental_range must decode");
@@ -19717,7 +19622,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let batch_size = 2048usize;
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, batch_size);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, batch_size);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/producer-audit-part";
@@ -19766,7 +19671,7 @@ mod tests {
         let mut expected = Vec::new();
         expected.extend_from_slice(&chunk1);
         expected.extend_from_slice(&chunk2);
-        let handler = crate::compression::CompressionHandler::new(10, true);
+        let handler = crate::compression::CompressionHandler::new(true);
         let decoded = handler
             .decompress_data(&on_disk)
             .expect("part .bin bytes from finalize_incremental_part must decode as LZ4 frame(s)");
@@ -19782,7 +19687,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let batch_size = 8192usize;
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, batch_size);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, batch_size);
         cache_manager.initialize().await.unwrap();
 
         let cache_key = "test-bucket/abort-partial-batch-object";
@@ -19832,7 +19737,7 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
 
         // Create a sentinel file outside ranges/ to prove it won't be read
@@ -19910,7 +19815,7 @@ mod tests {
         std::fs::write(&meta_file, &junk).unwrap();
 
         // Create a DiskCacheManager with default semaphore
-        let dcm = DiskCacheManager::new(cache_dir.clone(), true, 1024, true, 1_048_576);
+        let dcm = DiskCacheManager::new(cache_dir.clone(), true, true, 1_048_576);
 
         // Start a counter that ticks every 10ms
         let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -19967,7 +19872,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut dcm = DiskCacheManager::new(cache_dir.clone(), true, 1024, true, 1_048_576);
+        let mut dcm = DiskCacheManager::new(cache_dir.clone(), true, true, 1_048_576);
         dcm.set_metadata_config(4 * 1024 * 1024, 32);
 
         // Write the metadata using the standard path layout
@@ -20037,7 +19942,7 @@ mod whole_object_mechanism_tests {
     const RANGE_BYTES: usize = 512;
 
     fn manager(dir: &std::path::Path) -> DiskCacheManager {
-        DiskCacheManager::new(dir.to_path_buf(), true, 1024, false, 1_048_576)
+        DiskCacheManager::new(dir.to_path_buf(), true, false, 1_048_576)
     }
 
     /// Seed one object with `count` ranges, each `RANGE_BYTES` long, and write its `.meta`.
@@ -20346,7 +20251,7 @@ mod range_temp_name_tests {
     #[tokio::test]
     async fn a_streamed_fill_stages_under_an_instance_scoped_name() {
         let temp_dir = TempDir::new().unwrap();
-        let dc = DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+        let dc = DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         dc.initialize().await.unwrap();
         let writer = dc
             .begin_incremental_range_write("scn2-bucket/streamed", 0, 1023, true)
@@ -20380,8 +20285,7 @@ mod range_temp_name_tests {
     #[tokio::test]
     async fn a_range_write_stages_under_the_instance_scoped_name_and_never_the_old_one() {
         let temp_dir = TempDir::new().unwrap();
-        let mut dc =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+        let mut dc = DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         dc.initialize().await.unwrap();
 
         // Old name occupied by a directory: a writer still using `{final}.bin.tmp` cannot write.
@@ -20432,68 +20336,32 @@ mod range_temp_name_tests {
         assert!(shared_b.is_dir(), "the shared-name entry is untouched");
     }
 }
-/// The signed-range fill's store as production runs it (moved from
-/// `tests/signed_range_store_slot_contention_test.rs`, which pinned the removed
-/// `store_range_skip_on_slot_contention`): `store_range_shared_witnessed` with
-/// `SlotWait::TryOnce` tries the key's slot lock once, skips the fill on contention without
-/// holding the `DiskCacheManager` `RwLock` across the attempt, and caches once the slot is free.
+/// A buffered range store drops its bytes after its prepare: paused where it would take the
+/// key's slot lock to publish, it holds no share of the buffer it was handed.
 #[cfg(test)]
-mod signed_range_try_once_tests {
+mod buffered_store_drop_tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    use std::time::Instant;
-
-    const KEY: &str = "test-bucket/case54/signed-range.bin";
-    const LEN: u64 = 4096;
-    const BOUND: Duration = Duration::from_millis(1500);
-
-    fn bin_count(cache_dir: &Path) -> usize {
-        fn walk(dir: &Path, n: &mut usize) {
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for e in entries.flatten() {
-                    let p = e.path();
-                    if p.is_dir() {
-                        walk(&p, n);
-                    } else if p.extension().and_then(|x| x.to_str()) == Some("bin") {
-                        *n += 1;
-                    }
-                }
-            }
+    const KEY: &str = "test-bucket/case54/buffered-drop.bin";
+    const LEN: usize = 4096;
+    /// A buffer that records when it is freed.
+    struct Owned {
+        bytes: Vec<u8>,
+        freed: Arc<AtomicBool>,
+    }
+    impl AsRef<[u8]> for Owned {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
         }
-        let mut n = 0;
-        walk(&cache_dir.join("ranges"), &mut n);
-        n
     }
-
-    async fn store(
-        dcm: &tokio::sync::RwLock<DiskCacheManager>,
-        witness: crate::cache::FillWitness,
-    ) {
-        DiskCacheManager::store_range_shared_witnessed(
-            dcm,
-            KEY,
-            0,
-            LEN - 1,
-            &vec![0x33; LEN as usize],
-            crate::cache_types::ObjectMetadata {
-                etag: "\"33333333333333333333333333333333\"".to_string(),
-                content_length: LEN,
-                last_modified: "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
-                upload_state: crate::cache_types::UploadState::Complete,
-                cumulative_size: LEN,
-                ..Default::default()
-            },
-            Duration::from_secs(3600),
-            false,
-            witness,
-            SlotWait::TryOnce,
-        )
-        .await
-        .expect("store");
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            self.freed.store(true, Ordering::SeqCst);
+        }
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_contended_signed_range_fill_is_skipped_without_stalling_the_rwlock() {
+    async fn a_store_waiting_to_publish_holds_none_of_its_bytes() {
         let temp = tempfile::TempDir::new().unwrap();
         let cache_dir = temp.path();
         for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
@@ -20501,48 +20369,60 @@ mod signed_range_try_once_tests {
         }
         let manager = Arc::new(crate::cache::CacheManager::new_with_defaults(
             cache_dir.to_path_buf(),
-            false,
-            0,
         ));
         let dcm = Arc::new(tokio::sync::RwLock::new(
             manager.create_configured_disk_cache_manager(),
         ));
         let witness = manager.capture_fill_witness(KEY).await;
-        let slot = crate::metadata_lock_manager::try_acquire_slot_lock(cache_dir, KEY)
-            .expect("fixture: take the key's slot lock");
+        let freed = Arc::new(AtomicBool::new(false));
+        let data = bytes::Bytes::from_owner(Owned {
+            bytes: vec![0x55; LEN],
+            freed: Arc::clone(&freed),
+        });
+        let pause = range_rename_pause::arm_before_publish(KEY);
         let task_dcm = Arc::clone(&dcm);
-        let task = tokio::spawn(async move { store(&task_dcm, witness).await });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let started = Instant::now();
-        let read = tokio::time::timeout(BOUND, dcm.read()).await;
-        let waited = started.elapsed();
-        assert!(
-            read.is_ok(),
-            "STALL: an unrelated disk_cache.read() waited over {:?} while the signed-range \
-             store waited on the slot lock",
-            BOUND
-        );
-        drop(read);
-        tokio::time::timeout(BOUND, task)
+        let task = tokio::spawn(async move {
+            DiskCacheManager::store_range_shared_witnessed(
+                &task_dcm,
+                KEY,
+                0,
+                LEN as u64 - 1,
+                data,
+                crate::cache_types::ObjectMetadata {
+                    etag: "\"55555555555555555555555555555555\"".to_string(),
+                    content_length: LEN as u64,
+                    last_modified: "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
+                    upload_state: crate::cache_types::UploadState::Complete,
+                    cumulative_size: LEN as u64,
+                    ..Default::default()
+                },
+                Duration::from_secs(3600),
+                false,
+                witness,
+            )
             .await
-            .expect("the contended store must return within the bound")
-            .expect("join");
-        assert!(waited < BOUND, "read waited {:?}", waited);
-        assert_eq!(
-            bin_count(cache_dir),
-            0,
-            "a contended fill is skipped, not published"
+        });
+        tokio::time::timeout(Duration::from_secs(10), pause.reached.notified())
+            .await
+            .expect("fixture: the store reached its publish");
+        let held_while_waiting = !freed.load(Ordering::SeqCst);
+        pause.resume.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the store finishes once resumed")
+            .expect("join")
+            .expect("store");
+        assert!(
+            !held_while_waiting,
+            "THE STORE STILL HELD ITS {LEN} BYTES AFTER ITS PREPARE, WAITING TO TAKE THE SLOT \
+             LOCK AND PUBLISH"
         );
-        drop(slot);
-        store(&dcm, manager.capture_fill_witness(KEY).await).await;
-        assert_eq!(
-            bin_count(cache_dir),
-            1,
-            "an uncontended fill publishes its .bin"
+        assert!(
+            freed.load(Ordering::SeqCst),
+            "the buffer is freed once the store ends"
         );
     }
 }
-
 #[cfg(test)]
 mod streamed_fstat_failure_tests {
     use super::*;
@@ -20564,8 +20444,7 @@ mod streamed_fstat_failure_tests {
     #[tokio::test]
     async fn a_streamed_read_whose_fstat_fails_is_a_miss_and_not_healed() {
         let temp_dir = TempDir::new().unwrap();
-        let dcm =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+        let dcm = DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         dcm.initialize().await.unwrap();
         let data = vec![0x5au8; 4096];
         let file_path = "test-bucket/case31-fstat_0-4095.bin";
@@ -20624,7 +20503,7 @@ mod identity_less_fill_publish_tests {
 
     fn hybrid_disk_cache(dir: &std::path::Path) -> DiskCacheManager {
         std::fs::create_dir_all(dir.join("metadata").join("_journals")).unwrap();
-        let mut dc = DiskCacheManager::new(dir.to_path_buf(), true, 1024, false, 1_048_576);
+        let mut dc = DiskCacheManager::new(dir.to_path_buf(), true, false, 1_048_576);
         let writer = crate::hybrid_metadata_writer::HybridMetadataWriter::new(Arc::new(
             crate::journal_manager::JournalManager::new(
                 dir.to_path_buf(),
@@ -20857,7 +20736,7 @@ mod invalidate_retention_servability_tests {
     async fn invalidate_all_ranges_leaves_a_failed_unlink_extent_neither_servable_nor_fresh() {
         let temp_dir = TempDir::new().unwrap();
         let mut cache_manager =
-            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
         cache_manager.initialize().await.unwrap();
         let cache_key = "test-bucket/retention-servability";
         let object_metadata = ObjectMetadata {

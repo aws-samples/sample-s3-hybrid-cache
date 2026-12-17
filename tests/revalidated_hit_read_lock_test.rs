@@ -8,6 +8,7 @@
 //! every journal file. The `.meta` write is ordered by the key's metadata slot lock, the same
 //! lock that orders it against peer processes, so the hit needs only the read lock.
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::collections::HashMap;

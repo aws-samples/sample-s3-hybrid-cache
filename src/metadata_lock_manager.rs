@@ -27,13 +27,11 @@
 //! before the partition, discarding B's publish. A believed throughout that it held the lock,
 //! nothing refused its rename, and neither side logs an error.
 //!
-//! Every `.meta` writer publishes by temp-and-rename, under the slot lock: the same
-//! `DiskCacheManager::{update_range_access_direct, refresh_object_ttl_direct,
-//! remove_invalidated_range}` rewrote `{key}.meta` in place with `std::fs::write` until they
-//! moved to `disk_cache::write_atomic` (and `write_atomic_blocking`, for the two that must not
-//! yield while they hold their non-blocking lock). The in-place form truncates before it writes, so a
-//! reader in that window, or a write that fails partway, saw a zero-length `.meta` where a
-//! rename shows the previous document or the new one whole. The clobber above applies to
+//! Every `.meta` writer publishes by temp-and-rename, under the slot lock: through
+//! `disk_cache::write_atomic`, or the consolidator's own temp write and rename in
+//! `write_metadata_to_disk`. An in-place `std::fs::write` truncates before it writes, so a
+//! reader in that window, or a write that fails partway, would see a zero-length `.meta` where
+//! a rename shows the previous document or the new one whole. The clobber above applies to
 //! both shapes. The read path still absorbs an empty or size-changing document:
 //! `disk_cache::read_and_parse_metadata_blocking` classifies it `TransientMiss`, which is an
 //! ordinary miss.
@@ -63,8 +61,17 @@
 //!   acquisition — `acquire_slot_lock_within_budget`, which polls `try_lock` with an async
 //!   sleep between attempts. On expiry the caller gives up having touched nothing.
 //! - **A retry count**, `cache.shared_storage.lock_max_retries`, bounds the *retrying*
-//!   acquisition — `MetadataLockManager::acquire_lock`, which reattempts a non-blocking
-//!   acquisition with backoff.
+//!   acquisition — `MetadataLockManager::acquire_lock` and `run_locked_blocking`, which
+//!   reattempt a non-blocking acquisition on a backoff schedule. The schedule's intervals also
+//!   bound how long it waits; the wait budget plays no part.
+//!
+//! Both attempt the `flock` only while they hold their turn in this process's queue for the
+//! slot file, so at most one task per slot in a process polls it. A budgeted acquisition waits
+//! for its turn within its budget and keeps it while it polls (see
+//! [`acquire_slot_lock_within`]); a retrying one waits for it within its schedule and passes it
+//! on after each refused attempt (see [`RetrySchedule`]). Single attempts (`try_acquire_slot_lock`,
+//! `MetadataLockManager::try_acquire_lock`, its off-worker form and `try_run_locked_blocking`)
+//! do not queue, because they never wait.
 //!
 //! Neither is a lock expiry. Giving up after waiting is not a statement about the holder;
 //! taking the lock after waiting would be, and that is what the retired `locks/{key}.lock`
@@ -150,11 +157,13 @@ static SLOT_ACQUISITIONS_SUCCESSFUL: AtomicU64 = AtomicU64::new(0);
 /// this counter is always greater than or equal to that one.
 static SLOT_ACQUISITIONS_FAILED: AtomicU64 = AtomicU64::new(0);
 
-/// Callers that exhausted `lock_max_retries` and gave up, process-wide since start.
+/// Retrying callers whose schedule ended without the lock, process-wide since start: their
+/// `lock_max_retries + 1` attempts were refused, or the schedule's last window passed while
+/// they still waited for their turn in this process's queue for the slot.
 ///
-/// This is the retry-exhaustion event, and it is **not** a timeout: the protocol has no
-/// timeout and never infers liveness from elapsed time, so what bounds a caller's wait
-/// is the retry count. See `MetadataLockManager::acquire_lock`.
+/// This is the retry-exhaustion event, and it is **not** a timeout: the protocol never infers
+/// liveness from elapsed time, and giving up takes nothing from the holder. See
+/// [`RetrySchedule`].
 static SLOT_RETRY_EXHAUSTED: AtomicU64 = AtomicU64::new(0);
 
 /// Test seam: make the next `n` `run_locked_blocking` calls for a key return the
@@ -437,9 +446,15 @@ fn open_slot_file(lock_file_path: &Path, cache_key: &str) -> Result<File> {
 /// Acquire sequentially, never nested. `nested_meta_lock_acquisition_is_refused` asserts the
 /// refusal so a nested acquisition fails loudly instead of hanging.
 pub fn try_acquire_slot_lock(cache_dir: &Path, cache_key: &str) -> Result<MetadataLock> {
+    #[cfg(test)]
+    let _counted = slow_acquire_seam::count(cache_key);
+    #[cfg(test)]
+    slow_acquire_seam::delay(cache_key);
     let lock_file_path = slot_lock_path(cache_dir, cache_key);
     let lock_file = open_slot_file(&lock_file_path, cache_key)?;
 
+    #[cfg(test)]
+    flock_attempt_seam::record(&lock_file_path, cache_key);
     match fs4::FileExt::try_lock(&lock_file) {
         Ok(()) => {
             SLOT_ACQUISITIONS_SUCCESSFUL.fetch_add(1, Ordering::Relaxed);
@@ -552,6 +567,8 @@ const SLOT_POLL_RETRY_MAX: Duration = Duration::from_millis(50);
 fn try_slot_lock_uncounted(cache_dir: &Path, cache_key: &str) -> Result<Option<MetadataLock>> {
     let lock_file_path = slot_lock_path(cache_dir, cache_key);
     let lock_file = open_slot_file(&lock_file_path, cache_key)?;
+    #[cfg(test)]
+    flock_attempt_seam::record(&lock_file_path, cache_key);
     match fs4::FileExt::try_lock(&lock_file) {
         Ok(()) => {
             SLOT_ACQUISITIONS_SUCCESSFUL.fetch_add(1, Ordering::Relaxed);
@@ -576,6 +593,375 @@ fn try_slot_lock_uncounted(cache_dir: &Path, cache_key: &str) -> Result<Option<M
     }
 }
 
+/// Test seam: a [`try_acquire_slot_lock`] that sleeps synchronously before its `open`, for keys
+/// under a prefix a test sets, standing in for a slow shared-storage round trip. It exists only
+/// in the library's own test build; outside `cfg(test)` there is no call and no code.
+#[cfg(test)]
+pub(crate) mod slow_acquire_seam {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    static SLOW: Mutex<Option<(String, Duration)>> = Mutex::new(None);
+    /// Held by each [`Guard`], so tests that set the seam run one at a time when a test binary
+    /// runs them as threads of one process.
+    static SERIAL: Mutex<()> = Mutex::new(());
+    /// Acquire attempts the seam delayed.
+    pub(crate) static DELAYED: AtomicU64 = AtomicU64::new(0);
+    static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+    /// Most calls [`count`] saw in flight at once since the last [`set`].
+    pub(crate) static PEAK: AtomicU64 = AtomicU64::new(0);
+    /// Calls [`count`] counted since the last [`set`].
+    pub(crate) static COUNTED: AtomicU64 = AtomicU64::new(0);
+
+    /// Delay acquires of keys starting with `prefix` by `delay` until the guard drops, and
+    /// count calls on subjects containing it. Resets [`PEAK`] and [`COUNTED`]. Waits for any
+    /// other test's guard to drop first.
+    pub(crate) fn set(prefix: &str, delay: Duration) -> Guard {
+        let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        *SLOW.lock().unwrap_or_else(|e| e.into_inner()) = Some((prefix.to_string(), delay));
+        PEAK.store(0, Ordering::Relaxed);
+        COUNTED.store(0, Ordering::Relaxed);
+        Guard { _serial: serial }
+    }
+
+    /// One cache-volume call in flight, counted by [`count`] until it drops.
+    pub(crate) struct InFlight;
+    impl Drop for InFlight {
+        fn drop(&mut self) {
+            IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Count a cache-volume call on `subject` (a cache key or a path) while the returned guard
+    /// lives, when `subject` contains the prefix a test set: the call sites are the slot-lock
+    /// acquire and release and the consolidator's `exists()` probes, inside the blocking call.
+    pub(crate) fn count(subject: &str) -> Option<InFlight> {
+        let on = SLOW
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(prefix, _)| subject.contains(prefix.as_str()));
+        if !on {
+            return None;
+        }
+        COUNTED.fetch_add(1, Ordering::Relaxed);
+        let now = IN_FLIGHT.fetch_add(1, Ordering::Relaxed) + 1;
+        PEAK.fetch_max(now, Ordering::Relaxed);
+        Some(InFlight)
+    }
+
+    pub(crate) struct Guard {
+        _serial: std::sync::MutexGuard<'static, ()>,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            *SLOW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    pub(super) fn delay(cache_key: &str) {
+        let delay = SLOW
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|(prefix, _)| cache_key.starts_with(prefix.as_str()))
+            .map(|(_, d)| *d);
+        if let Some(d) = delay {
+            DELAYED.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(d);
+        }
+    }
+}
+
+/// This process's queues in front of the slot files, keyed by the path [`slot_lock_path`]
+/// returns: one entry for each slot file that a task in this process holds or waits for through
+/// a queued acquisition.
+///
+/// The key is the slot file, not the cache key, so two keys that share a slot share one queue as
+/// they share one `flock`. `Path` equality compares components, so `a//b` and `a/./b` name one
+/// entry. A cache directory reached through two symlinks would get two queues for one file,
+/// which costs a second poller and no exclusion, because the `flock` still decides.
+///
+/// An entry exists only while a task holds or waits for its turn: [`SlotQueueTicket`] counts
+/// those tasks and removes the entry when the count reaches zero. So the map holds at most one
+/// entry for each slot being acquired at that moment, however many cache keys the volume holds.
+static SLOT_QUEUES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, SlotQueueEntry>>,
+> = std::sync::OnceLock::new();
+
+fn slot_queues() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, SlotQueueEntry>> {
+    SLOT_QUEUES.get_or_init(Default::default)
+}
+
+struct SlotQueueEntry {
+    /// The turn. `tokio::sync::Mutex` grants it in the order tasks asked for it.
+    turn: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// Tasks holding or waiting for `turn`.
+    users: usize,
+}
+
+/// One task's membership of a slot's queue, from before it waits until after it has passed its
+/// turn on. Joining and leaving hold the map's `std::sync::Mutex` for one lookup and never across
+/// an `.await`.
+struct SlotQueueTicket {
+    slot: PathBuf,
+}
+
+impl SlotQueueTicket {
+    fn join(slot: PathBuf) -> (Self, std::sync::Arc<tokio::sync::Mutex<()>>) {
+        let mut queues = slot_queues().lock().unwrap_or_else(|p| p.into_inner());
+        let entry = queues
+            .entry(slot.clone())
+            .or_insert_with(|| SlotQueueEntry {
+                turn: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+                users: 0,
+            });
+        entry.users += 1;
+        let turn = std::sync::Arc::clone(&entry.turn);
+        drop(queues);
+        (Self { slot }, turn)
+    }
+}
+
+impl Drop for SlotQueueTicket {
+    fn drop(&mut self) {
+        let mut queues = slot_queues().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = queues.get_mut(&self.slot) {
+            entry.users = entry.users.saturating_sub(1);
+            if entry.users == 0 {
+                queues.remove(&self.slot);
+            }
+        }
+    }
+}
+
+/// A task's turn at one slot file in this process. While it lives, no other queued acquisition
+/// in this process polls that slot's `flock`. A granted [`MetadataLock`] carries it and drops it
+/// after the `flock` is released and the descriptor closed.
+///
+/// The fields drop in declaration order: the turn passes to the next waiter, then the ticket
+/// leaves the map, so the entry stays while that waiter needs it.
+struct SlotTurn {
+    _turn: tokio::sync::OwnedMutexGuard<()>,
+    ticket: SlotQueueTicket,
+}
+
+impl std::fmt::Debug for SlotTurn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlotTurn")
+            .field("slot", &self.ticket.slot)
+            .finish()
+    }
+}
+
+/// Wait for this task's turn at `slot`, in arrival order. Unbounded here: every caller bounds it,
+/// a budgeted acquisition with its wait budget and a retrying one with its [`RetrySchedule`], and
+/// dropping the future leaves the queue without touching the `flock`.
+async fn wait_for_slot_turn(slot: PathBuf) -> SlotTurn {
+    let (ticket, turn) = SlotQueueTicket::join(slot);
+    let turn = turn.lock_owned().await;
+    SlotTurn {
+        _turn: turn,
+        ticket,
+    }
+}
+
+/// The turn at `slot` when no task in this process holds or waits for it. Never waits: when the
+/// turn is taken or queued for, the task leaves the queue at once and gets `None`.
+fn try_slot_turn(slot: PathBuf) -> Option<SlotTurn> {
+    let (ticket, turn) = SlotQueueTicket::join(slot);
+    let turn = turn.try_lock_owned().ok()?;
+    Some(SlotTurn {
+        _turn: turn,
+        ticket,
+    })
+}
+
+/// A retrying acquisition's place in the slot's queue, kept from one window of its schedule to the
+/// next so it keeps its place in arrival order.
+type PendingTurn = std::pin::Pin<Box<dyn std::future::Future<Output = SlotTurn> + Send>>;
+
+/// The wait of a retrying acquisition (`MetadataLockManager::acquire_lock` and
+/// `run_locked_blocking`) on the backoff schedule `lock_max_retries` sets, in the slot's queue
+/// with the budgeted acquisitions.
+///
+/// Attempt `k` has a window from `attempt_at[k]` to `attempt_at[k + 1]`. Attempt 0's opens at
+/// once, and each window lasts one backoff interval of `calculate_backoff` (100 ms doubling,
+/// capped at 5 s, with ±25% jitter drawn when the acquisition starts); the last attempt's window
+/// has no length. In each window the task makes at most one attempt, and only while it holds its
+/// turn:
+///
+/// - If no task in this process holds or waits for the turn when the window opens, the task takes
+///   it and attempts at once, when the backoff sleep without a queue ended.
+/// - Otherwise it waits in the queue and attempts when the turn reaches it, which means the task
+///   ahead has let the slot go (released its lock, or given up). A window that ends while the task
+///   is queued passes without an attempt, and the task keeps its place into the next one.
+///
+/// After a refused attempt the task passes its turn on at once and sleeps to the next window
+/// without it, so the turn is never held across a sleep, and a budgeted acquisition queued
+/// behind a retrying one polls while the retrying one backs off. When the last window passes
+/// while the task is queued, it leaves the queue (dropping its pending turn and ticket), makes no
+/// further attempt and gets `LockContention`; the caller counts retry exhaustion, as for a last
+/// attempt refused.
+///
+/// A window that is already open when the task reaches it is not waited for, and one that closed
+/// during the previous attempt is not skipped. So after an attempt that outlasts the windows it
+/// spans, the next attempts follow it at once until the schedule catches up: an attempt in window
+/// `k` starts by the later of that window's close and the previous attempt's end. The whole wait
+/// therefore ends by the sum of the `lock_max_retries` backoff intervals plus every attempt's own
+/// round trip, the bound of the backoff loop without a queue (3.0.8's). The intervals sum to 3.1 s
+/// nominal and at most 3.875 s at the default of 5, and 76.3 s nominal and at most about 95.4 s at
+/// the maximum of 20. The attempts number at most `lock_max_retries + 1`, as in that loop.
+struct RetrySchedule {
+    cache_key: String,
+    slot: PathBuf,
+    /// When each attempt's window opens; one entry per attempt.
+    attempt_at: Vec<tokio::time::Instant>,
+    /// The next window to open.
+    next: usize,
+    /// The task's pending turn while it waits in the queue across windows.
+    queued: Option<PendingTurn>,
+    /// Attempts made so far.
+    attempts: u32,
+    /// Why the last attempt failed, or why the schedule ended without one.
+    last_error: Option<ProxyError>,
+}
+
+impl RetrySchedule {
+    /// The turn for the next attempt, or `None` once the schedule has ended without one.
+    async fn next_turn(&mut self) -> Option<SlotTurn> {
+        while self.next < self.attempt_at.len() {
+            let window = self.next;
+            self.next += 1;
+            let opens = self.attempt_at[window];
+            let closes = self.attempt_at.get(window + 1).copied().unwrap_or(opens);
+            let mut pending = match self.queued.take() {
+                Some(pending) => pending,
+                None => {
+                    // No timer for a window already open: the first attempt of an uncontended
+                    // acquisition then needs no time driver, as before the schedule existed. The
+                    // validation scan drives this from a thread whose runtime may be blocked
+                    // (`block_on_from_scan`), where even a zero-length sleep never completes.
+                    if tokio::time::Instant::now() < opens {
+                        tokio::time::sleep_until(opens).await;
+                    }
+                    if let Some(turn) = try_slot_turn(self.slot.clone()) {
+                        self.attempts += 1;
+                        return Some(turn);
+                    }
+                    Box::pin(wait_for_slot_turn(self.slot.clone()))
+                }
+            };
+            // `timeout_at` polls the wait before it reads the clock, so a window with no length
+            // still takes a turn that has already reached this task.
+            match tokio::time::timeout_at(closes, &mut pending).await {
+                Ok(turn) => {
+                    self.attempts += 1;
+                    return Some(turn);
+                }
+                Err(_) => self.queued = Some(pending),
+            }
+        }
+        // The schedule has ended. Dropping the pending turn leaves the queue.
+        if self.queued.take().is_some() {
+            self.last_error = Some(ProxyError::LockContention(format!(
+                "Metadata slot lock: this process's turn at the slot did not come within the retry schedule: cache_key={}, path={:?}",
+                self.cache_key, self.slot
+            )));
+        }
+        None
+    }
+
+    /// Record a refused attempt. The caller drops the turn before it asks for the next one.
+    fn refused(&mut self, error: ProxyError) {
+        debug!(
+            "Lock acquisition failed, waiting for the next attempt: cache_key={}, attempt={}, error={}",
+            self.cache_key, self.attempts, error
+        );
+        self.last_error = Some(error);
+    }
+
+    /// Give up at the schedule's end: count retry exhaustion, log it at `exhaustion_log`'s level
+    /// and return the error for the caller.
+    fn give_up(self, max_retries: u32, exhaustion_log: LockExhaustionLog) -> ProxyError {
+        SLOT_RETRY_EXHAUSTED.fetch_add(1, Ordering::Relaxed);
+        let error = self.last_error.unwrap_or_else(|| {
+            ProxyError::LockContention(format!(
+                "Metadata slot lock not acquired within the retry schedule: cache_key={}",
+                self.cache_key
+            ))
+        });
+        match exhaustion_log {
+            LockExhaustionLog::Error => error!(
+                "Failed to acquire metadata lock after {} attempts (at most {}): cache_key={}, error={}",
+                self.attempts, max_retries + 1, self.cache_key, error
+            ),
+            LockExhaustionLog::Debug => debug!(
+                "Failed to acquire metadata lock after {} attempts (at most {}): cache_key={}, error={}",
+                self.attempts, max_retries + 1, self.cache_key, error
+            ),
+        }
+        error
+    }
+}
+
+/// Test seam: the number of tasks holding or waiting for a turn at `slot`, or `None` when the
+/// queue has no entry for it.
+#[cfg(test)]
+pub(crate) fn slot_queue_users(slot: &Path) -> Option<usize> {
+    slot_queues()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(slot)
+        .map(|e| e.users)
+}
+
+/// Test seam: record the cache key of every non-blocking `flock` attempt on a slot file a test
+/// watches, at the call whose result the acquisition branches on.
+#[cfg(test)]
+pub(crate) mod flock_attempt_seam {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static WATCHED: Mutex<Option<HashMap<PathBuf, Vec<String>>>> = Mutex::new(None);
+
+    /// Record attempts on `slot` from now on.
+    pub(crate) fn watch(slot: &Path) {
+        WATCHED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(slot.to_path_buf(), Vec::new());
+    }
+
+    /// Stop recording attempts on `slot`.
+    pub(crate) fn unwatch(slot: &Path) {
+        if let Some(m) = WATCHED.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+            m.remove(slot);
+        }
+    }
+
+    pub(super) fn record(slot: &Path, cache_key: &str) {
+        if let Some(m) = WATCHED.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+            if let Some(v) = m.get_mut(slot) {
+                v.push(cache_key.to_string());
+            }
+        }
+    }
+
+    /// The cache keys of the attempts on `slot` since [`watch`], in order.
+    pub(crate) fn attempts(slot: &Path) -> Vec<String> {
+        WATCHED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(slot).cloned())
+            .unwrap_or_default()
+    }
+}
+
 /// `acquire_slot_lock_within_budget` with the budget supplied explicitly.
 ///
 /// Exists so a test can drive an acquisition to expiry deterministically rather than depending
@@ -594,19 +980,34 @@ fn try_slot_lock_uncounted(cache_dir: &Path, cache_key: &str) -> Result<Option<M
 /// threads parked on its own slot, and nothing could release. Polling holds a pool thread
 /// for one `open` plus one `try_lock` only.
 ///
-/// The cost is the queued `flock`'s FIFO handoff: a waiter notices a release on its next
-/// attempt rather than at once, and a busy slot is won by whichever waiter polls first.
+/// # One poller per slot in this process
+///
+/// Before its first attempt the task waits for its turn in this process's queue for the slot
+/// file ([`SlotQueueTicket`]), inside the same budget, and the granted lock keeps the turn
+/// until it is released. So at most one task per slot in this process polls the `flock`, and
+/// this process's waiters are granted the slot in the order they arrived. On an NFS cache
+/// volume the client sends a process's lock requests one at a time, so one poller per waiting
+/// task would queue every holder's own lock requests behind the polls. Exclusion between
+/// proxies is still the `flock` alone: the turn adds waiting and grants nothing.
+///
+/// A task whose budget expires while it waits for its turn leaves the queue having made no
+/// `flock` attempt. Against a waiter on another proxy the order is not FIFO: the head of this
+/// process's queue notices a release on its next attempt, and a release is won by whichever
+/// proxy's poller tries first.
 ///
 /// An attempt in flight when the budget expires may still win; its guard is returned into a
 /// dropped `JoinHandle` and `Drop` releases it at once, so the slot is held for a moment by a
 /// caller that has already given up. That costs no correctness: the guard cannot outlive the
-/// dropped handle.
+/// dropped handle. The expiry also releases the task's turn, so the next waiter in this
+/// process's queue may start polling while that abandoned attempt is still in flight: at most
+/// one extra attempt per expiry, and the `flock` still decides which of them wins.
 pub async fn acquire_slot_lock_within(
     cache_dir: &Path,
     cache_key: &str,
     budget: Duration,
 ) -> Result<MetadataLock> {
     let poll = async {
+        let turn = wait_for_slot_turn(slot_lock_path(cache_dir, cache_key)).await;
         let mut backoff = SLOT_POLL_RETRY_MIN;
         loop {
             let owned_dir = cache_dir.to_path_buf();
@@ -622,7 +1023,7 @@ pub async fn acquire_slot_lock_within(
                 ))
             })??;
             if let Some(lock) = attempt {
-                return Ok(lock);
+                return Ok(lock.with_turn(turn));
             }
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(SLOT_POLL_RETRY_MAX);
@@ -692,7 +1093,21 @@ where
 /// trip, so it needs no share of the [`BLOCKING_COMMIT_SLOTS`] bound, and taking one would make
 /// every release wait behind up to 64 full commit tails while the slot stays held.
 pub(crate) async fn release_off_worker(lock: MetadataLock) {
-    let _ = tokio::task::spawn_blocking(move || drop(lock)).await;
+    release_off_worker_holding(lock, ()).await;
+}
+/// [`release_off_worker`], keeping `held` (the journal consolidator's volume-call permit) until
+/// the `close` has run on the blocking thread, so a caller that stops waiting does not give it up
+/// while the call is in flight.
+pub(crate) async fn release_off_worker_holding<G: Send + 'static>(lock: MetadataLock, held: G) {
+    let _ = tokio::task::spawn_blocking(move || {
+        {
+            #[cfg(test)]
+            let _counted = slow_acquire_seam::count(&lock.cache_key);
+            drop(lock);
+        }
+        drop(held);
+    })
+    .await;
 }
 
 /// Represents an acquired metadata lock.
@@ -711,6 +1126,10 @@ pub struct MetadataLock {
     cache_key: String,
     /// When the lock was acquired
     acquired_at: SystemTime,
+    /// The acquisition's turn in this process's queue for the slot, when it queued. Declared
+    /// last so it drops after `_lock_file`: the next queued waiter in this process polls only
+    /// once the `flock` is released and its descriptor closed.
+    turn: Option<SlotTurn>,
 }
 
 impl MetadataLock {
@@ -721,7 +1140,14 @@ impl MetadataLock {
             _lock_file: lock_file,
             cache_key,
             acquired_at: SystemTime::now(),
+            turn: None,
         }
+    }
+
+    /// Keep `turn`, the queue turn the acquisition held while it polled, until release.
+    fn with_turn(mut self, turn: SlotTurn) -> Self {
+        self.turn = Some(turn);
+        self
     }
 
     /// Get the cache key for this lock
@@ -792,10 +1218,11 @@ pub struct MetadataLockManager {
 impl MetadataLockManager {
     /// Create a new metadata lock manager.
     ///
-    /// The second parameter is accepted for call-site compatibility and unused. This manager's
-    /// bound is `max_retries`; the wait budget belongs to the blocking path and is a
-    /// process-wide value set by `set_slot_acquire_wait_budget`, because the blocking
-    /// primitive is a free function with no manager to reach.
+    /// The second parameter is accepted for call-site compatibility and unused: the wait budget
+    /// bounds the budgeted acquisitions only, through the process-wide value
+    /// `set_slot_acquire_wait_budget` sets. This manager's acquisitions are bounded by their
+    /// retry schedule over `max_retries` attempts after the first ([`RetrySchedule`]), in time
+    /// as well as in attempts.
     pub fn new(cache_dir: PathBuf, _lock_acquire_wait_budget: Duration, max_retries: u32) -> Self {
         Self {
             cache_dir,
@@ -817,17 +1244,17 @@ impl MetadataLockManager {
     /// observe: see the module's "Lease expiry is a safety boundary as well as a liveness
     /// mechanism".
     ///
-    /// What bounds the wait is `lock_max_retries`, not elapsed time, so giving up here is
-    /// **retry exhaustion** and is counted by `metadata_lock_retry_exhausted_total`. There is
-    /// no timeout to count.
+    /// The wait follows the retry schedule ([`RetrySchedule`]): at most `lock_max_retries + 1`
+    /// attempts, each made only while this task holds its turn in the process's queue for the
+    /// slot, and none after the schedule's last window. Giving up then is **retry exhaustion**,
+    /// counted by `metadata_lock_retry_exhausted_total`; the wait budget plays no part.
     ///
     /// Each attempt (one `open` plus one non-blocking `try_lock`) runs on the blocking pool, so
     /// a slow shared-storage `open` does not hold a runtime worker. The guard is returned to the
     /// caller, which releases it wherever it drops it.
     pub async fn acquire_lock(&self, cache_key: &str) -> Result<MetadataLock> {
-        let mut attempt = 0;
-
-        while attempt <= self.max_retries {
+        let mut schedule = self.retry_schedule(cache_key);
+        while let Some(turn) = schedule.next_turn().await {
             let dir = self.cache_dir.clone();
             let key = cache_key.to_string();
             let outcome = tokio::task::spawn_blocking(move || try_acquire_slot_lock(&dir, &key))
@@ -842,34 +1269,37 @@ impl MetadataLockManager {
                 Ok(lock) => {
                     debug!(
                         "Successfully acquired metadata lock: cache_key={}, attempt={}",
-                        cache_key,
-                        attempt + 1
+                        cache_key, schedule.attempts
                     );
-                    return Ok(lock);
+                    return Ok(lock.with_turn(turn));
                 }
-                Err(e) => {
-                    if attempt == self.max_retries {
-                        SLOT_RETRY_EXHAUSTED.fetch_add(1, Ordering::Relaxed);
-                        error!(
-                            "Failed to acquire metadata lock after {} attempts: cache_key={}, error={}",
-                            self.max_retries + 1, cache_key, e
-                        );
-                        return Err(e);
-                    }
-
-                    let backoff = self.calculate_backoff(attempt);
-                    debug!(
-                        "Lock acquisition failed, retrying: cache_key={}, attempt={}, backoff={:.2}ms, error={}",
-                        cache_key, attempt + 1, backoff.as_secs_f64() * 1000.0, e
-                    );
-
-                    tokio::time::sleep(backoff).await;
-                    attempt += 1;
-                }
+                Err(e) => schedule.refused(e),
             }
+            // `turn` drops here, before the wait for the next attempt.
         }
+        Err(schedule.give_up(self.max_retries, LockExhaustionLog::Error))
+    }
 
-        unreachable!("Loop should have returned or errored")
+    /// The retry schedule for one acquisition of `cache_key`, starting now: attempt 0 at once and
+    /// attempt `k` after the first `k` backoff intervals.
+    fn retry_schedule(&self, cache_key: &str) -> RetrySchedule {
+        let start = tokio::time::Instant::now();
+        let mut attempt_at = Vec::with_capacity(self.max_retries as usize + 1);
+        attempt_at.push(start);
+        let mut at = start;
+        for retry in 0..self.max_retries {
+            at += self.calculate_backoff(retry);
+            attempt_at.push(at);
+        }
+        RetrySchedule {
+            cache_key: cache_key.to_string(),
+            slot: slot_lock_path(&self.cache_dir, cache_key),
+            attempt_at,
+            next: 0,
+            queued: None,
+            attempts: 0,
+            last_error: None,
+        }
     }
 
     /// Try to acquire the key's metadata slot lock with a single attempt (no retries).
@@ -879,6 +1309,36 @@ impl MetadataLockManager {
     /// waiting.
     pub(crate) async fn try_acquire_lock(&self, cache_key: &str) -> Result<MetadataLock> {
         try_acquire_slot_lock(&self.cache_dir, cache_key)
+    }
+
+    /// [`Self::try_acquire_lock`] with its `open` and `try_lock` on the blocking pool, as
+    /// [`Self::acquire_lock`] runs each attempt. For journal consolidation, whose key futures
+    /// share one task: an `open` that takes a shared-storage round trip there would stall every
+    /// other key of the cycle. Still a single attempt: a held slot returns `Err` at once.
+    ///
+    /// If the caller stops waiting, a guard the attempt acquired is dropped with the blocking
+    /// task's result, which releases it. `held` (the consolidator's volume-call permit) moves
+    /// into the blocking task and drops when the attempt returns, whether or not the caller is
+    /// still waiting.
+    pub(crate) async fn try_acquire_lock_off_worker<G: Send + 'static>(
+        &self,
+        cache_key: &str,
+        held: G,
+    ) -> Result<MetadataLock> {
+        let dir = self.cache_dir.clone();
+        let key = cache_key.to_string();
+        tokio::task::spawn_blocking(move || {
+            let attempt = try_acquire_slot_lock(&dir, &key);
+            drop(held);
+            attempt
+        })
+        .await
+        .map_err(|e| {
+            ProxyError::CacheError(format!(
+                "Metadata slot lock task failed: cache_key={}, error={}",
+                cache_key, e
+            ))
+        })?
     }
 
     /// Acquire the key's slot lock, run `critical` under it and release it, all on ONE
@@ -892,11 +1352,12 @@ impl MetadataLockManager {
     /// `critical` receives the guard by value and must drop it before it returns; the guard
     /// cannot leave the closure unless `critical` returns it, and no caller does.
     ///
-    /// The wait has `acquire_lock`'s shape and bound: each attempt is one non-blocking
-    /// `try_lock`; a refused attempt hands `critical` back to the async side, which sleeps the
-    /// same backoff without holding a thread or a permit and retries, and `lock_max_retries`
-    /// bounds the whole wait. A queued `flock` inside the closure would park a pool thread and a
-    /// permit for as long as a peer held the slot, which is the wedge in a new place.
+    /// The wait is `acquire_lock`'s retry schedule ([`RetrySchedule`]). The turn moves into the
+    /// blocking closure with each attempt: a granted guard keeps it until release, and a refused
+    /// attempt drops it there. Each attempt is one non-blocking `try_lock`; a refused attempt hands
+    /// `critical` back to the async side, which waits for its next window without holding a
+    /// thread, a permit or the turn. A queued `flock` inside the closure would park a pool thread
+    /// and a permit for as long as a peer held the slot, which is the wedge in a new place.
     ///
     /// Never call this while holding another metadata lock: see the never-hold-two rule.
     pub(crate) async fn run_locked_blocking<T, F>(&self, cache_key: &str, critical: F) -> Result<T>
@@ -930,51 +1391,31 @@ impl MetadataLockManager {
                 cache_key
             )));
         }
-        let mut pending = critical;
-        let mut attempt = 0;
-        loop {
+        let mut schedule = self.retry_schedule(cache_key);
+        let mut critical = critical;
+        while let Some(turn) = schedule.next_turn().await {
             let dir = self.cache_dir.clone();
             let key = cache_key.to_string();
             let outcome = run_blocking_io(move || match try_acquire_slot_lock(&dir, &key) {
-                Ok(lock) => Ok(pending(lock)),
-                Err(e) => Err((pending, e)),
+                Ok(lock) => Ok(critical(lock.with_turn(turn))),
+                Err(e) => Err((critical, e)),
             })
             .await?;
             match outcome {
                 Ok(value) => {
                     debug!(
                         "Ran locked blocking section: cache_key={}, attempt={}",
-                        cache_key,
-                        attempt + 1
+                        cache_key, schedule.attempts
                     );
                     return Ok(value);
                 }
                 Err((back, e)) => {
-                    if attempt == self.max_retries {
-                        SLOT_RETRY_EXHAUSTED.fetch_add(1, Ordering::Relaxed);
-                        match exhaustion_log {
-                            LockExhaustionLog::Error => error!(
-                                "Failed to acquire metadata lock after {} attempts: cache_key={}, error={}",
-                                self.max_retries + 1, cache_key, e
-                            ),
-                            LockExhaustionLog::Debug => debug!(
-                                "Failed to acquire metadata lock after {} attempts: cache_key={}, error={}",
-                                self.max_retries + 1, cache_key, e
-                            ),
-                        }
-                        return Err(e);
-                    }
-                    let backoff = self.calculate_backoff(attempt);
-                    debug!(
-                        "Lock acquisition failed, retrying: cache_key={}, attempt={}, backoff={:.2}ms, error={}",
-                        cache_key, attempt + 1, backoff.as_secs_f64() * 1000.0, e
-                    );
-                    tokio::time::sleep(backoff).await;
-                    attempt += 1;
-                    pending = back;
+                    critical = back;
+                    schedule.refused(e);
                 }
             }
         }
+        Err(schedule.give_up(self.max_retries, exhaustion_log))
     }
 
     /// [`Self::run_locked_blocking`] with a single attempt and no retry: the slot lock's `open`
@@ -1442,6 +1883,489 @@ mod explicit_unlock_tests {
         assert!(
             freed,
             "dropping a MetadataLock must unlock despite the child's copy of the descriptor"
+        );
+    }
+}
+#[cfg(test)]
+mod slot_queue_tests {
+    use super::*;
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    /// `n` cache keys, other than `first`, that hash to `first`'s slot.
+    fn keys_on_one_slot(first: &str, n: usize) -> Vec<String> {
+        let target = slot_for_cache_key(first);
+        let mut keys = Vec::with_capacity(n);
+        for i in 0..10_000_000u64 {
+            let candidate = format!("slotq-bucket/k{i}");
+            if candidate != first && slot_for_cache_key(&candidate) == target {
+                keys.push(candidate);
+                if keys.len() == n {
+                    return keys;
+                }
+            }
+        }
+        panic!("no {n} keys share {first}'s slot");
+    }
+
+    /// Wait until waiter `key` has arrived: `users` tasks hold or wait for a turn at `slot`, or
+    /// `key` has made a `flock` attempt (the only sign of arrival with the queue absent).
+    /// Bounded, so a red side cannot hang here.
+    async fn arrived(slot: &Path, users: usize, key: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if slot_queue_users(slot).unwrap_or(0) >= users
+                || flock_attempt_seam::attempts(slot).iter().any(|k| k == key)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    type Waiters = Vec<tokio::task::JoinHandle<Result<()>>>;
+
+    /// Spawn one budgeted waiter per key, in key order, each recording its index in `order`
+    /// when granted and holding the slot 10 ms. Waiter `i` is spawned once waiter `i - 1` has
+    /// arrived, so arrival order is key order. `ahead` is the number of tasks already holding
+    /// or waiting for a turn at the slot.
+    async fn spawn_budgeted_waiters(
+        dir: &Path,
+        slot: &Path,
+        keys: &[String],
+        ahead: usize,
+        order: &Arc<std::sync::Mutex<Vec<usize>>>,
+    ) -> Waiters {
+        let mut tasks = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            let (d, k, o) = (dir.to_path_buf(), key.clone(), Arc::clone(order));
+            tasks.push(tokio::spawn(async move {
+                let lock = acquire_slot_lock_within(&d, &k, Duration::from_secs(10)).await?;
+                o.lock().unwrap().push(i);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                drop(lock);
+                Ok(())
+            }));
+            arrived(slot, ahead + i + 1, key).await;
+        }
+        tasks
+    }
+
+    /// Waiters queued behind a holder in this process make no `flock` attempt while it holds,
+    /// are granted in arrival order, each on its first attempt, and leave no queue entry.
+    ///
+    /// # RED SIDE
+    ///
+    /// With every task given a turn of its own (the queue absent, as on the base, where each
+    /// waiter polls the `flock`), the attempts during the hold grow with the waiters and the
+    /// hold, and the grants after it are not one attempt each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn queued_waiters_make_no_flock_attempt_while_a_local_holder_holds() {
+        const N: usize = 8;
+        let dir = TempDir::new().unwrap();
+        let holder_key = "slotq-bucket/local-holder";
+        let keys = keys_on_one_slot(holder_key, N);
+        let slot = slot_lock_path(dir.path(), holder_key);
+        let holder = acquire_slot_lock_within(dir.path(), holder_key, Duration::from_secs(5))
+            .await
+            .expect("FIXTURE: the slot is free");
+        flock_attempt_seam::watch(&slot);
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tasks = spawn_budgeted_waiters(dir.path(), &slot, &keys, 1, &order).await;
+        // Every waiter has arrived. A waiter that polls makes several attempts in this window.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let during_hold = flock_attempt_seam::attempts(&slot);
+        let users_during_hold = slot_queue_users(&slot);
+        drop(holder);
+        for t in tasks {
+            t.await
+                .unwrap()
+                .expect("each waiter is granted within its budget");
+        }
+        let total = flock_attempt_seam::attempts(&slot);
+        flock_attempt_seam::unwatch(&slot);
+        assert_eq!(
+            users_during_hold,
+            Some(N + 1),
+            "FIXTURE: the holder and all {N} waiters are in the slot's queue"
+        );
+        assert!(
+            during_hold.is_empty(),
+            "{} flock attempts while a queued holder in this process held the slot, from {:?}",
+            during_hold.len(),
+            during_hold
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+        );
+        assert_eq!(
+            *order.lock().unwrap(),
+            (0..N).collect::<Vec<_>>(),
+            "the waiters are granted in arrival order"
+        );
+        assert_eq!(
+            total.len(),
+            N,
+            "after the release each waiter takes the slot on its first attempt: {total:?}"
+        );
+        assert_eq!(
+            slot_queue_users(&slot),
+            None,
+            "the slot's queue entry is removed once every task is done"
+        );
+    }
+
+    /// With the slot held outside this process's queue (a peer proxy, or a single attempt such
+    /// as the journal consolidator's), only the head of the queue polls it, and the rest are
+    /// granted after it in arrival order.
+    ///
+    /// # RED SIDE
+    ///
+    /// With the queue absent every waiter polls, so the attempts during the hold come from all
+    /// of the waiters' keys.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn with_the_slot_held_outside_the_queue_one_waiter_polls_it() {
+        const N: usize = 8;
+        let dir = TempDir::new().unwrap();
+        let holder_key = "slotq-bucket/outside-holder";
+        let keys = keys_on_one_slot(holder_key, N);
+        let slot = slot_lock_path(dir.path(), holder_key);
+        let holder =
+            try_acquire_slot_lock(dir.path(), holder_key).expect("FIXTURE: the slot is free");
+        flock_attempt_seam::watch(&slot);
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tasks = spawn_budgeted_waiters(dir.path(), &slot, &keys, 0, &order).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let during_hold = flock_attempt_seam::attempts(&slot);
+        drop(holder);
+        for t in tasks {
+            t.await
+                .unwrap()
+                .expect("each waiter is granted within its budget");
+        }
+        flock_attempt_seam::unwatch(&slot);
+        let pollers: std::collections::BTreeSet<&String> = during_hold.iter().collect();
+        assert!(
+            during_hold.len() >= 2,
+            "FIXTURE: the head polled the held slot more than once, read {}",
+            during_hold.len()
+        );
+        assert_eq!(
+            pollers.into_iter().collect::<Vec<_>>(),
+            vec![&keys[0]],
+            "only the first waiter to arrive polls the held slot ({} attempts)",
+            during_hold.len()
+        );
+        assert_eq!(
+            *order.lock().unwrap(),
+            (0..N).collect::<Vec<_>>(),
+            "the waiters are granted in arrival order"
+        );
+        assert_eq!(slot_queue_users(&slot), None, "no queue entry is left");
+    }
+
+    /// A waiter whose budget expires while it waits for its turn gives up having made no
+    /// `flock` attempt, counts one budget expiry, and leaves the queue.
+    ///
+    /// # RED SIDE
+    ///
+    /// With the queue absent the waiter polls the held slot until its budget expires.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiter_whose_budget_expires_while_queued_makes_no_flock_attempt() {
+        let dir = TempDir::new().unwrap();
+        let holder_key = "slotq-bucket/expiry-holder";
+        let key = keys_on_one_slot(holder_key, 1).remove(0);
+        let slot = slot_lock_path(dir.path(), holder_key);
+        let holder = acquire_slot_lock_within(dir.path(), holder_key, Duration::from_secs(5))
+            .await
+            .expect("FIXTURE: the slot is free");
+        flock_attempt_seam::watch(&slot);
+        let expired_before = metadata_lock_wait_budget_expired_total();
+        let outcome = acquire_slot_lock_within(dir.path(), &key, Duration::from_millis(200)).await;
+        let attempts = flock_attempt_seam::attempts(&slot);
+        let users_after_expiry = slot_queue_users(&slot);
+        flock_attempt_seam::unwatch(&slot);
+        drop(holder);
+        assert!(
+            matches!(outcome, Err(ProxyError::LockContention(_))),
+            "the waiter gives up at its budget: {outcome:?}"
+        );
+        assert!(
+            attempts.is_empty(),
+            "a waiter that expired in the queue made {} flock attempts",
+            attempts.len()
+        );
+        assert!(
+            metadata_lock_wait_budget_expired_total() > expired_before,
+            "the expiry is counted"
+        );
+        assert_eq!(
+            users_after_expiry,
+            Some(1),
+            "only the holder is left in the queue"
+        );
+        assert_eq!(slot_queue_users(&slot), None, "no queue entry is left");
+    }
+
+    /// The retrying acquisitions, `acquire_lock` and `run_locked_blocking`, wait for their turn
+    /// behind a queued holder in this process without polling, and are granted in arrival order.
+    ///
+    /// # RED SIDE
+    ///
+    /// With the queue absent each makes its first attempt at once and retries with backoff while
+    /// the holder holds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn retrying_acquisitions_wait_for_their_turn_without_polling() {
+        let dir = TempDir::new().unwrap();
+        let holder_key = "slotq-bucket/retrying-holder";
+        let keys = keys_on_one_slot(holder_key, 4);
+        let slot = slot_lock_path(dir.path(), holder_key);
+        let manager = Arc::new(MetadataLockManager::new(
+            dir.path().to_path_buf(),
+            Duration::from_secs(30),
+            5,
+        ));
+        let holder = acquire_slot_lock_within(dir.path(), holder_key, Duration::from_secs(5))
+            .await
+            .expect("FIXTURE: the slot is free");
+        flock_attempt_seam::watch(&slot);
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut tasks: Waiters = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            let (m, k, o) = (Arc::clone(&manager), key.clone(), Arc::clone(&order));
+            tasks.push(tokio::spawn(async move {
+                if i % 2 == 0 {
+                    let lock = m.acquire_lock(&k).await?;
+                    o.lock().unwrap().push(i);
+                    drop(lock);
+                } else {
+                    m.run_locked_blocking(&k, move |lock| {
+                        o.lock().unwrap().push(i);
+                        drop(lock);
+                    })
+                    .await?;
+                }
+                Ok(())
+            }));
+            arrived(&slot, i + 2, key).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let during_hold = flock_attempt_seam::attempts(&slot);
+        drop(holder);
+        for t in tasks {
+            t.await
+                .unwrap()
+                .expect("each retrying acquisition is granted");
+        }
+        let total = flock_attempt_seam::attempts(&slot);
+        flock_attempt_seam::unwatch(&slot);
+        assert!(
+            during_hold.is_empty(),
+            "{} flock attempts by retrying acquisitions while a queued holder held the slot: {:?}",
+            during_hold.len(),
+            during_hold
+        );
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec![0, 1, 2, 3],
+            "granted in arrival order"
+        );
+        assert_eq!(
+            total.len(),
+            4,
+            "one attempt each after the release: {total:?}"
+        );
+        assert_eq!(slot_queue_users(&slot), None, "no queue entry is left");
+    }
+
+    /// Which retrying acquisition a test drives.
+    #[derive(Clone, Copy, Debug)]
+    enum Retrying {
+        AcquireLock,
+        RunLockedBlocking,
+    }
+
+    /// With the slot held outside this process's queue by a single attempt for longer than a
+    /// retrying acquisition's whole schedule, the retrying acquisition at the head of the queue
+    /// passes its turn on after each refused attempt, so each budgeted acquisition queued behind
+    /// it polls within its budget. The retrying one makes at most `lock_max_retries + 1` attempts
+    /// and gives up by its schedule's end, counted as retry exhaustion.
+    ///
+    /// # RED SIDE
+    ///
+    /// With the turn held from the first attempt through every backoff sleep (the base), each
+    /// budgeted acquisition expires in the queue with no `flock` attempt.
+    async fn budgeted_waiters_poll_behind_a_backing_off_retrying_head(path: Retrying) {
+        const RETRIES: u32 = 5;
+        // The schedule at 5 retries ends by 0.1 + 0.2 + 0.4 + 0.8 + 1.6 s plus 25% jitter.
+        const SCHEDULE_MAX: Duration = Duration::from_millis(3_875);
+        // Each budget ends before the base's head could finish its sleeps (2.325 s at the least).
+        const BUDGET: Duration = Duration::from_millis(800);
+        let dir = TempDir::new().unwrap();
+        let holder_key = format!("slotq-bucket/single-attempt-holder-{path:?}");
+        let mut keys = keys_on_one_slot(&holder_key, 3);
+        let retrying_key = keys.remove(0);
+        let slot = slot_lock_path(dir.path(), &holder_key);
+        let manager = Arc::new(MetadataLockManager::new(
+            dir.path().to_path_buf(),
+            Duration::from_secs(30),
+            RETRIES,
+        ));
+        let holder =
+            try_acquire_slot_lock(dir.path(), &holder_key).expect("FIXTURE: the slot is free");
+        flock_attempt_seam::watch(&slot);
+        let exhausted_before = metadata_lock_retry_exhausted_total();
+        let started = tokio::time::Instant::now();
+        let retrying = {
+            let (m, k) = (Arc::clone(&manager), retrying_key.clone());
+            tokio::spawn(async move {
+                match path {
+                    Retrying::AcquireLock => m.acquire_lock(&k).await.map(drop),
+                    Retrying::RunLockedBlocking => m.run_locked_blocking(&k, drop).await,
+                }
+            })
+        };
+        // The retrying acquisition is at the head once it has made its first attempt.
+        arrived(&slot, usize::MAX, &retrying_key).await;
+        let mut budgeted = Vec::new();
+        for key in &keys {
+            budgeted.push(
+                acquire_slot_lock_within(dir.path(), key, BUDGET)
+                    .await
+                    .map(drop),
+            );
+        }
+        let retrying_outcome = retrying.await.unwrap();
+        let retrying_elapsed = started.elapsed();
+        let attempts = flock_attempt_seam::attempts(&slot);
+        flock_attempt_seam::unwatch(&slot);
+        let still_held = try_acquire_slot_lock(dir.path(), &holder_key).is_err();
+        drop(holder);
+        let by = |key: &str| attempts.iter().filter(|k| k.as_str() == key).count();
+        let head_attempts = by(&retrying_key);
+        assert!(
+            still_held,
+            "FIXTURE: the single attempt held the slot throughout"
+        );
+        assert!(
+            matches!(retrying_outcome, Err(ProxyError::LockContention(_))),
+            "FIXTURE: the retrying acquisition ({path:?}) gives up while the slot is held: \
+             {retrying_outcome:?}"
+        );
+        assert!(
+            head_attempts >= 2,
+            "FIXTURE: the retrying acquisition ({path:?}) backed off between attempts while the \
+             slot was held, read {head_attempts} attempts"
+        );
+        for (key, outcome) in keys.iter().zip(&budgeted) {
+            assert!(
+                matches!(outcome, Err(ProxyError::LockContention(_))),
+                "FIXTURE: budgeted acquisition {key} gives up while the slot is held: {outcome:?}"
+            );
+        }
+        for key in &keys {
+            assert!(
+                by(key) >= 1,
+                "budgeted acquisition {key} made no flock attempt within its {BUDGET:?} budget \
+                 behind the retrying acquisition ({path:?}) at the head of the queue, which made \
+                 {head_attempts} attempts"
+            );
+        }
+        assert!(
+            head_attempts <= RETRIES as usize + 1,
+            "the retrying acquisition ({path:?}) made {head_attempts} attempts, more than \
+             lock_max_retries + 1 = {}",
+            RETRIES + 1
+        );
+        assert!(
+            metadata_lock_retry_exhausted_total() > exhausted_before,
+            "the retrying acquisition's give-up counts as retry exhaustion"
+        );
+        assert!(
+            retrying_elapsed <= SCHEDULE_MAX + Duration::from_millis(500),
+            "the retrying acquisition ({path:?}) gave up after {retrying_elapsed:?}, past its \
+             schedule's {SCHEDULE_MAX:?}"
+        );
+        assert_eq!(slot_queue_users(&slot), None, "no queue entry is left");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn budgeted_waiters_poll_while_acquire_lock_at_the_head_backs_off() {
+        budgeted_waiters_poll_behind_a_backing_off_retrying_head(Retrying::AcquireLock).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn budgeted_waiters_poll_while_run_locked_blocking_at_the_head_backs_off() {
+        budgeted_waiters_poll_behind_a_backing_off_retrying_head(Retrying::RunLockedBlocking).await;
+    }
+
+    /// With every attempt slower than every backoff interval of the schedule and the slot held
+    /// throughout, a retrying acquisition makes all `lock_max_retries + 1` attempts, and each one
+    /// after the first starts when the previous one ends, because its window has already opened.
+    /// The wait is the attempts' own time, under the backoff loop's bound of the intervals' sum
+    /// plus every attempt's round trip.
+    ///
+    /// # RED SIDE
+    ///
+    /// Two defects. With a window that closed during the previous attempt skipped, the attempts
+    /// are fewer than `lock_max_retries + 1`. With each window re-anchored at the previous
+    /// attempt's end (3.0.8's loop, which slept each interval after the attempt returned), the
+    /// wait is the attempts' time plus the whole backoff sum, at least 525 ms more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_slow_attempt_is_followed_at_once_and_no_window_is_skipped() {
+        const RETRIES: u32 = 3;
+        // The schedule's intervals at 3 retries: 100, 200 and 400 ms nominal, at most 125, 250
+        // and 500 ms with jitter, so an 800 ms attempt outlasts the window after it every time.
+        const LARGEST_INTERVAL_MS: u64 = 500;
+        const SMALLEST_BACKOFF_SUM_MS: u64 = 525;
+        const ATTEMPT_MS: u64 = 800;
+        const SLACK_MS: u64 = 400;
+        // FIXTURE: every window opens during an attempt, and the slack cannot absorb a
+        // re-anchored schedule.
+        const _: () =
+            assert!(ATTEMPT_MS > LARGEST_INTERVAL_MS && SLACK_MS < SMALLEST_BACKOFF_SUM_MS);
+        const ATTEMPT: Duration = Duration::from_millis(ATTEMPT_MS);
+        const SLACK: Duration = Duration::from_millis(SLACK_MS);
+        let attempts_allowed = RETRIES as u64 + 1;
+        let dir = TempDir::new().unwrap();
+        let key = "slow-retry-bucket/held-key";
+        let manager =
+            MetadataLockManager::new(dir.path().to_path_buf(), Duration::from_secs(30), RETRIES);
+        let holder = try_acquire_slot_lock(dir.path(), key).expect("FIXTURE: the slot is free");
+        let seam = slow_acquire_seam::set("slow-retry-bucket/", ATTEMPT);
+        let delayed_before = slow_acquire_seam::DELAYED.load(Ordering::Relaxed);
+        let started = tokio::time::Instant::now();
+        let outcome = manager.acquire_lock(key).await.map(drop);
+        let elapsed = started.elapsed();
+        let attempts = slow_acquire_seam::DELAYED.load(Ordering::Relaxed) - delayed_before;
+        drop(seam);
+        let still_held = try_acquire_slot_lock(dir.path(), key).is_err();
+        drop(holder);
+        assert!(still_held, "FIXTURE: the holder held the slot throughout");
+        assert!(
+            matches!(outcome, Err(ProxyError::LockContention(_))),
+            "FIXTURE: the retrying acquisition gives up while the slot is held: {outcome:?}"
+        );
+        assert_eq!(
+            attempts, attempts_allowed,
+            "the retrying acquisition made {attempts} slow attempts in {elapsed:?}, not \
+             lock_max_retries + 1 = {attempts_allowed}: a window that closed during an attempt \
+             was skipped"
+        );
+        let attempts_time = ATTEMPT * attempts_allowed as u32;
+        assert!(
+            elapsed >= attempts_time,
+            "FIXTURE: {attempts} attempts of {ATTEMPT:?} each took {elapsed:?}"
+        );
+        assert!(
+            elapsed < attempts_time + SLACK,
+            "the retrying acquisition gave up after {elapsed:?}, more than its {attempts} \
+             attempts' {attempts_time:?} plus {SLACK:?}: an attempt waited for its window after \
+             a slow attempt had already passed it"
+        );
+        assert_eq!(
+            slot_queue_users(&slot_lock_path(dir.path(), key)),
+            None,
+            "no queue entry is left"
         );
     }
 }

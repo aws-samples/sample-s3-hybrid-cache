@@ -2,6 +2,7 @@
 //! same extent with no file identity (a 2.x writer's), at the default
 //! `cache.trust_unverified_ranges: false`. The read goes to S3 and serves this version's bytes.
 //! The control for `trust_unverified_ranges_test`'s case with the override on.
+#[path = "common/common.rs"]
 mod common;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -34,7 +35,6 @@ fn object_bytes(start: u64, end_excl: u64) -> Vec<u8> {
 fn config() -> Arc<Config> {
     let mut config = Config::default();
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.get_ttl = Duration::from_secs(3600);
     assert!(!config.cache.trust_unverified_ranges, "the default refuses");
     Arc::new(config)

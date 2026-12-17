@@ -30,9 +30,9 @@ Open `http://localhost:8081` on the proxy host, or through an SSH tunnel (see
 
 ### Cache statistics
 
-- **Hit and miss rates and sizes** for the RAM cache and the disk cache, refreshed every
+- **Hit and miss rates and sizes** for the metadata cache and the disk cache, refreshed every
   `cache_stats_refresh_interval` and shown in human-readable units.
-- **Eviction counts** for the RAM range cache, the metadata cache and the disk cache.
+- **Eviction counts** for the metadata cache and the disk cache.
 - **Write Cache:** the space used by multipart uploads in progress and PUT objects not yet read,
   against its limit. The limit is `cache.write_cache_percent` of `cache.max_cache_size`, the
   bound the proxy enforces. See
@@ -90,7 +90,7 @@ Every field is in the `/api/cache-stats` payload under `staged_tier`, and the sa
 - **Pattern filter:** a text filter on rule patterns, applied in the browser.
 - **Top 20:** the first 20 rows are shown, with a "Show all" toggle.
 - **Settings:** expands a rule to the fields it sets: GET, HEAD and PUT TTLs; read, write,
-  compression and RAM settings; "Local conditions" for `evaluate_conditions_from_cache`; and page
+  compression settings; "Local conditions" for `evaluate_conditions_from_cache`; and page
   widening and page size for
   [page-aligned range caching](CACHE_READ_PATHS.md#page-aligned-range-caching). Fields the rule
   does not set take the global defaults and are not shown. "Local conditions: On" means the proxy
@@ -100,7 +100,7 @@ Every field is in the `/api/cache-stats` payload under `staged_tier`, and the sa
 ### Page-aligned range caching statistics
 
 The `page_cache` counters (widened requests, bytes prefetched, page hits, signed-range skips,
-fallbacks and RAM page promotions) are in the `/api/cache-stats` payload and on `/metrics`; the
+and fallbacks) are in the `/api/cache-stats` payload and on `/metrics`; the
 dashboard has no card for them. Per-rule page settings are in the cache rules table's Settings
 expander.
 

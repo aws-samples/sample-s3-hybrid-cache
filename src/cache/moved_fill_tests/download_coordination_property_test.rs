@@ -81,7 +81,6 @@ fn make_config(get_ttl_secs: u64) -> Arc<Config> {
     config.cache.head_ttl = Duration::from_secs(get_ttl_secs);
     config.cache.download_coordination.enabled = true;
     config.cache.download_coordination.wait_timeout_secs = 10;
-    config.cache.ram_cache_enabled = false;
     Arc::new(config)
 }
 
@@ -98,8 +97,6 @@ async fn make_cache_infra(
 
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         cache_dir,
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -120,7 +117,6 @@ async fn make_cache_infra(
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     ));
 
@@ -442,7 +438,6 @@ fn prop_every_coalesced_waiter_hits_s3(seed: u64) -> TestResult {
 // =========================================================================
 
 /// Launch concurrent GET/HEAD requests through forward_get_head_with_coordination.
-#[allow(clippy::too_many_arguments)]
 async fn launch_get_head_concurrent(
     method: Method,
     uri_path: &str,
@@ -556,7 +551,6 @@ async fn launch_get_head_concurrent(
 }
 
 /// Launch concurrent range GET requests through forward_range_with_coordination.
-#[allow(clippy::too_many_arguments)]
 async fn launch_range_concurrent(
     uri_path: &str,
     cache_key: &str,
@@ -677,7 +671,6 @@ async fn launch_range_concurrent(
 }
 
 /// Launch concurrent part GET requests through forward_part_with_coordination.
-#[allow(clippy::too_many_arguments)]
 async fn launch_part_concurrent(
     uri_path: &str,
     cache_key: &str,
@@ -1131,7 +1124,6 @@ async fn run_preservation_fresh_cache_hit(seed: u64, method_tag: u8) -> TestResu
     config_inner.cache.head_ttl = Duration::from_secs(3600);
     config_inner.cache.download_coordination.enabled = true;
     config_inner.cache.download_coordination.wait_timeout_secs = 10;
-    config_inner.cache.ram_cache_enabled = false;
     let config = Arc::new(config_inner);
 
     let (_temp_dir, cache_manager, disk_cache_manager) = make_cache_infra(&config).await;
@@ -1435,7 +1427,6 @@ async fn run_preservation_coordination_disabled(seed: u64, n: usize) -> TestResu
     config_inner.cache.head_ttl = Duration::from_secs(3600);
     config_inner.cache.download_coordination.enabled = false;
     config_inner.cache.download_coordination.wait_timeout_secs = 10;
-    config_inner.cache.ram_cache_enabled = false;
     let config = Arc::new(config_inner);
 
     let (_temp_dir, cache_manager, disk_cache_manager) = make_cache_infra(&config).await;
@@ -1553,7 +1544,6 @@ async fn run_preservation_fetcher_error(seed: u64) -> TestResult {
     config_inner.cache.head_ttl = Duration::from_secs(3600);
     config_inner.cache.download_coordination.enabled = true;
     config_inner.cache.download_coordination.wait_timeout_secs = 10;
-    config_inner.cache.ram_cache_enabled = false;
     let config = Arc::new(config_inner);
 
     let (_temp_dir, cache_manager, disk_cache_manager) = make_cache_infra(&config).await;
@@ -1676,7 +1666,6 @@ async fn run_preservation_fetcher_timeout(seed: u64) -> TestResult {
     config_inner.cache.download_coordination.enabled = true;
     // Very short timeout so the test completes quickly.
     config_inner.cache.download_coordination.wait_timeout_secs = 1;
-    config_inner.cache.ram_cache_enabled = false;
     let config = Arc::new(config_inner);
 
     let (_temp_dir, cache_manager, disk_cache_manager) = make_cache_infra(&config).await;
@@ -1828,7 +1817,6 @@ async fn run_waiter_fallback(shape: WaiterShape, version_changed: bool) {
     config_inner.cache.head_ttl = Duration::from_secs(3600);
     config_inner.cache.download_coordination.enabled = true;
     config_inner.cache.download_coordination.wait_timeout_secs = 1;
-    config_inner.cache.ram_cache_enabled = false;
     let config = Arc::new(config_inner);
 
     let (_temp_dir, cache_manager, disk_cache_manager) = make_cache_infra(&config).await;
@@ -2082,7 +2070,6 @@ fn origin_response(version: OriginVersion, partial: bool) -> StubResponse {
         .with_header("content-type", "application/octet-stream")
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn race_fixture(
     shape: WaiterShape,
     name: &str,
@@ -2098,7 +2085,6 @@ async fn race_fixture(
     config_inner.cache.head_ttl = Duration::from_secs(3600);
     config_inner.cache.download_coordination.enabled = true;
     config_inner.cache.download_coordination.wait_timeout_secs = 1;
-    config_inner.cache.ram_cache_enabled = false;
     let config = Arc::new(config_inner);
     let (temp_dir, cache_manager, disk_cache_manager) = make_cache_infra(&config).await;
     let range_handler = Arc::new(RangeHandler::new(

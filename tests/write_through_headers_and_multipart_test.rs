@@ -37,9 +37,6 @@ use s3_proxy::S3ClientApi;
 const BUCKET: &str = "scn1-bucket";
 const AUTH: &str = "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260101/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=0000"; // gitleaks:allow
 const STEP: Duration = Duration::from_secs(30);
-/// Time for a detached cache store or finalization (and the 100 ms consolidation loop) to
-/// land, so a defective store has published before the next request looks.
-const SETTLE: Duration = Duration::from_millis(1500);
 /// What S3 sends, byte for byte, when a CompleteMultipartUpload that it already answered
 /// `200 OK` fails while it assembles the object.
 const ERROR_DOCUMENT: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InternalError</Code><Message>We encountered an internal error. Please try again.</Message><RequestId>SCN1REQ</RequestId><HostId>SCN1HOST</HostId></Error>";
@@ -291,7 +288,6 @@ async fn harness() -> Harness {
     let dir = TempDir::new().unwrap();
     let mut config = Config::default();
     config.cache.cache_dir = dir.path().to_path_buf();
-    config.cache.ram_cache_enabled = false;
     config.cache.write_cache_enabled = true;
     config.cache.read_cache_enabled = true;
     config.cache.download_coordination.enabled = false;
@@ -309,8 +305,6 @@ async fn harness() -> Harness {
 
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         config.cache.cache_dir.clone(),
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         config.compression.threshold,
@@ -331,7 +325,6 @@ async fn harness() -> Harness {
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         config.cache.ram_cache_flush_interval,
-        config.cache.ram_cache_shard_count,
         config.connection_pool.upstream_first_byte_timeout,
     ));
     let inflight_ledger = Arc::new(s3_proxy::inflight_ledger::InflightLedger::new(
@@ -787,7 +780,18 @@ async fn a_complete_answered_with_an_error_document_is_not_cached() {
         Bytes::from_static(ERROR_DOCUMENT.as_bytes()),
         "the error document must reach the client unchanged"
     );
-    tokio::time::sleep(SETTLE).await;
+    // The decline runs detached after the answer and ends by removing the staged parts. A
+    // finalization that published instead removes them too, so the assertion below still tells
+    // the two apart; this wait only makes sure the detached work has finished before it looks.
+    let until = tokio::time::Instant::now() + STEP;
+    while !h.staging_dirs().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < until,
+            "the staged parts of a Complete answered with an <Error> document were not removed \
+             within {STEP:?}, so the detached decline never finished"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(
         (
             h.cache_files("metadata", "mpu-errdoc", "meta"),

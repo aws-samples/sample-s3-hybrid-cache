@@ -118,6 +118,7 @@
 //! S3 validates its credentials.
 //!
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::collections::HashMap;
@@ -181,9 +182,6 @@ fn zero_ttl_config() -> Arc<Config> {
     config.cache.get_ttl = Duration::from_secs(0);
     config.cache.download_coordination.enabled = true;
     config.cache.download_coordination.wait_timeout_secs = 10;
-    // Disable the RAM cache — the bug condition lives on the disk-cache
-    // waiter-serve path and the test harness doesn't wire a RamCache.
-    config.cache.ram_cache_enabled = false;
     Arc::new(config)
 }
 
@@ -203,8 +201,6 @@ async fn make_cache_infra(
 
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         cache_dir.clone(),
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -225,7 +221,6 @@ async fn make_cache_infra(
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     ));
 
@@ -329,7 +324,6 @@ async fn prime_cache_with_expired_entry(
 
 /// Run `forward_get_head_with_coordination` for a single signed GET. Returns
 /// the response status and the fully-collected body bytes.
-#[allow(clippy::too_many_arguments)]
 async fn run_one_coordinated_get(
     method: Method,
     uri: hyper::Uri,
@@ -377,7 +371,6 @@ async fn run_one_coordinated_get(
 
 /// Launch `participants.len()` concurrent coordinated GETs. Returns every
 /// participant's (status, body) pair in the same order as the input slice.
-#[allow(clippy::too_many_arguments)]
 async fn launch_concurrent_gets(
     participants: Vec<HashMap<String, String>>,
     uri: hyper::Uri,

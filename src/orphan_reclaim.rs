@@ -46,8 +46,10 @@
 //!
 //! # Accounting
 //!
-//! No debit is made (R15.10): orphan bytes were never in the `.meta`-derived total. Reclaimed
-//! bytes are counted separately in [`counters`].
+//! A reclaimed file is debited from `total_size` through the scheduling consolidator's size
+//! accumulator, by the bytes it held. A range fill credits its file when it publishes it, before
+//! any `.meta` lists it, so a fill whose `Add` a later write or delete retired leaves a credited
+//! file for this rotation. Reclaimed bytes are also counted in [`counters`].
 //!
 //! # The old periodic re-adopter
 //!
@@ -288,7 +290,7 @@ fn shard_state_dir(cache_dir: &Path) -> PathBuf {
 }
 
 /// Path of a unit's checkpoint.
-fn checkpoint_path(cache_dir: &Path, unit: &Shard) -> PathBuf {
+pub(crate) fn checkpoint_path(cache_dir: &Path, unit: &Shard) -> PathBuf {
     let dir = shard_state_dir(cache_dir).join("orphan");
     if unit.bucket == ROOT_BUCKET {
         dir.join("_root.json")
@@ -1391,6 +1393,18 @@ fn decide_under_lock(
     }
 }
 
+/// Debit a reclaimed candidate's bytes, the length step 2 judged and step 5a re-checked, from
+/// the scheduling consolidator's accumulator. `subtract_range`, so this instance's dedup entry
+/// for the range goes with it.
+fn debit_reclaimed(
+    debit: Option<&crate::journal_consolidator::SizeAccumulator>,
+    candidate: &Candidate,
+    decided: &CandidateOutcome,
+) {
+    if let (Some(accumulator), CandidateOutcome::Reclaimed(bytes)) = (debit, decided) {
+        accumulator.subtract_range(&candidate.cache_key, candidate.start, candidate.end, *bytes);
+    }
+}
 /// Run the per-candidate protocol: take the key's slot lock (step 1), then steps 2-5.
 #[cfg(test)]
 pub async fn reclaim_candidate(cache_dir: &Path, candidate: &Candidate) -> CandidateOutcome {
@@ -1446,7 +1460,6 @@ async fn reclaim_candidate_gated(
 /// it completed.
 // One over clippy's limit: the pass's upload snapshot travels with the leaf budget and the
 // outcome it is spent against.
-#[allow(clippy::too_many_arguments)]
 async fn visit_unit(
     cache_dir: &Path,
     unit: &Shard,
@@ -1456,6 +1469,7 @@ async fn visit_unit(
     outcome: &mut PassOutcome,
     gated: bool,
     uploads: &mut Option<Arc<UploadSnapshot>>,
+    debit: Option<&crate::journal_consolidator::SizeAccumulator>,
 ) -> bool {
     let ranges_dir = cache_dir.join("ranges");
     let metadata_dir = cache_dir.join("metadata");
@@ -1494,7 +1508,9 @@ async fn visit_unit(
                 outcome.skipped_unknown();
                 continue;
             }
-            outcome.record(reclaim_candidate_with(cache_dir, &candidate, gated, uploads).await);
+            let decided = reclaim_candidate_with(cache_dir, &candidate, gated, uploads).await;
+            debit_reclaimed(debit, &candidate, &decided);
+            outcome.record(decided);
         }
         if upload_snapshot_spent(uploads) {
             // Its candidates were kept undecided: the next pass visits the unit again.
@@ -1575,7 +1591,9 @@ async fn visit_unit(
                 outcome.skipped_unknown();
                 continue;
             }
-            outcome.record(reclaim_candidate_with(cache_dir, &candidate, gated, uploads).await);
+            let decided = reclaim_candidate_with(cache_dir, &candidate, gated, uploads).await;
+            debit_reclaimed(debit, &candidate, &decided);
+            outcome.record(decided);
         }
         if upload_snapshot_spent(uploads) {
             // Its candidates were kept undecided: the next pass resumes at this leaf.
@@ -1626,6 +1644,7 @@ pub(crate) async fn run_scheduled_pass(
     cache_dir: &Path,
     instance_id: &str,
     budget: PassBudget,
+    debit: Option<&crate::journal_consolidator::SizeAccumulator>,
 ) -> Option<PassOutcome> {
     if !fleet_ready(cache_dir) {
         PASSES_GATED.fetch_add(1, Ordering::Relaxed);
@@ -1635,14 +1654,14 @@ pub(crate) async fn run_scheduled_pass(
         );
         return None;
     }
-    Some(run_pass_inner(cache_dir, instance_id, budget, true).await)
+    Some(run_pass_inner(cache_dir, instance_id, budget, true, debit).await)
 }
 
 /// One rotation pass over `cache_dir`: rank the units, claim each in turn, visit from its
 /// cursor, and stop at the budget. Ungated: the scheduled entry is [`run_scheduled_pass`].
 #[cfg(test)]
 pub async fn run_pass(cache_dir: &Path, instance_id: &str, budget: PassBudget) -> PassOutcome {
-    run_pass_inner(cache_dir, instance_id, budget, false).await
+    run_pass_inner(cache_dir, instance_id, budget, false, None).await
 }
 
 async fn run_pass_inner(
@@ -1650,6 +1669,7 @@ async fn run_pass_inner(
     instance_id: &str,
     budget: PassBudget,
     gated: bool,
+    debit: Option<&crate::journal_consolidator::SizeAccumulator>,
 ) -> PassOutcome {
     PASSES.fetch_add(1, Ordering::Relaxed);
     let started = Instant::now();
@@ -1713,6 +1733,7 @@ async fn run_pass_inner(
             &mut outcome,
             gated,
             &mut uploads,
+            debit,
         )
         .await;
         #[cfg(test)]
@@ -2872,7 +2893,7 @@ mod tests {
         let key = "bkt/scn3/fresh-publish";
         let fresh = write_bin(cache, key, 0, 511);
         let gated_before = counters().passes_gated;
-        let mixed = run_scheduled_pass(cache, "host-a:1", big_budget()).await;
+        let mixed = run_scheduled_pass(cache, "host-a:1", big_budget(), None).await;
         let gated_after = counters().passes_gated;
         assert!(
             fresh.exists(),
@@ -2891,9 +2912,11 @@ mod tests {
         // Unknown: no active proxy at all (an empty roster) fails closed.
         let unknown = TempDir::new().unwrap();
         let lone = write_bin(unknown.path(), key, 0, 511);
-        assert!(run_scheduled_pass(unknown.path(), "host-a:1", big_budget())
-            .await
-            .is_none());
+        assert!(
+            run_scheduled_pass(unknown.path(), "host-a:1", big_budget(), None)
+                .await
+                .is_none()
+        );
         assert!(lone.exists(), "an unknown roster must not reclaim");
 
         // Uniform: the same fixture with every active proxy capable runs and reclaims.
@@ -2901,7 +2924,7 @@ mod tests {
         let ucache = uniform.path();
         test_fleet::capable(ucache, now);
         let orphan = write_bin(ucache, key, 0, 511);
-        let ran = run_scheduled_pass(ucache, "host-a:1", big_budget()).await;
+        let ran = run_scheduled_pass(ucache, "host-a:1", big_budget(), None).await;
         let ran = ran.expect("a uniform capable fleet runs the pass");
         assert!(
             !orphan.exists(),

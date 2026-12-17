@@ -172,9 +172,6 @@ impl SeedSpec {
 /// - **`download_coordination.enabled = false`** — the fetcher/waiter layer is
 ///   R7.8's subject. Left on, a single request may take the waiter path and the
 ///   inline revalidation under test never runs.
-/// - **`ram_cache_enabled = false`** — a RAM range hit answers before the disk
-///   lookup, so neither the conditional request nor the serve decision happens.
-///   A test that let RAM answer would pass without reaching any of it.
 /// - **`full_object_check_threshold`** — set below the object size so
 ///   `skip_full_object_check` is true. The range path's *early* full-object
 ///   shortcut can direct-serve with no live-TTL check at all (this spec's R4.1);
@@ -183,7 +180,6 @@ impl SeedSpec {
 pub fn test_config(object_size: u64) -> Arc<Config> {
     let mut config = Config::default();
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.full_object_check_threshold = object_size / 8;
     Arc::new(config)
 }
@@ -193,7 +189,6 @@ pub fn test_config(object_size: u64) -> Arc<Config> {
 pub fn test_config_full_object_checks(object_size: u64) -> Arc<Config> {
     let mut config = Config::default();
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.full_object_check_threshold = object_size * 16;
     Arc::new(config)
 }
@@ -207,7 +202,6 @@ pub fn test_config_coordinated(object_size: u64) -> Arc<Config> {
     let mut config = Config::default();
     config.cache.download_coordination.enabled = true;
     config.cache.download_coordination.wait_timeout_secs = 10;
-    config.cache.ram_cache_enabled = false;
     config.cache.full_object_check_threshold = object_size / 8;
     Arc::new(config)
 }
@@ -240,7 +234,6 @@ pub fn test_config_full_object_checks_with_get_ttl(
 ) -> Arc<Config> {
     let mut config = Config::default();
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.full_object_check_threshold = object_size * 16;
     config.cache.get_ttl = get_ttl;
     Arc::new(config)
@@ -257,8 +250,7 @@ pub fn test_config_full_object_checks_with_get_ttl(
 /// the default 60s `head_ttl`, i.e. measuring nothing about the operator control.
 ///
 /// The RAM **metadata** tier is left ENABLED here (`metadata_cache.enabled`
-/// defaults true, and it is a separate structure from the RAM range cache that
-/// `ram_cache_enabled` gates). That is deliberate: the metadata tier is the one
+/// defaults true). That is deliberate: the metadata tier is the one
 /// consumer that is *not* opted out for `get_ttl: 0` keys, so disabling it would
 /// remove the very tier R2.3 exists to pin.
 pub fn test_config_full_object_checks_with_ttls(
@@ -268,7 +260,6 @@ pub fn test_config_full_object_checks_with_ttls(
 ) -> Arc<Config> {
     let mut config = Config::default();
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.full_object_check_threshold = object_size * 16;
     config.cache.get_ttl = get_ttl;
     config.cache.head_ttl = head_ttl;
@@ -282,8 +273,6 @@ impl Fixture {
 
         let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
             cache_dir,
-            config.cache.ram_cache_enabled,
-            config.cache.max_ram_cache_size,
             config.cache.max_cache_size,
             CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -304,7 +293,6 @@ impl Fixture {
             config.cache.compression_batch_size,
             config.cache.evaluate_conditions_from_cache,
             Duration::from_secs(10),
-            64,
             Duration::from_secs(5),
         ));
 
@@ -377,6 +365,11 @@ impl Fixture {
     /// about an entry the cache cannot serve, and would pass or fail for reasons
     /// unrelated to the requirement under test.
     pub fn seed(&self, cache_key: &str, spec: &SeedSpec) -> String {
+        self.seed_with_fill(cache_key, spec, OLD_FILL)
+    }
+    /// [`Self::seed`], with each extent's bytes all `fill`, so two seeded versions of one key
+    /// have bytes a test can tell apart.
+    pub fn seed_with_fill(&self, cache_key: &str, spec: &SeedSpec, fill: u8) -> String {
         assert!(
             !spec.extents.is_empty(),
             "fixture must seed at least one extent"
@@ -388,7 +381,7 @@ impl Fixture {
 
         let mut range_specs = Vec::new();
         for (start, end) in spec.extents.iter().copied() {
-            let body = vec![OLD_FILL; (end - start + 1) as usize];
+            let body = vec![fill; (end - start + 1) as usize];
             let relative = Self::bin_relative(cache_key, start, end);
             let path = self
                 .cache_manager
@@ -560,7 +553,6 @@ impl Fixture {
     }
 
     /// Drive the real mainline **range** handler.
-    #[allow(clippy::too_many_arguments)]
     pub async fn range_get(
         &self,
         cache_key: &str,
@@ -584,7 +576,6 @@ impl Fixture {
 
     /// As [`Self::range_get`], with the request target given explicitly, so a
     /// presigned URL's query string reaches the handler.
-    #[allow(clippy::too_many_arguments)]
     pub async fn range_get_with_uri(
         &self,
         cache_key: &str,

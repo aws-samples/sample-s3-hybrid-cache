@@ -30,7 +30,6 @@ fn defaults() -> GlobalDefaults {
         read_cache_enabled: true,
         write_cache_enabled: true,
         compression_enabled: true,
-        ram_cache_enabled: true,
         evaluate_conditions_from_cache: true,
         upstream_first_byte_timeout: Duration::from_secs(5),
     }

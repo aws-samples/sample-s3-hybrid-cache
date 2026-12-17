@@ -119,7 +119,7 @@ impl ShutdownCoordinator {
         }
 
         // Perform shutdown with timeout
-        match timeout(self.shutdown_timeout, self.perform_shutdown()).await {
+        let result = match timeout(self.shutdown_timeout, self.perform_shutdown()).await {
             Ok(result) => match result {
                 Ok(()) => {
                     info!("Graceful shutdown completed successfully");
@@ -139,9 +139,34 @@ impl ShutdownCoordinator {
                     "Graceful shutdown timeout".to_string(),
                 ))
             }
-        }
+        };
+        self.close_grouped_journal_appends();
+        result
     }
 
+    /// Fail every GET-miss fill commit still waiting for a grouped journal append, and every
+    /// later one, so each removes its unjournalled `.bin` while the runtime still runs it.
+    /// Without this, a commit still queued when the process exits is dropped with the runtime
+    /// after its rename: its `.bin` is named by no journal line, and while the key has no
+    /// `.meta`, every later fill of it is dropped until that file is older than the orphan
+    /// rotation's publish window (600 s). Runs after the shutdown operations, whether or not
+    /// they finished in time, so the commits queued until then were written.
+    fn close_grouped_journal_appends(&self) {
+        if let Some(journal_consolidator) = &self.journal_consolidator {
+            let failed = journal_consolidator
+                .journal_manager()
+                .close_grouped_appends();
+            if failed > 0 {
+                info!(
+                    "Grouped journal appends closed for shutdown: {} waiting fill commits failed \
+                     and remove their range files",
+                    failed
+                );
+            } else {
+                debug!("Grouped journal appends closed for shutdown: none waiting");
+            }
+        }
+    }
     /// Perform the actual shutdown operations
     async fn perform_shutdown(&self) -> Result<()> {
         info!("Performing shutdown operations");
@@ -393,6 +418,106 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    /// A grouped fill's journal entry, for the shutdown test below.
+    fn shutdown_test_entry(key: &str) -> crate::journal_manager::JournalEntry {
+        let now = std::time::SystemTime::now();
+        crate::journal_manager::JournalEntry {
+            timestamp: now,
+            instance_id: "shutdown-test-instance".to_string(),
+            cache_key: key.to_string(),
+            range_spec: crate::cache_types::RangeSpec {
+                start: 0,
+                end: 1023,
+                file_path: "shutdown_test_0-1023.bin".to_string(),
+                compression_algorithm: crate::compression::CompressionAlgorithm::Lz4,
+                compressed_size: 1024,
+                uncompressed_size: 1024,
+                created_at: now,
+                last_accessed: now,
+                access_count: 1,
+                staged: None,
+                unservable: false,
+                file_identity: None,
+            },
+            operation: crate::journal_manager::JournalOperation::Add,
+            range_file_path: String::new(),
+            metadata_version: 1,
+            new_ttl_secs: None,
+            object_ttl_secs: Some(3600),
+            access_increment: None,
+            object_metadata: None,
+            fill_witness: None,
+        }
+    }
+    /// `initiate_shutdown` closes the grouped journal appends of the consolidator it was given:
+    /// fills queued behind a batch still being written fail, and so does a later one, so each
+    /// removes its range file while the runtime still runs it. The consolidator and the hybrid
+    /// writer share one `JournalManager`, so the fills here append through the consolidator's.
+    ///
+    /// RED SIDE: `initiate_shutdown` without its close: the queued fills are written once the
+    /// paused batch ends, and the later fill is written too. Vacuity: the first fill's batch is
+    /// paused 3 s at its journal-lock acquisition, across the 500 ms shutdown, so the two after
+    /// it are queued when the close runs; it must still complete.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn initiate_shutdown_fails_the_consolidators_queued_grouped_fills() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let journal_manager = Arc::new(crate::journal_manager::JournalManager::new(
+            temp.path().to_path_buf(),
+            "shutdown-test-instance".to_string(),
+        ));
+        let consolidator = Arc::new(JournalConsolidator::new(
+            temp.path().to_path_buf(),
+            Arc::clone(&journal_manager),
+            Arc::new(crate::metadata_lock_manager::MetadataLockManager::new(
+                temp.path().to_path_buf(),
+                Duration::from_secs(30),
+                3,
+            )),
+            crate::journal_consolidator::ConsolidationConfig::default(),
+        ));
+        let dir = temp.path().join("metadata").join("_journals");
+        let _seam = crate::journal_manager::group_commit_seam::watch(
+            &dir,
+            Some(Duration::from_secs(3)),
+            None,
+        );
+        let mut tasks = Vec::new();
+        for i in 0..3 {
+            let jm = Arc::clone(&journal_manager);
+            let key = format!("shutdown-bucket/f{i}");
+            tasks.push(tokio::spawn(async move {
+                let r = jm
+                    .append_fill_entry_grouped(&key, shutdown_test_entry(&key))
+                    .await;
+                (key, r)
+            }));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let mut coordinator = ShutdownCoordinator::new(Duration::from_millis(500));
+        coordinator.set_journal_consolidator(Arc::clone(&consolidator));
+        let shutdown = coordinator.initiate_shutdown().await;
+        let later = journal_manager
+            .append_fill_entry_grouped(
+                "shutdown-bucket/late",
+                shutdown_test_entry("shutdown-bucket/late"),
+            )
+            .await;
+        let mut outcomes = Vec::new();
+        for t in tasks {
+            outcomes.push(t.await.unwrap());
+        }
+        println!("shutdown {shutdown:?}; outcomes {outcomes:?}; later {later:?}");
+        assert!(
+            outcomes[0].1.is_ok(),
+            "fixture precondition: the fill whose batch was paused across the shutdown completes"
+        );
+        assert!(
+            outcomes[1..].iter().all(|(_, r)| r.is_err()) && later.is_err(),
+            "INITIATE_SHUTDOWN DID NOT CLOSE THE CONSOLIDATOR'S GROUPED JOURNAL APPENDS: queued \
+             {:?}, later {later:?}",
+            &outcomes[1..]
+        );
+    }
     #[tokio::test]
     async fn test_initiate_shutdown_broadcasts_to_subscriber() {
         let coordinator = ShutdownCoordinator::new(Duration::from_secs(5));

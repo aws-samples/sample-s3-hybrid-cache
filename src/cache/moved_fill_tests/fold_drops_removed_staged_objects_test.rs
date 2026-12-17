@@ -73,8 +73,6 @@ async fn manager(cache_dir: &Path, max_cache_size: u64) -> CacheManager {
     }
     let m = CacheManager::new_with_shared_storage(
         cache_dir.to_path_buf(),
-        false,
-        0,
         max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -95,7 +93,6 @@ async fn manager(cache_dir: &Path, max_cache_size: u64) -> CacheManager {
         1_048_576,
         false,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     );
     // Installs the journal components, as production's startup does before `initialize`.
@@ -347,7 +344,7 @@ async fn graduation_leaves_the_fold_within_one_rotation() {
     fold_rotation(&m).await;
     let before = staged_fold_bytes(dir).await;
 
-    let graduated = m.refresh_write_cache_ttl(key).await.unwrap();
+    let graduated = m.refresh_write_cache_ttl(key, None).await.unwrap();
     assert!(graduated, "fixture: the first GET graduates the object");
     assert_eq!(
         staged_bytes_on_disk(dir, key),
@@ -678,7 +675,7 @@ async fn a_graduation_leaves_the_fold_at_the_next_pass_though_its_shard_is_not_n
     let before = staged_fold_bytes(dir).await;
 
     assert!(
-        m.refresh_write_cache_ttl(&target).await.unwrap(),
+        m.refresh_write_cache_ttl(&target, None).await.unwrap(),
         "fixture: the first GET graduates the object"
     );
     assert_eq!(
@@ -883,7 +880,7 @@ async fn a_backfill_graduation_at_epoch_1_marks_its_shard_and_writes_no_journal_
         "fixture: a staged entry with no effective Last-Modified"
     );
     assert!(
-        !m.refresh_write_cache_ttl(&target).await.unwrap(),
+        !m.refresh_write_cache_ttl(&target, None).await.unwrap(),
         "fixture: the mainline graduation defers without a Last-Modified"
     );
 

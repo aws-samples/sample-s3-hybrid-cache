@@ -91,8 +91,9 @@ took the lock, so it never waits for another I/O thread while other proxies wait
 The other locks follow the same rule. Reserving and releasing danger-band bytes queue on the
 reservation lock, so at most one thread per proxy waits on it. A multipart completion polls its
 upload's lock instead of blocking a request thread on it. A request waiting for a metadata slot
-lock polls it until `lock_acquire_wait_budget` expires, so it holds no I/O thread between
-attempts.
+lock tries it with non-blocking attempts until `lock_acquire_wait_budget` expires or, for a
+retrying operation, until its `lock_max_retries` retries run out, so it holds no I/O thread
+between attempts.
 
 **Each of `nolock`, `local_lock=flock` and `local_lock=all` makes locks host-local.** Every proxy
 then takes the "same" lock at once and believes it holds it alone, which produces concurrent
@@ -199,7 +200,7 @@ FSx for OpenZFS and EFS differ on these options. For FSx for NetApp ONTAP, the [
 [single-flow traffic to 5 Gbps](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-network-bandwidth.html)
 (about 625 MB/s) outside a cluster placement group, which is unavailable for a managed endpoint.
 The mount then limits disk-cache reads to roughly 625 MB/s per proxy, whatever throughput tier
-the file system has. RAM cache hits never touch the mount and are unaffected.
+the file system has. Reads the page cache answers never touch the mount and are unaffected.
 
 Encryption at rest comes from the cache volume: enable EFS or FSx encryption at rest, EBS volume
 encryption, or block-device encryption such as dm-crypt. See
@@ -316,8 +317,9 @@ Consequences:
 - **A stalled consolidator accumulates journals.** Watch
   `consolidation.last_consolidation_timestamp` on `/metrics`. If it stops advancing, metadata
   updates are piling up unapplied.
-- **Cache-hit updates are buffered before they reach the journal.** The buffer flushes every 5
-  seconds, or sooner when it holds 10,000 distinct entries, and neither value is configurable. A hit on
+- **Cache-hit updates are buffered before they reach the journal.** The buffer flushes every 30
+  seconds, at the proxy's own offset within the period, chosen when the proxy starts, or sooner
+  when it holds 10,000 distinct entries, and neither value is configurable. A hit on
   one proxy therefore reaches another proxy's eviction decisions only after that flush and the
   next consolidation cycle. Despite its name, `ram_cache_flush_interval` does not drive this
   flush. It sets the width of the cross-proxy activity window that eviction consults, which is
@@ -329,12 +331,25 @@ Consequences:
   updates once more than 5 minutes old, and logs a warning naming the file. Those objects are
   fetched from S3 again.
 
-Lock acquisition retries up to `lock_max_retries` times (default `5`), with exponential backoff
-between attempts. The retry count is the whole bound; there is no time limit.
-`cache.metadata_lock_retry_exhausted_total` on `/metrics` counts the callers that used up their
-retries and gave up. A request waiting for a metadata slot lock is bounded by
-`lock_acquire_wait_budget` instead, as described under
-[advisory file locks](#2-advisory-file-locks-must-be-enforced-across-hosts).
+A retrying lock acquisition, such as a PUT cached on write or an invalidation, retries up to
+`lock_max_retries` times (default `5`), with exponential backoff between attempts: 100 ms
+doubling to at most 5 s, about 3.1 s in all at the default. Between attempts it waits behind
+this proxy's other waiters for the same lock and passes its turn on after each refused
+attempt. `cache.metadata_lock_retry_exhausted_total` on `/metrics` counts the callers whose
+retries ran out. The other acquisitions, such as range fills, wait for at most
+`lock_acquire_wait_budget`, as described under
+[advisory file locks](#2-advisory-file-locks-must-be-enforced-across-hosts), and
+`metadata_lock_wait_budget_expired_total` counts those that gave up.
+
+On a streamed cache miss, the proxy writes each part to the cache volume as it passes to the
+client, so the download runs at most as fast as the volume writes. The proxy then records each
+written part so later reads can find it, one part of an object at a time, and on a streamed miss
+it does this after the client has its response. A part recorded within
+`cache.shared_storage.lock_acquire_wait_budget` is available to later reads. Any other part is
+fetched from S3 on its next read and recorded then, so a large object read quickly by one client
+can take more than one read to cache in full.
+[Caching a large object on its first read](AWS_DEPLOYMENT.md#caching-a-large-object-on-its-first-read)
+gives the rates at which one object cached in full on EFS and FSx for OpenZFS.
 
 **Metadata locks are never taken from their holder.** There is no staleness timeout and no
 takeover: a contended lock is retried, and nothing more. The kernel releases a `flock` when the
@@ -536,7 +551,7 @@ journalctl -u s3-proxy | grep -i validation
 
 ## Sizing the metadata rate
 
-Every request that misses a proxy's RAM metadata cache reads a `.meta` file from the cache volume, and a cache miss writes one as well. Whether the volume can serve that read rate depends on its storage type (EFS, FSx, an on-premises NFS server) and on how many proxies share it. Measure the volume before sizing a fleet on it.
+Requests read `.meta` files from the cache volume: a GET served from the cache opens its object's `.meta` there several times, and a HEAD opens it when the RAM metadata cache misses. A cache miss writes one as well. Whether the volume can serve that read rate depends on its storage type (EFS, FSx, an on-premises NFS server) and on how many proxies share it. Measure the volume before sizing a fleet on it.
 
 **The storage type is an input with no default.** Rates do not carry across storage types, and on some a growing fleet lowers the aggregate rate. A figure from one storage type applied to another is wrong with nothing to signal it. A figure for one throughput tier or HA configuration does not carry to another of the same type either. [AWS deployment](AWS_DEPLOYMENT.md#sizing-the-metadata-rate) lists measured rates for EFS and FSx.
 
@@ -570,7 +585,7 @@ h ≥ 1 − A(I) / R
 
 where `R` is the fleet's metadata demand in operations per second and `h` is the fraction of it served from RAM. Count `R` as at least the request rate that reads metadata (GET and HEAD, hit or miss); misses also write metadata, so the true demand is higher, and so is the required `h`.
 
-**Check `h` on the running fleet**, per proxy over a window, as `metadata_cache_hits / (metadata_cache_hits + metadata_cache_misses)` from `/metrics` ([Metadata cache tier](METRICS_REFERENCE.md#metadata-cache-tier)). The metadata cache is per process, so each proxy has its own `h`. Two settings raise it ([Metadata cache](CONFIGURATION.md#metadata-cache)). `cache.metadata_cache.max_entries` (default 100,000) holds more objects. `cache.metadata_cache.refresh_interval` (default `5s`) sets how often a cached entry is re-read from the volume, so a hot object costs one volume read per proxy per interval. `h` depends on how often your workload re-reads the same objects, so measure it rather than predicting it.
+**Check `h` on the running fleet**, per proxy over a window, as `metadata_cache_hits / (metadata_cache_hits + metadata_cache_misses)` from `/metrics` ([Metadata cache tier](METRICS_REFERENCE.md#metadata-cache-tier)). Leave headroom over `R(1 − h)`: the ratio counts lookups in the RAM metadata cache, and a GET served from the cache also opens its `.meta` on the volume. The metadata cache is per process, so each proxy has its own `h`. Two settings raise it ([Metadata cache](CONFIGURATION.md#metadata-cache)). `cache.metadata_cache.max_entries` (default 100,000) holds more objects. `cache.metadata_cache.refresh_interval` (default `5s`) sets how often a cached entry is re-read from the volume, so a hot object costs one volume read per proxy per interval. `h` depends on how often your workload re-reads the same objects, so measure it rather than predicting it.
 
 ## Scanner concurrency
 
@@ -601,9 +616,11 @@ the limiter per proxy; see the [write_cache metrics](METRICS_REFERENCE.md#write_
 ## Orphan recovery
 
 An orphan is a range (`.bin`) file that no `.meta` lists, left by a crashed writer or by an
-invalidation that removed the metadata. Eviction never selects it and its bytes are not in
-`cache.total_cache_size`, so disk usage on the cache volume can exceed what
-`cache.total_cache_size` reports by the bytes orphans hold.
+invalidation that removed the metadata. Eviction never selects it. A range fill counts its file
+in `cache.total_cache_size` when it writes it, and the reclamation rotation below subtracts the
+file when it removes it. A full validation scan counts only the ranges a `.meta` lists, so
+after one, disk usage on the cache volume can exceed what `cache.total_cache_size` reports by
+the bytes orphans hold.
 
 The orphan reclamation rotation removes them. It is safe only while every proxy writing to the
 cache volume holds the object's metadata lock from publishing a range file until it has
@@ -656,7 +673,7 @@ journalctl -u s3-proxy | grep 'Orphan reclaim:'
 | `consolidation.last_consolidation_timestamp` stops advancing | Consolidator stalled; metadata updates accumulating in journals |
 | WARN `Discarded unapplied journal of a stopped process on this host` at startup | A proxy on this host stopped without its final consolidation, and neither a peer nor the restarted proxy's own consolidation applied all of its journal first. On a fleet the file usually holds only lines no proxy could apply. On a single proxy its last few seconds of cache fills were not recorded, so those objects are fetched from S3 again and their range files are left for [orphan recovery](#orphan-recovery) |
 | `cache.metadata_lock_retry_exhausted_total` climbing | Metadata slot-lock contention: callers are using up `lock_max_retries` and giving up. Raise `lock_max_retries`, or lengthen `consolidation_interval` so the consolidator competes for the same slots less often. `atomic_metadata.metadata_lock_hold_time_ms_total` divided by `metadata_lock_acquisitions_successful` shows whether the holds themselves are slow, which points at volume latency instead |
-| `atomic_metadata.metadata_lock_wait_budget_expired_total` climbing | Metadata slot-lock contention on the budgeted path: requests give up after `lock_acquire_wait_budget` instead of waiting. The client sees a retryable error and nothing was written. Raise the budget to favor waiting over failing, or reduce how long holds last; the same hold-time division as the row above separates contention from a slow volume |
+| `atomic_metadata.metadata_lock_wait_budget_expired_total` climbing | Metadata slot-lock contention: acquisitions that use the budget give up after `lock_acquire_wait_budget` instead of waiting, for the lock itself or for their turn in the proxy's queue for it. Nothing was written, and what the client sees depends on the operation ([Metadata lock timing](CONFIGURATION.md#metadata-lock-timing)). Raise the budget to favor waiting over failing, or reduce how long holds last; the same hold-time division as the row above separates contention from a slow volume |
 | `eviction_coordination.stale_locks_recovered` climbing | Read cache eviction passes holding the lock longer than `eviction_lock_timeout`, with a peer retrying as one ends. A write cache pass stops at that time and counts here only when its last stage runs past it. No two proxies ran a pass at once |
 | Tracked size above actual disk usage | [Concurrent-write over-counting](#concurrent-write-over-counting) during a cold-cache stampede. Bounded by the number of proxies and corrected by the re-grounding passes |
 | Disk-cache reads capped near 625 MB/s per proxy on FSx | `nconnect` missing; one TCP flow hitting the EC2 5 Gbps single-flow limit |

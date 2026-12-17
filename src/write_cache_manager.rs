@@ -236,9 +236,8 @@ pub struct WriteCacheManager {
     ///
     /// Counts graduations this instance performed, so it is **not** a fleet-wide total
     /// and is not the accounting authority (that is Size_State's `write_cache_size`,
-    /// moved by the `Graduation` journal entry under the consolidation lock). Two
-    /// proxies racing the same key can both count here while only one decrement is
-    /// applied; that is expected and is why this is an observability counter.
+    /// debited by the graduating GET itself under the key's slot lock, in
+    /// `CacheManager::refresh_write_cache_ttl`). It is an observability counter.
     ///
     /// Spec: write-cache-accounting-and-eviction. Requirements: 8.3
     graduations_total: Arc<AtomicU64>,
@@ -483,7 +482,7 @@ impl WriteCacheManager {
     }
 
     /// Increment the cumulative graduation counter. Called once per graduation this
-    /// instance performs, at the point the `Graduation` journal entry is written.
+    /// instance performs, beside the graduation's `write_cache_size` debit.
     ///
     /// Spec: write-cache-accounting-and-eviction. Requirements: 8.3
     pub(crate) fn increment_graduations(&self) {
@@ -716,8 +715,8 @@ impl WriteCacheManager {
     /// and to debit `write_cache_size` unconditionally. **That was the first version of
     /// this code and it was wrong.** The filter runs at *collection* time; this function
     /// re-reads the `.meta` and the entry may have graduated in between — a first GET on
-    /// any instance clears the flag and appends a `Graduation` entry, which debits the
-    /// write-cache figure by these same bytes.
+    /// any instance clears the flag and debits the write-cache figure by these same bytes
+    /// itself, under the key's slot lock (`CacheManager::refresh_write_cache_ttl`).
     ///
     /// An unconditional debit therefore removes those bytes **twice**, driving
     /// `write_cache_size` toward undershoot. Undershoot is the more dangerous direction
@@ -906,8 +905,8 @@ impl WriteCacheManager {
                 // unconditional — the bytes left the disk either way — but the
                 // write-cache debit is conditional on the range still being staged,
                 // exactly as read-tier eviction's Step 5 does it. A graduated entry has
-                // already had its write-cache bytes debited by its `Graduation` entry, so
-                // debiting again here would remove them twice.
+                // already had its write-cache bytes debited by the GET that graduated it,
+                // so debiting again here would remove them twice.
                 for (start, end, compressed_size, _path, counts_as_staged) in &deleted_ranges {
                     // `subtract_range` rather than `subtract`, so the range's dedup
                     // entry is released along with its bytes and a later re-cache of
@@ -1835,8 +1834,8 @@ mod tests {
     /// to debit the write-cache figure unconditionally here — everything reaching
     /// `evict_write_cached_object` was staged when it was picked. But the filter runs at
     /// *collection* time and this function re-reads the `.meta`, so a first GET on any
-    /// instance can clear the flag in between and append a `Graduation` entry that debits
-    /// these same bytes. Debiting again is a double subtraction, and it drives
+    /// instance can clear the flag in between, debiting these same bytes as it does so.
+    /// Debiting again is a double subtraction, and it drives
     /// `write_cache_size` toward **undershoot** — the direction that silently over-admits
     /// instead of refusing.
     ///

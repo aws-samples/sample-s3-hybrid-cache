@@ -32,7 +32,7 @@ async fn test_lock_acquisition_performance() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let cache_dir = temp_dir.path().to_path_buf();
 
-    let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+    let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
     // Measure lock acquisition time over multiple iterations
     let iterations = 100;
@@ -102,7 +102,7 @@ async fn test_lock_release_performance() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let cache_dir = temp_dir.path().to_path_buf();
 
-    let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+    let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
     // Measure lock release time over multiple iterations
     let iterations = 100;
@@ -166,7 +166,7 @@ async fn test_stale_lock_check_performance() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let cache_dir = temp_dir.path().to_path_buf();
 
-    let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+    let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
     // Create locks directory and stale lock file
     std::fs::create_dir_all(cache_dir.join("locks")).expect("Failed to create locks directory");
@@ -244,7 +244,7 @@ async fn test_acquire_release_cycle_performance() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let cache_dir = temp_dir.path().to_path_buf();
 
-    let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+    let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
     // Measure full acquire-release cycle time
     let iterations = 100;
@@ -315,7 +315,7 @@ async fn test_performance_regression_baseline() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let cache_dir = temp_dir.path().to_path_buf();
 
-    let cache_manager = CacheManager::new_with_defaults(cache_dir.clone(), false, 0);
+    let cache_manager = CacheManager::new_with_defaults(cache_dir.clone());
 
     let iterations = 50;
 
@@ -393,8 +393,7 @@ async fn test_multiple_instances_under_load() {
         let test_duration = duration;
 
         join_set.spawn(async move {
-            let cache_manager =
-                CacheManager::new_with_defaults(cache_dir.as_ref().clone(), false, 0);
+            let cache_manager = CacheManager::new_with_defaults(cache_dir.as_ref().clone());
 
             let mut successful_acquisitions = 0;
             let mut failed_acquisitions = 0;

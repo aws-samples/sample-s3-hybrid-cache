@@ -97,6 +97,10 @@ pub fn resolver_options(strategy: crate::config::DnsIpStrategy) -> ResolverOpts 
 /// matched against the end of the hostname.  All other keys are exact
 /// matches.  At resolve time exact wins first, then the longest matching
 /// suffix.
+///
+/// Host names are case-insensitive and may carry a trailing dot (the root label), so keys
+/// and looked-up names are both ASCII-lowercased with one trailing dot removed
+/// (`normalise_host`). A name listed here therefore never reaches DNS in any spelling.
 #[derive(Debug, Clone)]
 pub struct EndpointOverrides {
     exact: HashMap<String, Vec<IpAddr>>,
@@ -104,13 +108,67 @@ pub struct EndpointOverrides {
     suffixes: Vec<(String, Vec<IpAddr>)>,
 }
 
+/// The spelling `endpoint_overrides` compares on: ASCII-lowercase, one trailing dot removed.
+/// A lone `.` is kept, so the key `*.` stays a suffix of `.` and is not widened to `*`.
+pub(crate) fn normalise_host(name: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = match name.strip_suffix('.') {
+        Some(rest) if !rest.is_empty() => rest,
+        _ => name,
+    };
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    }
+}
+/// Whether `key` is a suffix key whose suffix, normalised, is nothing but dots (`*.`, `*..`).
+/// Such a suffix can only end a name with an empty label, and no host name has one, so the key
+/// matches no host. Before 3.1.0's case and trailing-dot matching, `*.` matched every name
+/// written with a trailing dot. `*` alone has an empty suffix and is not one of these.
+fn is_degenerate_suffix_key(key: &str) -> bool {
+    key.strip_prefix('*').is_some_and(|suffix| {
+        !suffix.is_empty() && normalise_host(suffix).bytes().all(|b| b == b'.')
+    })
+}
+/// Keys [`warn_degenerate_suffix_key_once`] has logged. Every listener parses the same
+/// `endpoint_overrides` map at startup, so without this the WARN would repeat once per parse.
+static DEGENERATE_KEYS_WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+fn warn_degenerate_suffix_key_once(key: &str) {
+    let mut warned = DEGENERATE_KEYS_WARNED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if warned.iter().any(|k| k == key) {
+        return;
+    }
+    warned.push(key.to_string());
+    warn!(
+        "endpoint_overrides key '{}' matches no host name and is ignored",
+        key
+    );
+}
 impl EndpointOverrides {
     /// Parse from the raw config map.
+    ///
+    /// Two keys that normalise to the same name keep one entry and log one WARN naming both
+    /// spellings. The spelling that is already its normalised form wins; failing that, the
+    /// lexicographically smaller one. Keys are visited in sorted order, so the winner does
+    /// not depend on `HashMap` iteration order.
+    ///
+    /// A suffix key of dots alone (`*.`) matches no host name: it is not installed, and one
+    /// WARN per process names it.
     pub fn from_config(raw: &HashMap<String, Vec<String>>) -> Self {
-        let mut exact = HashMap::new();
-        let mut suffixes: Vec<(String, Vec<IpAddr>)> = Vec::new();
+        let mut exact: HashMap<String, Vec<IpAddr>> = HashMap::new();
+        let mut suffix_map: HashMap<String, Vec<IpAddr>> = HashMap::new();
+        // Normalised name -> the spelling whose entry is kept, for the duplicate WARN.
+        let mut kept_spelling: HashMap<(bool, String), String> = HashMap::new();
+        let mut sorted: Vec<(&String, &Vec<String>)> = raw.iter().collect();
+        sorted.sort_by(|a, b| a.0.cmp(b.0));
 
-        for (hostname, ip_strings) in raw {
+        for (hostname, ip_strings) in sorted {
+            if is_degenerate_suffix_key(hostname) {
+                warn_degenerate_suffix_key_once(hostname);
+                continue;
+            }
             let mut ips = Vec::new();
             for ip_str in ip_strings {
                 match ip_str.parse::<IpAddr>() {
@@ -126,26 +184,52 @@ impl EndpointOverrides {
             if ips.is_empty() {
                 continue;
             }
-            if let Some(suffix) = hostname.strip_prefix('*') {
-                info!("Endpoint suffix override: *{} -> {:?}", suffix, ips);
-                suffixes.push((suffix.to_string(), ips));
+            let (is_suffix, name) = match hostname.strip_prefix('*') {
+                Some(suffix) => (true, normalise_host(suffix).into_owned()),
+                None => (false, normalise_host(hostname).into_owned()),
+            };
+            let slot = (is_suffix, name.clone());
+            if let Some(kept) = kept_spelling.get(&slot) {
+                let replace = hostname.as_str()
+                    == if is_suffix {
+                        format!("*{name}")
+                    } else {
+                        name.clone()
+                    };
+                warn!(
+                    "endpoint_overrides has two keys for one name ('{}' and '{}'); keeping '{}'",
+                    kept,
+                    hostname,
+                    if replace { hostname } else { kept }
+                );
+                if !replace {
+                    continue;
+                }
+            }
+            kept_spelling.insert(slot, hostname.clone());
+            if is_suffix {
+                info!("Endpoint suffix override: *{} -> {:?}", name, ips);
+                suffix_map.insert(name, ips);
             } else {
-                info!("Endpoint override: {} -> {:?}", hostname, ips);
-                exact.insert(hostname.clone(), ips);
+                info!("Endpoint override: {} -> {:?}", name, ips);
+                exact.insert(name, ips);
             }
         }
-        suffixes.sort_by_key(|b| std::cmp::Reverse(b.0.len()));
+        let mut suffixes: Vec<(String, Vec<IpAddr>)> = suffix_map.into_iter().collect();
+        suffixes.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
 
         Self { exact, suffixes }
     }
 
-    /// Resolve a hostname against overrides.  Returns `None` if no match.
+    /// Resolve a hostname against overrides.  Returns `None` if no match. The name is
+    /// compared ASCII-lowercased and without one trailing dot.
     pub fn resolve(&self, endpoint: &str) -> Option<&Vec<IpAddr>> {
-        if let Some(ips) = self.exact.get(endpoint) {
+        let name = normalise_host(endpoint);
+        if let Some(ips) = self.exact.get(name.as_ref()) {
             return Some(ips);
         }
         for (suffix, ips) in &self.suffixes {
-            if endpoint.ends_with(suffix.as_str()) {
+            if name.ends_with(suffix.as_str()) {
                 return Some(ips);
             }
         }
@@ -177,7 +261,7 @@ impl EndpointOverrides {
     /// Exact entries get a distributor at startup; a host matched only by a
     /// suffix entry gets one on first use through `register_endpoint`.
     pub(crate) fn is_exact(&self, endpoint: &str) -> bool {
-        self.exact.contains_key(endpoint)
+        self.exact.contains_key(normalise_host(endpoint).as_ref())
     }
 }
 
@@ -698,14 +782,14 @@ impl NameLookup {
         self.registered
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(name)
+            .contains(normalise_host(name).as_ref())
     }
 
     fn mark_registered(&self, name: &str) {
         self.registered
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(name.to_string());
+            .insert(normalise_host(name).into_owned());
     }
 
     /// The remembered failure for `name`, unless the name is registered.
@@ -805,7 +889,12 @@ pub struct ConnectionPoolManager {
     overrides: EndpointOverrides,
     /// `connection_pool.endpoint_overrides_tls12_only`: offer override-matched hosts TLS 1.2 only.
     endpoint_overrides_tls12_only: bool,
-    /// Per-endpoint IP distributors for round-robin request distribution
+    /// Per-endpoint IP distributors for round-robin request distribution.
+    ///
+    /// This map, `resolved_ips` and `last_dns_refresh` are keyed by [`normalise_host`] of the
+    /// hostname, and every method that takes a hostname normalises it, so the spellings of one
+    /// name (letter case, a trailing dot) share one distributor, one registration and one
+    /// health exclusion.
     pub ip_distributors: HashMap<String, IpDistributor>,
     /// Resolved IPs per endpoint (for DNS refresh tracking)
     resolved_ips: HashMap<String, Vec<IpAddr>>,
@@ -920,7 +1009,11 @@ impl ConnectionPoolManager {
     /// (already registered, an exact `endpoint_overrides` entry, or the cap reached).
     pub(crate) fn begin_registration(&self, endpoint: &str) -> Option<Arc<NameLookup>> {
         // Skip if already registered or seeded at startup from an exact override
-        if self.resolved_ips.contains_key(endpoint) || self.overrides.is_exact(endpoint) {
+        if self
+            .resolved_ips
+            .contains_key(normalise_host(endpoint).as_ref())
+            || self.overrides.is_exact(endpoint)
+        {
             return None;
         }
         // Cap: prevent unbounded growth of registered endpoints. Suffix-override
@@ -942,7 +1035,9 @@ impl ConnectionPoolManager {
     /// A failed lookup stores nothing. Registrations of one host that overlap in time
     /// store the result once.
     pub(crate) fn finish_registration(&mut self, endpoint: &str, result: Result<Vec<IpAddr>>) {
-        if self.resolved_ips.contains_key(endpoint)
+        if self
+            .resolved_ips
+            .contains_key(normalise_host(endpoint).as_ref())
             || self.resolved_ips.len() >= self.max_registered_endpoints
         {
             return;
@@ -1042,6 +1137,8 @@ impl ConnectionPoolManager {
         new_ip_addresses: Vec<IpAddr>,
         health_tracker: Option<&IpHealthTracker>,
     ) {
+        let endpoint = normalise_host(endpoint);
+        let endpoint = endpoint.as_ref();
         self.lookup.mark_registered(endpoint);
         self.resolved_ips
             .insert(endpoint.to_string(), new_ip_addresses.clone());
@@ -1116,7 +1213,7 @@ impl ConnectionPoolManager {
     /// fallback to hostname-based resolution.
     pub fn get_distributed_ip(&self, endpoint: &str) -> Option<IpAddr> {
         self.ip_distributors
-            .get(endpoint)
+            .get(normalise_host(endpoint).as_ref())
             .and_then(|d| d.select_ip())
     }
 
@@ -1131,7 +1228,7 @@ impl ConnectionPoolManager {
     /// - 1 IP → pin both arms to the same IP (separate connections)
     /// - 0 IPs → run both arms unpinned
     pub(crate) fn get_distinct_distributed_ips(&self, host: &str, n: usize) -> Vec<IpAddr> {
-        let distributor = match self.ip_distributors.get(host) {
+        let distributor = match self.ip_distributors.get(normalise_host(host).as_ref()) {
             Some(d) => d,
             None => return Vec::new(),
         };
@@ -1251,7 +1348,8 @@ impl ConnectionPoolManager {
     /// or widening the field's visibility. This seam is the narrower of the two.
     #[cfg(test)]
     pub(crate) fn seed_resolved_ips_for_test(&mut self, endpoint: &str, ips: Vec<IpAddr>) {
-        self.resolved_ips.insert(endpoint.to_string(), ips);
+        self.resolved_ips
+            .insert(normalise_host(endpoint).into_owned(), ips);
     }
 
     /// NAMED TEST SEAM. Make `NameLookup::resolve` answer `ips` for `name` in place of
@@ -1361,7 +1459,8 @@ impl ConnectionPoolManager {
 
     /// Get mutable reference to a distributor for IP exclusion.
     pub(crate) fn get_distributor_mut(&mut self, endpoint: &str) -> Option<&mut IpDistributor> {
-        self.ip_distributors.get_mut(endpoint)
+        self.ip_distributors
+            .get_mut(normalise_host(endpoint).as_ref())
     }
 
     /// Get per-IP connection distribution statistics for all endpoints with active distributors.
@@ -2494,6 +2593,92 @@ mod tests {
         assert!(!eo2.is_empty());
     }
 
+    fn mixed_case_overrides() -> EndpointOverrides {
+        let mut raw = HashMap::new();
+        raw.insert(
+            "s3.us-west-2.amazonaws.com".to_string(),
+            vec!["10.0.1.100".to_string()],
+        );
+        raw.insert(
+            "*.accesspoint.s3-global.amazonaws.com".to_string(),
+            vec!["10.0.1.101".to_string()],
+        );
+        EndpointOverrides::from_config(&raw)
+    }
+    /// RED SIDE (defect: case-sensitive `HashMap` lookup and `ends_with`): the four case and
+    /// trailing-dot spellings miss on the base. The two `None` cases and the lower-case
+    /// control pass on the base, so the test cannot be vacuous on the host it names.
+    #[test]
+    fn endpoint_overrides_ignore_case_and_a_trailing_dot() {
+        let eo = mixed_case_overrides();
+        let exact: Vec<IpAddr> = vec!["10.0.1.100".parse().unwrap()];
+        let suffix: Vec<IpAddr> = vec!["10.0.1.101".parse().unwrap()];
+        assert_eq!(eo.resolve("s3.us-west-2.amazonaws.com"), Some(&exact));
+        assert_eq!(eo.resolve("S3.US-West-2.AmazonAWS.com"), Some(&exact));
+        assert_eq!(eo.resolve("s3.us-west-2.amazonaws.com."), Some(&exact));
+        assert_eq!(
+            eo.resolve("X.MRAP.AccessPoint.S3-Global.AmazonAWS.com"),
+            Some(&suffix)
+        );
+        assert_eq!(
+            eo.resolve("x.mrap.accesspoint.s3-global.amazonaws.com."),
+            Some(&suffix)
+        );
+        assert!(eo.resolve("s3.us-east-1.amazonaws.com").is_none());
+        assert!(eo
+            .resolve("x.accesspoint.s3-global.amazonaws.com.evil.test")
+            .is_none());
+        assert!(eo.resolve("accesspoint.s3-global.amazonaws.com").is_none());
+    }
+    /// RED SIDE (defect: keys stored as written): an upper-case key matches a lower-case
+    /// request host. The lower-case request on a lower-case key is the base's own case.
+    #[test]
+    fn an_upper_case_key_matches_a_lower_case_host() {
+        let mut raw = HashMap::new();
+        raw.insert("S3.Example.TEST.".to_string(), vec!["10.0.1.9".to_string()]);
+        raw.insert("*.Mrap.TEST".to_string(), vec!["10.0.1.10".to_string()]);
+        let eo = EndpointOverrides::from_config(&raw);
+        assert!(eo.resolve("s3.example.test").is_some());
+        assert!(eo.is_exact("s3.example.test"));
+        assert!(eo.is_exact("S3.EXAMPLE.TEST."));
+        assert!(eo.resolve("a.mrap.test").is_some());
+        assert!(eo.resolve("mrap.test").is_none());
+    }
+    /// Two spellings of one name keep one entry: the already-normalised spelling wins.
+    #[test]
+    fn two_spellings_of_one_key_keep_the_normalised_one() {
+        let mut raw = HashMap::new();
+        raw.insert("S3.Dup.test".to_string(), vec!["10.0.0.1".to_string()]);
+        raw.insert("s3.dup.test".to_string(), vec!["10.0.0.2".to_string()]);
+        for _ in 0..20 {
+            let eo = EndpointOverrides::from_config(&raw);
+            assert_eq!(eo.exact_count(), 1);
+            assert_eq!(
+                eo.resolve("s3.dup.test"),
+                Some(&vec!["10.0.0.2".parse::<IpAddr>().unwrap()])
+            );
+        }
+    }
+    /// The end-to-end branch: a mixed-case listed host is answered from the override and no
+    /// DNS lookup starts, although the test resolver holds a different answer for that very
+    /// spelling. An assertion on the address alone could also be met by a DNS answer.
+    #[tokio::test]
+    async fn a_mixed_case_listed_host_never_starts_a_dns_lookup() {
+        let mut config = crate::config::ConnectionPoolConfig::default();
+        config.endpoint_overrides.insert(
+            "s3.us-west-2.amazonaws.com".to_string(),
+            vec!["10.0.1.100".to_string()],
+        );
+        let pm = ConnectionPoolManager::new_with_config(config).unwrap();
+        let spelling = "S3.US-West-2.AmazonAWS.com.";
+        pm.seed_dns_answer_for_test(spelling, vec!["52.218.0.1".parse().unwrap()]);
+        let ips = tokio::time::timeout(Duration::from_secs(5), pm.lookup().resolve(spelling))
+            .await
+            .expect("the override answers at once")
+            .unwrap();
+        assert_eq!(ips, vec!["10.0.1.100".parse::<IpAddr>().unwrap()]);
+        assert_eq!(pm.dns_lookups_started_for_test(spelling), 0);
+    }
     #[tokio::test]
     async fn test_register_endpoint_stops_at_cap() {
         let config = crate::config::ConnectionPoolConfig {
@@ -2908,6 +3093,156 @@ mod tests {
                 manager.get_hostname_for_ip(&suffix_only).as_deref(),
                 Some(OTHER_SUFFIX_HOST),
                 "draw {draw}: suffix-only IPs must map to the smallest registered host"
+            );
+        }
+    }
+
+    /// EO2 (W1036) item 1: two spellings of one listed host share the distributor created at
+    /// startup, so round-robin advances across both and an IP excluded through one spelling is
+    /// excluded for the other.
+    ///
+    /// RED SIDE: the distributor lookups keyed by the raw host. The upper-case spelling finds
+    /// no distributor, so its pick is `None`.
+    #[test]
+    fn two_spellings_of_a_listed_host_share_one_distributor() {
+        const UPPER: &str = "S3.US-WEST-2.AMAZONAWS.COM";
+        const DOTTED: &str = "s3.us-west-2.amazonaws.com.";
+        // The vacuity trap: spellings that differ for some other reason than case and the dot.
+        assert_eq!(
+            normalise_host(UPPER),
+            normalise_host(DOTTED),
+            "FIXTURE: the two spellings name one host"
+        );
+        let a: IpAddr = "10.0.1.100".parse().unwrap();
+        let b: IpAddr = "10.0.2.100".parse().unwrap();
+        let mut config = crate::config::ConnectionPoolConfig::default();
+        config.endpoint_overrides.insert(
+            "s3.us-west-2.amazonaws.com".to_string(),
+            vec![a.to_string(), b.to_string()],
+        );
+        let mut manager = ConnectionPoolManager::new_with_config(config).unwrap();
+        let picks = vec![
+            manager.get_distributed_ip(UPPER),
+            manager.get_distributed_ip(DOTTED),
+            manager.get_distributed_ip(UPPER),
+            manager.get_distributed_ip(DOTTED),
+        ];
+        assert_eq!(
+            picks,
+            vec![Some(a), Some(b), Some(a), Some(b)],
+            "THE TWO SPELLINGS DO NOT SHARE ONE ROUND-ROBIN"
+        );
+        manager
+            .get_distributor_mut(UPPER)
+            .expect("THE UPPER-CASE SPELLING HAS NO DISTRIBUTOR")
+            .remove_ip(a, "test: an exclusion through one spelling");
+        for _ in 0..4 {
+            assert_eq!(
+                manager.get_distributed_ip(DOTTED),
+                Some(b),
+                "AN IP EXCLUDED THROUGH ONE SPELLING IS STILL SELECTED THROUGH THE OTHER"
+            );
+        }
+        assert_eq!(manager.get_distinct_distributed_ips(DOTTED, 2), vec![b]);
+        assert_eq!(manager.get_ip_distribution_stats().endpoints.len(), 1);
+    }
+
+    /// EO2 (W1036) item 1 for a DNS host: a second spelling of a registered name joins its
+    /// distributor and starts no lookup of its own.
+    ///
+    /// RED SIDE: the maps keyed by the raw host. The second spelling registers a second
+    /// distributor from its own seeded answer, which the assertions below name.
+    #[tokio::test]
+    async fn two_spellings_of_a_dns_host_share_one_distributor() {
+        const FIRST: &str = "Bucket.S3.Example.test";
+        const SECOND: &str = "bucket.s3.example.test.";
+        assert_eq!(
+            normalise_host(FIRST),
+            normalise_host(SECOND),
+            "FIXTURE: the two spellings name one host"
+        );
+        let first_ip: IpAddr = "52.218.0.1".parse().unwrap();
+        let second_ip: IpAddr = "52.218.0.2".parse().unwrap();
+        let mut manager =
+            ConnectionPoolManager::new_with_config(crate::config::ConnectionPoolConfig::default())
+                .unwrap();
+        manager.seed_dns_answer_for_test(FIRST, vec![first_ip]);
+        manager.seed_dns_answer_for_test(SECOND, vec![second_ip]);
+        manager.register_endpoint(FIRST).await;
+        manager.register_endpoint(SECOND).await;
+        assert_eq!(
+            manager.dns_lookups_started_for_test(FIRST),
+            1,
+            "FIXTURE: the first spelling was resolved"
+        );
+        assert_eq!(
+            manager.dns_lookups_started_for_test(SECOND),
+            0,
+            "THE SECOND SPELLING STARTED A LOOKUP OF ITS OWN"
+        );
+        assert_eq!(manager.get_distributed_ip(SECOND), Some(first_ip));
+        assert_eq!(
+            manager.get_ip_distribution_stats().endpoints.len(),
+            1,
+            "ONE HOST HAS TWO DISTRIBUTORS"
+        );
+    }
+
+    /// EO2 (W1036) item 3: a suffix key of dots alone (`*.`, `*..`) is not installed, one WARN
+    /// per key names it however many times the map is parsed, and a config holding it still
+    /// parses and builds the pool.
+    ///
+    /// RED SIDE: no refusal. `*.` is installed as the suffix `.`, so `foo..` and `.` resolve to
+    /// its address and no WARN is logged.
+    #[test]
+    fn a_suffix_key_of_dots_alone_is_refused_with_one_warn() {
+        #[derive(Clone)]
+        struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let yaml = "cache:\n  cache_dir: \"./cache\"\nlogging:\n  access_log_dir: \"./logs/access\"\n  app_log_dir: \"./logs/app\"\nconnection_pool:\n  endpoint_overrides:\n    \"*.\": [\"10.0.0.9\"]\n    \"*..\": [\"10.0.0.8\"]\n    s3.us-west-2.amazonaws.com: [\"10.0.1.100\"]\n";
+        let config: crate::config::Config =
+            serde_yaml_ng::from_str(yaml).expect("A CONFIG WITH '*.' DOES NOT PARSE");
+        let buffer = Captured(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let manager = ConnectionPoolManager::new_with_config(config.connection_pool.clone())
+            .expect("A CONFIG WITH '*.' DOES NOT BUILD THE POOL");
+        let eo = EndpointOverrides::from_config(&config.connection_pool.endpoint_overrides);
+        drop(guard);
+        let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        for name in ["foo.", "foo..", ".", "..", "foo", "s3.amazonaws.com."] {
+            assert_eq!(
+                eo.resolve(name),
+                None,
+                "'{name}' MATCHED A KEY OF DOTS ALONE"
+            );
+            assert_eq!(manager.resolve_override(name), None, "'{name}' (pool)");
+        }
+        assert_eq!(eo.suffix_count(), 0, "A KEY OF DOTS ALONE WAS INSTALLED");
+        assert_eq!(
+            eo.resolve("S3.US-WEST-2.AMAZONAWS.COM."),
+            Some(&vec!["10.0.1.100".parse::<IpAddr>().unwrap()]),
+            "the other entry is unaffected"
+        );
+        for key in ["'*.'", "'*..'"] {
+            let needle = format!("endpoint_overrides key {key} matches no host name");
+            assert_eq!(
+                text.matches(needle.as_str()).count(),
+                1,
+                "THE WARN FOR {key} WAS NOT LOGGED EXACTLY ONCE over two parses: {text:?}"
             );
         }
     }

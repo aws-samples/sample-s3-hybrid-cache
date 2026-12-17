@@ -107,8 +107,6 @@ fn create_test_cache_config(cache_dir: PathBuf, write_cache_enabled: bool) -> Ca
     CacheConfig {
         cache_dir,
         max_cache_size: 1024 * 1024 * 1024, // 1GB
-        ram_cache_enabled: false,
-        max_ram_cache_size: 0,
         eviction_algorithm: EvictionAlgorithm::TinyLFU,
         write_cache_enabled,
         write_cache_percent: 0.5,
@@ -122,7 +120,6 @@ fn create_test_cache_config(cache_dir: PathBuf, write_cache_enabled: bool) -> Ca
         range_merge_gap_threshold: 1024 * 1024, // 1MB
         eviction_buffer_percent: 5,
         ram_cache_flush_interval: Duration::from_secs(60),
-        ram_cache_verification_interval: Duration::from_secs(1),
         incomplete_upload_ttl: Duration::from_secs(86400), // 1 day
         initialization: InitializationConfig::default(),
         cache_bypass_headers_enabled: true,
@@ -137,7 +134,6 @@ fn create_test_cache_config(cache_dir: PathBuf, write_cache_enabled: bool) -> Ca
         download_coordination: s3_proxy::config::DownloadCoordinationConfig::default(),
         evaluate_conditions_from_cache: false,
         trust_unverified_ranges: false,
-        ram_cache_shard_count: 64,
         max_complete_body_bytes: 10 * 1024 * 1024, // 10 MiB
         max_metadata_file_bytes: 4 * 1024 * 1024,  // 4 MiB
         metadata_io_concurrency: 32,

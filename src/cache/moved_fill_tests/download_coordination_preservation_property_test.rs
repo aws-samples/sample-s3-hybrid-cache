@@ -130,7 +130,6 @@ fn positive_ttl_config() -> Arc<Config> {
     // The test harness does not wire a RamCache; the coordination helpers
     // read from the disk-cache side of `CacheManager` (same as the
     // bug-condition file).
-    config.cache.ram_cache_enabled = false;
     Arc::new(config)
 }
 
@@ -142,7 +141,6 @@ fn coordination_disabled_config() -> Arc<Config> {
     config.cache.get_ttl = Duration::from_secs(3600);
     config.cache.download_coordination.enabled = false;
     config.cache.download_coordination.wait_timeout_secs = 10;
-    config.cache.ram_cache_enabled = false;
     Arc::new(config)
 }
 
@@ -160,8 +158,6 @@ async fn make_cache_infra(
 
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         cache_dir,
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -182,7 +178,6 @@ async fn make_cache_infra(
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     ));
 
@@ -233,7 +228,6 @@ async fn prime_fresh_cache_entry(cache_manager: &Arc<CacheManager>, cache_key: &
 }
 
 /// Drive `forward_get_head_with_coordination` once and return status + body.
-#[allow(clippy::too_many_arguments)]
 async fn run_get_head(
     method: Method,
     uri: hyper::Uri,
@@ -288,7 +282,6 @@ async fn run_get_head(
 /// conditional to S3, but gets `304 Not Modified`, and serves the cached
 /// body. The caller is responsible for configuring the stub to return
 /// `304` for the conditional.
-#[allow(clippy::too_many_arguments)]
 async fn run_serve_from_cache_validated(
     method: Method,
     uri: hyper::Uri,
@@ -849,7 +842,6 @@ fn prop_fetcher_error_triggers_waiter_fallback(scenario_tag: u8) -> TestResult {
         config_inner.cache.get_ttl = Duration::from_secs(3600);
         config_inner.cache.download_coordination.enabled = true;
         config_inner.cache.download_coordination.wait_timeout_secs = 1;
-        config_inner.cache.ram_cache_enabled = false;
         let config = Arc::new(config_inner);
 
         let (_temp_dir, cache_manager, disk_cache_manager) = make_cache_infra(&config).await;

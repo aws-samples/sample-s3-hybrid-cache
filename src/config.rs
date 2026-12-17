@@ -227,9 +227,11 @@ pub struct ServerConfig {
     /// (`try_acquire_owned`) at the top of `handle_request`, wrapped in `Arc`,
     /// and attached to the response body itself (`PermitBody`) — it releases
     /// only when the body has fully streamed to the client (or the connection
-    /// is dropped), and a share of it is held by any background cache-commit
-    /// task until that commit completes. This bounds concurrent transfers, not
-    /// just concurrent request setups. (Prior to the transfer-concurrency-
+    /// is dropped). A streamed GET miss's background cache write and commit hold a slot in
+    /// the GET-miss commit backlog (min(600, this value) slots,
+    /// `crate::disk_cache::get_miss_commit_backlog_slots_for`) instead of a share of
+    /// it. This bounds concurrent transfers, not just concurrent request setups.
+    /// (Prior to the transfer-concurrency-
     /// admission change, the permit was a borrowed `SemaphorePermit` released
     /// when `handle_request` returned — before any response body byte reached
     /// the client for a streaming response — so it bounded only the setup
@@ -243,8 +245,8 @@ pub struct ServerConfig {
     /// Peak_Concurrent_Transfers = 71 (100-client fleet, 60s of concurrent
     /// 8 MiB range reads) with ~14x headroom — see
     /// `default_max_concurrent_requests` and
-    /// the combined 2.5.0 feature, G3. Because a permit now spans
-    /// the whole transfer, size this from measured `permits_held_peak`
+    /// the combined 2.5.0 feature, G3. Because a permit spans the
+    /// whole response transfer, size this from measured `permits_held_peak`
     /// (`/metrics` → `request_metrics.permits_held_peak`) under representative
     /// load, not from request rate alone — see `docs/CONFIGURATION.md` →
     /// "What this limit actually covers".
@@ -319,8 +321,8 @@ pub struct ServerConfig {
     /// connection independently of object size via
     /// `write_cache_tee_channel_depth`.
     ///
-    /// Size this alongside `cache.max_ram_cache_size` and instance memory: the
-    /// two budgets are independent and both count against RSS. A request
+    /// Size this against instance memory: it counts against RSS beside the
+    /// metadata cache and the operating system's page cache. A request
     /// rejected by this ceiling receives HTTP 503 `SlowDown` with
     /// `Retry-After`, which AWS SDKs retry automatically. S3's answer to a signed
     /// write already sent is accounted but never refused, so the reserved total can
@@ -372,8 +374,9 @@ fn default_proxy_port() -> u16 {
 
 fn default_max_concurrent_requests() -> usize {
     // Raised from 200 to 1000 for TCA (transfer-concurrency-admission): the permit
-    // now spans the full response-body Transfer_Phase (and Commit_Phase), not just
-    // Setup_Phase, so a permit is held far longer than before. 1000 is derived from
+    // spans the full response-body Transfer_Phase, not just Setup_Phase, so a permit
+    // is held far longer than before. Streamed GET-miss commits hold a GET-miss commit backlog
+    // slot instead (`crate::disk_cache::get_miss_commit_backlog_slots_for`). 1000 is derived from
     // a G3 fleet measurement of Peak_Concurrent_Transfers = 71 (100-client fleet,
     // 60s of concurrent 8 MiB range reads) with ~14x headroom — see
     // the combined 2.5.0 feature, G3. Lands on this doc's own
@@ -727,8 +730,10 @@ pub struct SharedStorageConfig {
     /// still holds is never stolen — stealing one would remove exclusion rather than restore
     /// it, which is the defect the retired per-key sentinel had.
     ///
-    /// The budget bounds the *blocking* acquisition path. `MetadataLockManager::acquire_lock`
-    /// retries a non-blocking attempt instead, and its bound is `lock_max_retries`.
+    /// The budget bounds the *budgeted* acquisition path (`acquire_slot_lock_within_budget`),
+    /// its wait for a turn in the slot's in-process queue included. The retrying
+    /// `MetadataLockManager::acquire_lock` and `run_locked_blocking` are bounded by their
+    /// `lock_max_retries` backoff schedule instead, and this budget plays no part in them.
     ///
     /// Accepts `lock_timeout` as a deserialization alias so an existing configuration file
     /// keeps parsing. That field was accepted and validated but read by nothing, so honouring
@@ -780,7 +785,9 @@ pub struct SharedStorageConfig {
     pub consolidation_cycle_timeout: Duration,
 
     /// Maximum lock acquisition retries (default: 5)
-    /// Number of times to retry lock acquisition before giving up.
+    /// Number of times a retrying metadata slot-lock acquisition (`MetadataLockManager::
+    /// acquire_lock`, `run_locked_blocking`) retries before giving up. Its backoff, 100 ms
+    /// doubling to at most 5 s, also bounds the wait in time: about 3.1 s at 5, 76 s at 20.
     /// Valid range: 1-20
     #[serde(default = "default_lock_max_retries")]
     pub lock_max_retries: u32,
@@ -1317,10 +1324,6 @@ fn default_ram_cache_flush_interval() -> Duration {
     Duration::from_secs(10) // 10 seconds (shortened for cross-instance access visibility, Req 19.1)
 }
 
-fn default_ram_cache_verification_interval() -> Duration {
-    Duration::from_secs(1) // 1 second
-}
-
 fn default_incomplete_upload_ttl() -> Duration {
     Duration::from_secs(86400) // 1 day (default)
 }
@@ -1484,7 +1487,7 @@ impl MetadataCacheConfig {
     ///
     /// **Why this warns rather than clamps**, unlike `MetricsConfig::validate_and_clamp`:
     /// raising `refresh_interval: 0` to 1s would WIDEN a freshness bound. At zero,
-    /// `MetadataCacheEntry::is_stale` (`elapsed() >= refresh_interval`) is true for every entry,
+    /// `MetadataCache::get`'s age check (`loaded_at.elapsed() >= refresh_interval`) is true for every entry,
     /// so the RAM metadata tier never answers and each verdict is read from shared storage; a
     /// clamp would silently give that operator up to a second of cross-instance staleness they
     /// had configured away. And lowering a `max_entries` above 1,000,000 would shrink a cache
@@ -1623,10 +1626,6 @@ fn default_bucket_settings_staleness_threshold() -> Duration {
     Duration::from_secs(60) // 60 seconds
 }
 
-fn default_ram_cache_shard_count() -> usize {
-    8
-}
-
 /// Default maximum .meta file size before classifying as corrupt/oversized: 4 MiB.
 ///
 /// A normal range-based .meta is ~2 KB; 4 MiB leaves ample headroom while catching
@@ -1749,6 +1748,38 @@ const REMOVED_SHARED_STORAGE_KEYS: [(&[&str], &str); 4] = [
     ),
 ];
 
+/// Removed `cache.*` fields of the RAM range cache, which kept object data in this process's
+/// memory. A config naming one still loads and the value is ignored;
+/// [`warn_on_removed_cache_keys`] logs one warning per key present, with
+/// [`REMOVED_RAM_RANGE_DETAIL`]. Separate from [`REMOVED_CACHE_KEYS`] because these fields had
+/// an effect in every release that accepted them.
+pub(crate) const REMOVED_RAM_RANGE_KEYS: [&str; 4] = [
+    "ram_cache_enabled",
+    "max_ram_cache_size",
+    "ram_cache_shard_count",
+    "ram_cache_verification_interval",
+];
+
+/// What the proxy does in place of the RAM range cache, for each warning about one of its
+/// removed fields, environment variable or flag.
+pub(crate) const REMOVED_RAM_RANGE_DETAIL: &str =
+    "The RAM range cache has been removed: hot object data is read from the cache volume and \
+     kept in memory by the operating system's page cache, and HEAD answers and object \
+     metadata come from the metadata cache ('cache.metadata_cache').";
+
+/// Warn for each removed environment variable `is_set` reports set. `RAM_CACHE_ENABLED` set the
+/// removed `cache.ram_cache_enabled`; it is accepted, so an existing environment starts as
+/// before, and warned about rather than ignored in silence.
+fn warn_on_removed_env_vars(is_set: impl Fn(&str) -> bool) {
+    if is_set("RAM_CACHE_ENABLED") {
+        warn!(
+            "Environment variable 'RAM_CACHE_ENABLED' is ignored. {} Unset it to silence this \
+             warning.",
+            REMOVED_RAM_RANGE_DETAIL
+        );
+    }
+}
+
 /// Removed top-level `server.*` fields, with what happens instead.
 const REMOVED_SERVER_KEYS: [(&str, &str); 1] = [(
     "https_mode",
@@ -1784,6 +1815,15 @@ fn warn_on_removed_cache_keys(document: &serde_yaml_ng::Value) {
                  release that accepted it. {} Delete the field to silence this warning.",
                 path.join("."),
                 detail
+            );
+        }
+    }
+    for key in REMOVED_RAM_RANGE_KEYS {
+        if cache.get(key).is_some() {
+            warn!(
+                "Configuration field 'cache.{}' has been removed and is ignored. {} Delete the \
+                 field to silence this warning.",
+                key, REMOVED_RAM_RANGE_DETAIL
             );
         }
     }
@@ -1861,9 +1901,7 @@ pub struct CacheConfig {
     #[serde(deserialize_with = "pathbuf_serde::deserialize")]
     pub cache_dir: PathBuf,
     pub max_cache_size: u64,
-    pub ram_cache_enabled: bool,
-    pub max_ram_cache_size: u64,
-    /// Eviction algorithm used for both RAM and disk caches (unified)
+    /// Eviction algorithm for the disk cache
     pub eviction_algorithm: EvictionAlgorithm,
     /// Enable write-through caching for PUT operations (default: true)
     #[serde(default = "default_write_cache_enabled")]
@@ -1915,9 +1953,10 @@ pub struct CacheConfig {
     /// Will be removed in a future release.
     #[serde(default = "default_eviction_buffer_percent")]
     pub eviction_buffer_percent: u8,
-    /// Interval between periodic flushes of RAM cache access statistics to disk
-    /// Default: 10 seconds, Range: 10-600 seconds
-    /// Shorter intervals improve cross-instance access visibility for eviction decisions (Req 19).
+    /// Sets two eviction timings; it governs no flush. Eviction treats a range another proxy
+    /// read within twice this interval as active (`CacheManager::cross_instance_activity_window`,
+    /// the lookback applied to journal timestamps), and rebuilds that active set every half of
+    /// it. Default: 10 seconds, Range: 10-600 seconds.
     #[serde(
         default = "default_ram_cache_flush_interval",
         deserialize_with = "duration_serde::deserialize"
@@ -1935,24 +1974,12 @@ pub struct CacheConfig {
     // `ram_cache_flush_threshold` was not wired up instead: the config default was `100`
     // against that hardcoded cap of `10000`, so honouring it would flush a hundred times more
     // often on every default deployment — a behaviour change, not a cleanup.
+    // `ram_cache_verification_interval` went later with the RAM range cache
+    // (`REMOVED_RAM_RANGE_KEYS`).
     //
     // A config still setting either key loads (unknown keys are ignored) and warns, via
     // `warn_on_removed_cache_keys`. `ram_cache_flush_interval` above is NOT removed: it
     // governs no flush, but it has two real consumers.
-    /// How often a RAM range hit is re-verified against the shared `.meta`
-    /// before being served without a Shared_Storage read. `0` verifies on
-    /// every hit (opt-out). Default: 1s, Range: 0-60s.
-    ///
-    /// Un-deprecated in ram-tier-effectiveness Requirement 4 (v2.8.6). This
-    /// field shipped in an earlier release with no consumer, was deprecated
-    /// in v2.8.0, and now has a real one: `CacheManager::ram_verify` uses it
-    /// to bound RAM-served response headers/bytes to one object version
-    /// without paying a disk read on every hit. See `docs/CACHE_FRESHNESS.md`.
-    #[serde(
-        default = "default_ram_cache_verification_interval",
-        deserialize_with = "duration_serde::deserialize"
-    )]
-    pub ram_cache_verification_interval: Duration,
     /// TTL for incomplete multipart uploads before eviction
     /// Default: 1 day, Range: 1 hour to 7 days
     /// Incomplete uploads that exceed this TTL are automatically cleaned up
@@ -2042,16 +2069,6 @@ pub struct CacheConfig {
         deserialize_with = "duration_serde::deserialize"
     )]
     pub bucket_settings_staleness_threshold: Duration,
-    /// Number of independent shards for the RAM cache (default: 64)
-    /// Each shard is protected by its own `tokio::sync::RwLock`, allowing concurrent
-    /// reads for keys in different shards to proceed without contention.
-    /// Higher values reduce lock contention under concurrent load.
-    /// Lower values reduce per-shard metadata overhead for small caches.
-    /// Per-shard capacity = max_ram_cache_size / ram_cache_shard_count.
-    /// Valid range: 1–256.
-    /// Requirements: 1.2, 5.1, 5.2, 5.3
-    #[serde(default = "default_ram_cache_shard_count")]
-    pub ram_cache_shard_count: usize,
     /// Maximum size in bytes for CompleteMultipartUpload request bodies (default: 10 MiB).
     /// The Complete XML lists part numbers and ETags — a few MiB is ample for even the
     /// largest uploads (10,000 parts). Bodies exceeding this limit are rejected with
@@ -2129,11 +2146,6 @@ impl Default for CacheConfig {
         Self {
             cache_dir: PathBuf::from("/cache"),
             max_cache_size: 10 * 1024 * 1024 * 1024, // 10GB
-            ram_cache_enabled: false,
-            // 512MB: yields 8 effective shards (512MiB / 64MiB admission ceiling) out
-            // of the box, preserving the pre-clamp default shard concurrency.
-            // Spec: page-aligned-range-cache Resolved Question 4.
-            max_ram_cache_size: 512 * 1024 * 1024, // 512MB
             eviction_algorithm: EvictionAlgorithm::default(),
             write_cache_enabled: true,
             write_cache_percent: 10.0,
@@ -2147,7 +2159,6 @@ impl Default for CacheConfig {
             range_merge_gap_threshold: default_range_merge_gap_threshold(),
             eviction_buffer_percent: default_eviction_buffer_percent(),
             ram_cache_flush_interval: default_ram_cache_flush_interval(),
-            ram_cache_verification_interval: default_ram_cache_verification_interval(),
             incomplete_upload_ttl: default_incomplete_upload_ttl(),
             initialization: InitializationConfig::default(),
             cache_bypass_headers_enabled: default_cache_bypass_headers_enabled(),
@@ -2161,7 +2172,6 @@ impl Default for CacheConfig {
             evaluate_conditions_from_cache: default_evaluate_conditions_from_cache(),
             trust_unverified_ranges: false,
             bucket_settings_staleness_threshold: default_bucket_settings_staleness_threshold(),
-            ram_cache_shard_count: default_ram_cache_shard_count(),
             max_complete_body_bytes: default_max_complete_body_bytes(),
             max_metadata_file_bytes: default_max_metadata_file_bytes(),
             metadata_io_concurrency: default_metadata_io_concurrency(),
@@ -2245,12 +2255,6 @@ impl CacheConfig {
         self.validate_ttl_field("cache.put_ttl", &self.put_ttl)?;
         self.validate_ttl_field("cache.head_ttl", &self.head_ttl)?;
         self.validate_ttl_field("cache.incomplete_upload_ttl", &self.incomplete_upload_ttl)?;
-
-        // Validate ram_cache_shard_count (1–256 inclusive)
-        // Requirements: 5.2, 5.3
-        if self.ram_cache_shard_count < 1 || self.ram_cache_shard_count > 256 {
-            return Err("cache.ram_cache_shard_count must be between 1 and 256".into());
-        }
 
         // Validate partial_range_commit_ratio (0.0–1.0 inclusive)
         // Spec: crt-conditional-range-caching Req 2.6
@@ -3362,12 +3366,7 @@ impl Default for Config {
             cache: CacheConfig {
                 cache_dir: PathBuf::from("/cache"),
                 max_cache_size: 10 * 1024 * 1024 * 1024, // 10GB
-                ram_cache_enabled: false,
-                // 512MB: yields 8 effective shards (512MiB / 64MiB admission ceiling)
-                // out of the box, preserving the pre-clamp default shard concurrency.
-                // Spec: page-aligned-range-cache Resolved Question 4.
-                max_ram_cache_size: 512 * 1024 * 1024, // 512MB
-                eviction_algorithm: EvictionAlgorithm::default(), // TinyLFU for both RAM and disk (R10.5)
+                eviction_algorithm: EvictionAlgorithm::default(), // TinyLFU (R10.5)
                 write_cache_enabled: true, // Enabled by default - write caching is complete
                 write_cache_percent: 10.0,
                 write_cache_max_object_size: 256 * 1024 * 1024, // 256MB
@@ -3381,7 +3380,6 @@ impl Default for Config {
                 range_merge_gap_threshold: 1024 * 1024,                       // 1MiB
                 eviction_buffer_percent: 5,                                   // 5% buffer
                 ram_cache_flush_interval: Duration::from_secs(10),            // 10 seconds (Req 19)
-                ram_cache_verification_interval: Duration::from_secs(1),      // 1 second
                 incomplete_upload_ttl: Duration::from_secs(86400),            // 1 day
                 initialization: InitializationConfig::default(), // Default initialization config
                 cache_bypass_headers_enabled: true,              // Enabled by default
@@ -3395,7 +3393,6 @@ impl Default for Config {
                 bucket_settings_staleness_threshold: Duration::from_secs(60), // 60 seconds
                 evaluate_conditions_from_cache: true, // Default: serve If-Match from cache; If-None-Match/etc still forward
                 trust_unverified_ranges: false,
-                ram_cache_shard_count: default_ram_cache_shard_count(),
                 max_complete_body_bytes: default_max_complete_body_bytes(),
                 max_metadata_file_bytes: default_max_metadata_file_bytes(),
                 metadata_io_concurrency: default_metadata_io_concurrency(),
@@ -3619,17 +3616,7 @@ impl Config {
             .metadata_cache
             .warn_if_outside_documented_range();
 
-        // Disable RAM cache when get_ttl is zero (every request must validate against S3)
-        // RAM cache has no TTL check on the hit path, so it would serve stale data.
-        // MetadataCache (for NewCacheMetadata objects) remains active regardless.
-        if config.cache.get_ttl.is_zero() && config.cache.ram_cache_enabled {
-            info!(
-                "RAM cache auto-disabled: get_ttl=0 requires every request to validate against S3"
-            );
-            config.cache.ram_cache_enabled = false;
-        }
-
-        // Validate RAM cache flush configuration
+        // Validate the eviction activity window's interval
         config.validate_ram_cache_flush_config();
 
         // Validate eviction threshold configuration
@@ -3889,10 +3876,14 @@ impl Config {
                     .help("Maximum number of concurrent requests"),
             )
             .arg(
+                // Removed and ignored. Kept registered and hidden so a service unit or wrapper
+                // script that passes it still starts; `apply_cli_overrides` warns when it is
+                // supplied.
                 Arg::new("ram-cache-enabled")
                     .long("ram-cache-enabled")
                     .action(clap::ArgAction::SetTrue)
-                    .help("Enable RAM cache"),
+                    .hide(true)
+                    .help("Removed and ignored; accepted for backward compatibility"),
             )
             .arg(
                 Arg::new("health-enabled")
@@ -4117,9 +4108,7 @@ impl Config {
             }
         }
 
-        if let Ok(ram_cache) = std::env::var("RAM_CACHE_ENABLED") {
-            self.cache.ram_cache_enabled = ram_cache.to_lowercase() == "true";
-        }
+        warn_on_removed_env_vars(|name| std::env::var_os(name).is_some());
 
         if let Ok(compression) = std::env::var("COMPRESSION_ENABLED") {
             self.compression.enabled = compression.to_lowercase() == "true";
@@ -4320,7 +4309,10 @@ impl Config {
         }
 
         if matches.get_flag("ram-cache-enabled") {
-            self.cache.ram_cache_enabled = true;
+            warn!(
+                "'--ram-cache-enabled' is ignored. {} Remove the flag to silence this warning.",
+                REMOVED_RAM_RANGE_DETAIL
+            );
         }
 
         if matches.get_flag("health-enabled") {
@@ -4602,7 +4594,7 @@ impl Config {
         Ok(())
     }
 
-    /// Validate and correct RAM cache flush configuration
+    /// Validate and correct `cache.ram_cache_flush_interval`, the eviction activity window's base
     fn validate_ram_cache_flush_config(&mut self) {
         // Validate flush_interval (10-600 seconds)
         let flush_interval_secs = self.cache.ram_cache_flush_interval.as_secs();
@@ -4616,28 +4608,6 @@ impl Config {
 
         // `ram_cache_flush_threshold`'s 10-10000 range check went with the field. Validation
         // only ever got looser here, so no config that loaded before this release fails now.
-
-        // Validate ram_cache_verification_interval (0-60s). 0 is a valid opt-out
-        // (verify on every RAM hit), per ram-tier-effectiveness Requirement 4
-        // criterion 6 — this is why the range is 0-60s rather than the archived
-        // ram-disk-cache-coherency design's 1-60s.
-        if self.cache.ram_cache_verification_interval > Duration::from_secs(60) {
-            warn!(
-                "Invalid cache.ram_cache_verification_interval: {}s (must be 0-60s), using default 1s",
-                self.cache.ram_cache_verification_interval.as_secs()
-            );
-            self.cache.ram_cache_verification_interval = Duration::from_secs(1);
-        }
-
-        // Log configuration
-        if self.cache.ram_cache_enabled {
-            info!(
-                "RAM cache access-activity window: {}s (2 x cache.ram_cache_flush_interval={}s, \
-                 which governs no flush)",
-                self.cache.ram_cache_flush_interval.as_secs() * 2,
-                self.cache.ram_cache_flush_interval.as_secs()
-            );
-        }
 
         // Validate incomplete_upload_ttl (1 hour to 7 days)
         let incomplete_upload_ttl_secs = self.cache.incomplete_upload_ttl.as_secs();
@@ -4737,7 +4707,7 @@ impl Config {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tempfile;
 
@@ -4763,8 +4733,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_enabled: true
   write_cache_percent: 10.0
@@ -4842,8 +4810,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_enabled: true
   write_cache_percent: 10.0
@@ -4919,8 +4885,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_enabled: true
   write_cache_percent: 10.0
@@ -5007,8 +4971,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_enabled: true
   write_cache_percent: 10.0
@@ -5074,8 +5036,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_enabled: true
   write_cache_percent: 10.0
@@ -5145,8 +5105,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_enabled: true
   write_cache_percent: 10.0
@@ -5209,8 +5167,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_enabled: true
   write_cache_percent: 10.0
@@ -5273,8 +5229,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_enabled: true
   write_cache_percent: 10.0
@@ -5346,8 +5300,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_enabled: true
   write_cache_percent: 10.0
@@ -5435,8 +5387,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_percent: 10.0
   write_cache_max_object_size: 268435456
@@ -5551,7 +5501,6 @@ logging:
         assert_eq!(config.cache.write_cache_percent, 10.0);
         assert_eq!(config.cache.write_cache_max_object_size, 256 * 1024 * 1024);
         assert_eq!(config.cache.max_cache_size, 10 * 1024 * 1024 * 1024);
-        assert!(!config.cache.ram_cache_enabled);
         assert!(config.logging.access_log_enabled);
         assert_eq!(config.logging.log_level, "info");
         assert_eq!(config.connection_pool.max_connections_per_ip, 10);
@@ -5605,83 +5554,6 @@ logging:
         assert_eq!(
             config.connection_pool.hedged_requests.max_inflight_fraction, 0.1,
             "hedged_requests.max_inflight_fraction must default to 0.1"
-        );
-    }
-
-    #[test]
-    fn test_ram_cache_verification_interval_parses_and_round_trips() {
-        // Un-deprecated in ram-tier-effectiveness Requirement 4 (v2.8.6): the field
-        // now has a real consumer (`CacheManager::ram_verify`). A config file
-        // setting it to an in-range value must parse and round-trip unchanged.
-        let yaml = r#"
-cache:
-  cache_dir: "./cache"
-  ram_cache_verification_interval: "30s"
-logging:
-  access_log_dir: "./logs/access"
-  app_log_dir: "./logs/app"
-"#;
-
-        let config: Config =
-            serde_yaml_ng::from_str(yaml).expect("a config setting the field must parse");
-        assert_eq!(
-            config.cache.ram_cache_verification_interval,
-            Duration::from_secs(30),
-            "an in-range value must round-trip"
-        );
-    }
-
-    #[test]
-    fn test_ram_cache_verification_interval_out_of_range_clamps_to_default() {
-        // Requirement 4 criterion 6: 0 is a valid opt-out (verify on every RAM
-        // hit), so the range is 0-60s. A value above 60s is out of range and
-        // gets clamped to the 1s default by `validate_ram_cache_flush_config()`.
-        let mut config = Config::default();
-        config.cache.ram_cache_verification_interval = Duration::from_secs(600);
-        config.validate_ram_cache_flush_config();
-        assert_eq!(
-            config.cache.ram_cache_verification_interval,
-            Duration::from_secs(1),
-            "an out-of-range value must be clamped to the 1s default"
-        );
-    }
-
-    #[test]
-    fn test_ram_cache_verification_interval_zero_is_a_valid_opt_out() {
-        // Requirement 4 criterion 6: 0 means "verify every RAM hit" and must
-        // NOT be clamped away by range validation.
-        let mut config = Config::default();
-        config.cache.ram_cache_verification_interval = Duration::ZERO;
-        config.validate_ram_cache_flush_config();
-        assert_eq!(
-            config.cache.ram_cache_verification_interval,
-            Duration::ZERO,
-            "zero must remain a valid opt-out, not be clamped to the default"
-        );
-    }
-
-    #[test]
-    fn test_ram_cache_verification_interval_defaults_when_omitted() {
-        // A config file that omits the field must parse and apply the 1s default.
-        let yaml = r#"
-cache:
-  cache_dir: "./cache"
-logging:
-  access_log_dir: "./logs/access"
-  app_log_dir: "./logs/app"
-"#;
-
-        let config: Config =
-            serde_yaml_ng::from_str(yaml).expect("a config omitting the field must parse");
-        assert_eq!(
-            config.cache.ram_cache_verification_interval,
-            default_ram_cache_verification_interval(),
-            "omitting the field must apply the default"
-        );
-        assert_eq!(
-            config.cache.ram_cache_verification_interval,
-            Duration::from_secs(1),
-            "the default is 1 second"
         );
     }
 
@@ -6036,8 +5908,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_enabled: true
   write_cache_percent: 10.0
@@ -6103,8 +5973,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_enabled: false
   write_cache_percent: 10.0
@@ -6581,8 +6449,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_enabled: false
   write_cache_percent: 10.0
@@ -6636,7 +6502,7 @@ metrics:
     ///
     /// Thread-local (`with_default`), so this is safe under the parallel test harness and
     /// cannot capture another test's logging.
-    pub(super) fn capture_warnings<F: FnOnce()>(f: F) -> String {
+    pub(crate) fn capture_warnings<F: FnOnce()>(f: F) -> String {
         use std::sync::{Arc, Mutex};
 
         #[derive(Clone)]
@@ -7131,8 +6997,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_enabled: false
   write_cache_percent: 10.0
@@ -7244,8 +7108,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_enabled: false
   write_cache_percent: 10.0
@@ -7318,8 +7180,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_enabled: false
   write_cache_percent: 10.0
@@ -7407,8 +7267,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_enabled: false
   write_cache_percent: 10.0
@@ -7916,8 +7774,6 @@ logging:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_enabled: true
   write_cache_percent: 10.0
@@ -7942,8 +7798,6 @@ cache:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_enabled: true
   write_cache_percent: 10.0
@@ -7976,8 +7830,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_percent: 10.0
   write_cache_max_object_size: 268435456
@@ -8039,8 +7891,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_percent: 10.0
   write_cache_max_object_size: 268435456
@@ -8102,8 +7952,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_percent: 10.0
   write_cache_max_object_size: 268435456
@@ -8495,8 +8343,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_enabled: true
   write_cache_percent: 10.0
@@ -8568,8 +8414,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_enabled: true
   write_cache_percent: 10.0
@@ -8636,8 +8480,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_enabled: true
   write_cache_percent: 10.0
@@ -8696,8 +8538,6 @@ server:
 cache:
   cache_dir: "./cache"
   max_cache_size: 1073741824
-  ram_cache_enabled: false
-  max_ram_cache_size: 268435456
   eviction_algorithm: "lru"
   write_cache_enabled: true
   write_cache_percent: 10.0
@@ -8866,34 +8706,6 @@ metrics:
             ..CacheConfig::default()
         };
         assert!(cfg.validate().is_ok(), "TTL=0 should be accepted");
-    }
-
-    // --- ram_cache_shard_count tests (Requirements 5.2, 5.3) ---
-
-    #[test]
-    fn test_ram_cache_shard_count_default() {
-        // Default shard count is 8.
-        let cfg = CacheConfig::default();
-        assert_eq!(cfg.ram_cache_shard_count, 8);
-    }
-
-    #[test]
-    fn test_ram_cache_shard_count_missing_from_yaml_uses_default() {
-        // Config-compatibility: a YAML that omits `ram_cache_shard_count` must
-        // fall back to the default of 8 so upgrading the binary never requires
-        // editing an existing config file.
-        let yaml = r#"
-cache:
-  cache_dir: "./cache"
-logging:
-  access_log_dir: "./logs/access"
-  app_log_dir: "./logs/app"
-"#;
-        let config: Config = serde_yaml_ng::from_str(yaml).expect("minimal config must parse");
-        assert_eq!(
-            config.cache.ram_cache_shard_count, 8,
-            "omitted ram_cache_shard_count must default to 8"
-        );
     }
 
     #[test]
@@ -9351,13 +9163,13 @@ logging:
     fn a_config_carrying_the_removed_ram_cache_flush_threshold_still_loads() {
         let yaml = r#"
 ram_cache_flush_threshold: 999999
-ram_cache_verification_interval: 5s
+ram_cache_flush_interval: 20s
 "#;
         let parsed: CacheConfig = serde_yaml_ng::from_str(yaml)
             .expect("a config carrying the removed ram_cache_flush_threshold must parse");
         assert_eq!(
-            parsed.ram_cache_verification_interval,
-            Duration::from_secs(5),
+            parsed.ram_cache_flush_interval,
+            Duration::from_secs(20),
             "a field AFTER the removed key must still be read, so the unknown key is skipped \
              rather than terminating the mapping"
         );
@@ -9376,13 +9188,13 @@ ram_cache_verification_interval: 5s
     fn a_config_carrying_the_removed_ram_cache_flush_on_eviction_still_loads() {
         let yaml = r#"
 ram_cache_flush_on_eviction: true
-ram_cache_verification_interval: 5s
+ram_cache_flush_interval: 20s
 "#;
         let parsed: CacheConfig = serde_yaml_ng::from_str(yaml)
             .expect("a config carrying the removed ram_cache_flush_on_eviction must parse");
         assert_eq!(
-            parsed.ram_cache_verification_interval,
-            Duration::from_secs(5),
+            parsed.ram_cache_flush_interval,
+            Duration::from_secs(20),
             "a field AFTER the removed key must still be read, so the unknown key is skipped \
              rather than terminating the mapping"
         );
@@ -9591,7 +9403,27 @@ cache:
     /// Every retired field, set in a YAML document, warns exactly once, naming the key.
     #[test]
     fn every_retired_field_warns_once_when_present() {
-        let cases: [(&str, &str, &str); 10] = [
+        let cases: [(&str, &str, &str); 14] = [
+            (
+                "cache",
+                "ram_cache_enabled: true",
+                "cache.ram_cache_enabled",
+            ),
+            (
+                "cache",
+                "max_ram_cache_size: 536870912",
+                "cache.max_ram_cache_size",
+            ),
+            (
+                "cache",
+                "ram_cache_shard_count: 8",
+                "cache.ram_cache_shard_count",
+            ),
+            (
+                "cache",
+                "ram_cache_verification_interval: 1s",
+                "cache.ram_cache_verification_interval",
+            ),
             (
                 "cache",
                 "ram_cache_flush_threshold: 5",
@@ -9777,6 +9609,68 @@ cache:
         );
     }
 
+    /// 3.0.8's example config, which sets every field of the removed RAM range cache, still
+    /// loads through `Config::load_from_file`, passes validation, and logs exactly one warning
+    /// naming each of them. `ram_cache_flush_interval` is kept (two eviction consumers), so it
+    /// draws none. The same holds for the `RAM_CACHE_ENABLED` environment variable and the
+    /// `--ram-cache-enabled` flag. Nothing in `Config` carries the four fields any more, so no
+    /// value in the file can turn the tier on.
+    #[test]
+    fn a_3_0_8_config_with_every_ram_range_field_loads_and_warns_once_per_field() {
+        // Named here, not read from `REMOVED_RAM_RANGE_KEYS`, so a field dropped from that
+        // table fails this test instead of leaving it unchecked.
+        const RETIRED: [&str; 4] = [
+            "ram_cache_enabled",
+            "max_ram_cache_size",
+            "ram_cache_shard_count",
+            "ram_cache_verification_interval",
+        ];
+        let path = "tests/fixtures/config-corpus/3.0.8-version-bump.yaml";
+        let content = std::fs::read_to_string(path).expect("the 3.0.8 corpus file must exist");
+        for key in RETIRED {
+            assert_eq!(
+                content.matches(&format!("\n  {key}:")).count(),
+                1,
+                "precondition: the 3.0.8 example sets cache.{key} once"
+            );
+        }
+        let mut loaded = None;
+        let captured = capture_warnings(|| {
+            loaded =
+                Some(Config::load_from_file(path).expect("a 3.0.8 config must load after upgrade"));
+        });
+        let config = loaded.unwrap();
+        assert!(config.cache.validate().is_ok());
+        for key in RETIRED {
+            assert_eq!(
+                captured.matches(&format!("'cache.{key}'")).count(),
+                1,
+                "cache.{key} must warn exactly once on load; captured: {captured:?}"
+            );
+        }
+        assert!(
+            !captured.contains("ram_cache_flush_interval"),
+            "the kept ram_cache_flush_interval must not warn: {captured:?}"
+        );
+        let serialized = serde_json::to_value(&config.cache).unwrap();
+        for key in RETIRED {
+            assert!(
+                serialized.get(key).is_none(),
+                "CacheConfig still carries {key}"
+            );
+        }
+        let env = capture_warnings(|| warn_on_removed_env_vars(|name| name == "RAM_CACHE_ENABLED"));
+        assert_eq!(env.matches("'RAM_CACHE_ENABLED'").count(), 1, "{env:?}");
+        let unset = capture_warnings(|| warn_on_removed_env_vars(|_| false));
+        assert!(unset.is_empty(), "{unset:?}");
+        let matches = Config::build_cli()
+            .try_get_matches_from(vec!["s3-proxy", "--ram-cache-enabled"])
+            .expect("the removed flag must still parse, or an upgrade fails to start");
+        let mut cli_config = Config::default();
+        let cli = capture_warnings(|| cli_config.apply_cli_overrides(&matches));
+        assert_eq!(cli.matches("'--ram-cache-enabled'").count(), 1, "{cli:?}");
+    }
+
     /// PINS THE CALL SITE of `warn_on_removed_server_keys`, which
     /// `every_retired_field_warns_once_when_present` calls directly and so cannot pin.
     ///
@@ -9822,42 +9716,6 @@ cache:
         assert!(
             !quiet.contains("server.https_mode"),
             "the fixture without the key must not warn about it: {quiet:?}"
-        );
-    }
-
-    #[test]
-    fn test_ram_cache_shard_count_zero_rejected() {
-        // Requirement 5.3: shard count of 0 is outside the valid range (1–256)
-        // and must be rejected by validate().
-        let cfg = CacheConfig {
-            ram_cache_shard_count: 0,
-            ..CacheConfig::default()
-        };
-        let result = cfg.validate();
-        assert!(result.is_err(), "shard_count=0 must be rejected");
-        let err = result.unwrap_err();
-        assert!(
-            err.contains("ram_cache_shard_count"),
-            "error message must name the field, got: {}",
-            err
-        );
-    }
-
-    #[test]
-    fn test_ram_cache_shard_count_257_rejected() {
-        // Requirement 5.3: shard count of 257 is outside the valid range (1–256)
-        // and must be rejected by validate().
-        let cfg = CacheConfig {
-            ram_cache_shard_count: 257,
-            ..CacheConfig::default()
-        };
-        let result = cfg.validate();
-        assert!(result.is_err(), "shard_count=257 must be rejected");
-        let err = result.unwrap_err();
-        assert!(
-            err.contains("ram_cache_shard_count"),
-            "error message must name the field, got: {}",
-            err
         );
     }
 
@@ -10412,7 +10270,6 @@ mod tls_config_property_tests {
     ///
     /// **Validates: Requirements 6.5**
     #[quickcheck]
-    #[allow(clippy::too_many_arguments)]
     fn prop_port_conflict_detection(
         tls_port: u16,
         http_port: u16,
@@ -10557,8 +10414,6 @@ mod rolling_validation_config_property_tests {
         // --- cache section ---
         assert_eq!(config.cache.cache_dir.to_str().unwrap(), "./tmp/cache");
         assert_eq!(config.cache.max_cache_size, 524_288_000);
-        assert!(config.cache.ram_cache_enabled);
-        assert_eq!(config.cache.max_ram_cache_size, 536_870_912);
         assert!(config.cache.write_cache_enabled);
         assert_eq!(config.cache.write_cache_percent, 10.0);
         assert_eq!(config.cache.write_cache_max_object_size, 268_435_456);
@@ -10571,8 +10426,7 @@ mod rolling_validation_config_property_tests {
         assert_eq!(config.cache.get_ttl, CacheConfig::default().get_ttl);
         assert_eq!(config.cache.head_ttl, Duration::from_secs(60));
         assert!(!config.cache.actively_remove_cached_data);
-        // The example carries the built-in default (10s), as does every other
-        // RAM-coherency field below it.
+        // The example carries the built-in default (10s).
         assert_eq!(
             config.cache.ram_cache_flush_interval,
             Duration::from_secs(10)
@@ -10585,12 +10439,6 @@ mod rolling_validation_config_property_tests {
         // is nothing left to assert here. That the example no longer SETS them is asserted by
         // `the_example_config_does_not_carry_the_removed_ram_cache_flush_keys`, which reads the
         // document rather than the parsed struct — the only place the keys are still visible.
-        // `ram_cache_verification_interval` is not set in the example config, so
-        // this asserts the serde default is applied.
-        assert_eq!(
-            config.cache.ram_cache_verification_interval,
-            default_ram_cache_verification_interval()
-        );
         assert_eq!(
             config.cache.incomplete_upload_ttl,
             Duration::from_secs(86_400)

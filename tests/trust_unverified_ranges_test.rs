@@ -3,6 +3,7 @@
 //! default; with the override on it is served again, as 3.0.0 served it. The override never
 //! switches off 3.0.0's stored-error-reply check, and a streamed hit from an over-long file
 //! still never completes. The override is a process-global, so this file has its own target.
+#[path = "common/common.rs"]
 mod common;
 
 use std::net::SocketAddr;
@@ -46,7 +47,6 @@ fn object_bytes(start: u64, end_excl: u64) -> Vec<u8> {
 fn config() -> Arc<Config> {
     let mut config = Config::default();
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.full_object_check_threshold = 1;
     config.cache.disk_streaming_threshold = STREAM_AT;
     config.cache.get_ttl = Duration::from_secs(3600);
@@ -389,35 +389,6 @@ async fn an_identity_less_listing_is_streamed_with_the_override_on() {
             0,
             "R13.2: WITH THE OVERRIDE ON, A STREAMED HIT OF AN IDENTITY-LESS LISTING WAS NOT \
              SERVED FROM THE CACHE"
-        );
-    })
-    .await
-    .expect("the case must finish inside its bound");
-}
-
-/// With the override on, the disk check a RAM hit takes
-/// (`get_metadata_etag_for_ram_verify`) counts an identity-less listing as servable. Red side:
-/// that check without the override.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_identity_less_listing_verifies_a_ram_copy_with_the_override_on() {
-    tokio::time::timeout(TEST_BOUND, async {
-        let config = config();
-        apply_override(&config);
-        let key = "test-bucket/override-ram-verify.bin";
-        let fixture = Fixture::new(config).await;
-        identity_less_listing(&fixture, key, OFF, &object_bytes(OFF, OFF + MIB)).await;
-        let check = fixture
-            .cache_manager
-            .get_metadata_etag_for_ram_verify(key)
-            .await;
-        assert!(
-            matches!(
-                &check,
-                s3_proxy::cache::RamVerifyDiskCheck::Listed { servable, .. }
-                    if servable.contains(&(OFF, OFF + MIB - 1))
-            ),
-            "R13.2: WITH THE OVERRIDE ON, AN IDENTITY-LESS LISTING DOES NOT COVER A RAM COPY: {:?}",
-            check
         );
     })
     .await

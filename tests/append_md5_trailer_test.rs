@@ -555,16 +555,11 @@ async fn a_marked_entry_keeps_its_full_object_checksum() {
 }
 /// The entry a 3.0.6 Java fill over a HEAD-first `.meta` left behind: `content_length` N, a
 /// range file holding N + 16 bytes (the object, then S3's MD5 trailer), and no fingerprint
-/// header. Above `disk_streaming_threshold` and with the RAM tier on, every read, from disk and
-/// then from RAM, returns only the object's bytes: every serve slices to `content_length`.
-/// Multi-threaded: the RAM tier's lookup uses `block_in_place`.
+/// header. Above `disk_streaming_threshold`, every read, the first and the repeat, returns only
+/// the object's bytes: every serve slices to `content_length`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unfingerprinted_trailer_entry_serves_only_content_length_bytes() {
-    let rig = Rig::new(RigOptions {
-        ram_cache: true,
-        ..RigOptions::default()
-    })
-    .await;
+    let rig = Rig::new(RigOptions::default()).await;
     const N: usize = 2 * 1024 * 1024; // above the default 1 MiB disk_streaming_threshold
     let path = "/bucket/phase-f-entry";
     let stored = rig.mock.put(path, N + 16);
@@ -594,7 +589,7 @@ async fn an_unfingerprinted_trailer_entry_serves_only_content_length_bytes() {
     std::fs::write(&file, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
     rig.cache_manager.invalidate_metadata_cache(&key).await;
     let mut wrong = Vec::new();
-    for round in ["disk", "ram"] {
+    for round in ["first", "repeat"] {
         for (range, want) in [
             (None, object.clone()),
             (Some("bytes=-100".to_string()), object.slice(N - 100..)),
@@ -841,57 +836,6 @@ async fn a_stored_part_checksum_is_dropped_on_touch() {
              and checksum, the whole-object range hit's status and checksum, its bytes)"
         );
     }
-}
-
-/// The RAM tier: repeated whole reads of a Java-filled key, promoted to RAM after the first
-/// disk hit, return the object's bytes with no trailer header, to an `x-amz-te` reader and to
-/// a plain one. Multi-threaded: the RAM tier's lookup uses `block_in_place`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn ram_tier_hits_serve_the_objects_bytes() {
-    let rig = Rig::new(RigOptions {
-        ram_cache: true,
-        ..RigOptions::default()
-    })
-    .await;
-    let path = "/bucket/ram-java";
-    let object = rig.mock.put(path, 1024);
-    java_fill(&rig, path, &object).await;
-    let before = rig.mock.hits(path);
-    // Every read is recorded before any is judged, so a failure shows which reads (the first
-    // from disk, the rest from RAM) went wrong and how.
-    let mut reads = Vec::new();
-    for extra in [&[TE][..], &[TE], &[TE], &[TE], &[], &[]] {
-        let read = send(&rig, "GET", path, extra).await;
-        reads.push((
-            if extra.is_empty() {
-                "plain"
-            } else {
-                "x-amz-te"
-            },
-            read.status.as_u16(),
-            read.body.len(),
-            read.header("x-amz-transfer-encoding").map(str::to_string),
-            sha(&read.body) == sha(&object),
-        ));
-    }
-    let expected: Vec<_> = reads
-        .iter()
-        .map(|(who, ..)| (*who, 200u16, object.len(), None, true))
-        .collect();
-    assert_eq!(
-        reads, expected,
-        "(reader, status, bytes, x-amz-transfer-encoding, sha matches)"
-    );
-    assert_eq!(rig.mock.hits(path), before, "every read is a hit");
-    // The hit rate is refreshed only on a RAM hit, so a positive rate shows the RAM tier
-    // served at least one of the reads above.
-    let stats = rig.cache_manager.get_statistics();
-    assert!(
-        stats.ram_cache_hit_rate > 0.0,
-        "no read was a RAM hit (ram_cache_hit_rate {}, ram_cache_size {})",
-        stats.ram_cache_hit_rate,
-        stats.ram_cache_size
-    );
 }
 
 /// The instance id of the older proxy the planting helpers stand for.

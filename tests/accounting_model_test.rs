@@ -1091,7 +1091,6 @@ async fn worker_main(cfg: Value, mut rx: tokio::sync::mpsc::UnboundedReceiver<St
     };
     let mut config = Config::default();
     config.cache.cache_dir = cache_dir.clone();
-    config.cache.ram_cache_enabled = false;
     config.cache.write_cache_enabled = true;
     config.cache.read_cache_enabled = true;
     config.cache.download_coordination.enabled = false;
@@ -3396,7 +3395,6 @@ async fn regression(sc: Scenario) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "FINDING 1 (3.0.7): size_state.json's delta apply saturates at zero, so a peer's debit applied before the credit it cancels loses the difference until the next validation scan"]
 async fn finding_1_cross_instance_debit_before_credit_saturates() {
     regression(Scenario {
         ttl0: false,
@@ -3420,7 +3418,6 @@ async fn finding_1_cross_instance_debit_before_credit_saturates() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "FINDING 2 (wrong bytes on the base; on the tip no truncated 206 is served and this case fails on FINDING 4's figure instead): a GET with no Range is answered 206 with the first N bytes of the new version, N the old version's length"]
 async fn finding_2_whole_object_get_after_origin_overwrite_is_truncated() {
     regression(Scenario {
         ttl0: false,
@@ -3445,7 +3442,6 @@ async fn finding_2_whole_object_get_after_origin_overwrite_is_truncated() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "FINDING 3 (3.0.7): a credited range file whose Add never reached a .meta is removed with no debit, so total_size over-counts it until the next validation scan"]
 async fn finding_3_unlisted_range_removed_without_debit() {
     regression(Scenario {
         ttl0: false,
@@ -3497,7 +3493,6 @@ async fn finding_3_conflicting_pending_adds_are_unlinked_without_debit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "FINDING 4 (3.0.7): a whole-object GET that meets a newer ETag removes the listed ranges of the old version and debits none of them"]
 async fn finding_4_invalidation_on_a_whole_object_get_is_not_debited() {
     regression(Scenario {
         ttl0: false,
@@ -3522,7 +3517,6 @@ async fn finding_4_invalidation_on_a_whole_object_get_is_not_debited() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "FINDING 5 (3.0.7): a staged object graduated by a GET on a peer leaves a Graduation journal entry no cycle applies, so write_cache_size keeps its bytes"]
 async fn finding_5_graduation_entry_is_never_applied() {
     regression(Scenario {
         ttl0: true,
@@ -3546,7 +3540,6 @@ async fn finding_5_graduation_entry_is_never_applied() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "FINDING 6 (3.0.7): a shard whose last range file and .meta are evicted keeps its byte_sum checkpoint, which no fold revisits, so shard_sum_bytes over-counts it"]
 async fn finding_6_vanished_shard_keeps_its_byte_sum() {
     regression(Scenario {
         ttl0: true,
@@ -3603,7 +3596,6 @@ async fn finding_2_range_get_after_origin_overwrite_is_cut_short() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "FINDING 5 (3.0.7), single-instance shape: the first GET of a staged object, on the instance that staged it, after a quiescent point, leaves write_cache_size undebited"]
 async fn finding_5_graduation_on_the_staging_instance_is_not_debited() {
     regression(Scenario {
         ttl0: false,
@@ -3627,7 +3619,6 @@ async fn finding_5_graduation_on_the_staging_instance_is_not_debited() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "FINDING 5 (3.0.7), peer shape with the entry consumed: a staged object graduated by a GET on a peer, then that peer's cycle, consumes the Graduation entry and leaves write_cache_size undebited"]
 async fn finding_5_graduation_on_a_peer_is_consumed_without_debit() {
     regression(Scenario {
         ttl0: true,
@@ -3651,7 +3642,7 @@ async fn finding_5_graduation_on_a_peer_is_consumed_without_debit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "FINDING 7 (3.0.7): a full validation pass (requested at startup for a missing size_state.json on a cache that holds data; the daily scan shares its baseline) counts a peer's unflushed PUT in its census and the peer's later flush credits it again, so total_size and write_cache_size over-count it until the next full pass"]
+#[ignore = "FINDING 7 (3.0.7), deferred past 3.1.0: a full validation pass (requested at startup for a missing size_state.json on a cache that holds data; the daily scan shares its baseline) counts a peer's unflushed PUT in its census and the peer's later flush credits it again, so total_size and write_cache_size over-count it until the next full pass. Only a census cut fixes it, which moves to the release after 3.1.0"]
 async fn finding_7_startup_validation_counts_a_peers_unflushed_credit_twice() {
     regression(finding_7_case()).await;
 }
@@ -3672,7 +3663,6 @@ fn finding_7_case() -> Scenario {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "FINDING 8 (3.0.7): a GET graduates a completed upload before its Add is consolidated; the cycle debits the graduation, then the Add lists the range as staged again, so write_cache_size falls short of the staged bytes"]
 async fn finding_8_graduation_before_the_add_is_consolidated_is_reversed() {
     regression(Scenario {
         ttl0: true,
@@ -3811,7 +3801,6 @@ async fn finding_9_inside_the_admission_window_the_pass_lists_nothing() {
     );
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "FINDING 11 (3.0.7 tip): a PUT over an object graduated from a completed upload leaves write_cache_size short by exactly the graduated bytes"]
 async fn finding_11_put_over_a_graduated_upload_debits_the_graduation_twice() {
     regression(Scenario {
         ttl0: false,
@@ -3841,13 +3830,11 @@ async fn finding_11_put_over_a_graduated_upload_debits_the_graduation_twice() {
     .await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "FINDING 10, staging route: a peer's restart runs a staging pass that removes a staged object; its creator's GET re-creates the range and credits nothing, so total_size reads 0 with the object listed"]
 async fn finding_10_refill_after_a_peers_staging_pass_credits_nothing() {
     regression(finding_10_case()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "FINDING 10, eviction route: a peer's eviction removes a range an instance filled; that instance's next fill of it credits nothing, so total_size falls short of the walk"]
 async fn finding_10_refill_after_a_peers_eviction_credits_nothing() {
     regression(Scenario {
         ttl0: true,

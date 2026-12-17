@@ -36,11 +36,7 @@ fn setup(cache_dir: &Path) -> (Arc<CacheManager>, Arc<RangeHandler>) {
     for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
         std::fs::create_dir_all(cache_dir.join(sub)).unwrap();
     }
-    let manager = Arc::new(CacheManager::new_with_defaults(
-        cache_dir.to_path_buf(),
-        false, // RAM off: the disk document is the only store
-        0,
-    ));
+    let manager = Arc::new(CacheManager::new_with_defaults(cache_dir.to_path_buf()));
     let dcm: Arc<tokio::sync::RwLock<DiskCacheManager>> = Arc::new(tokio::sync::RwLock::new(
         manager.create_configured_disk_cache_manager(),
     ));
@@ -127,10 +123,10 @@ async fn serve_whole_object(
     let mut extents = Vec::new();
     for range in &overlap.cached_ranges {
         let loaded = manager
-            .load_range_data_with_cache(KEY, range, rh)
+            .load_range_data(KEY, range, rh)
             .await
             .ok()
-            .map(|(bytes, _)| {
+            .map(|bytes| {
                 let first = bytes[0];
                 assert!(
                     bytes.iter().all(|b| *b == first),

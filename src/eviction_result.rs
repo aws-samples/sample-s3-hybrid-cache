@@ -501,7 +501,6 @@ pub struct WriteCacheCountPassResult {
 
 impl WriteCacheCountPassResult {
     /// Build a result, computing the shortfall, its decomposition, and its reason.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         instance_id: String,
         count_budget: u64,
@@ -918,7 +917,6 @@ mod tests {
     // =====================================================================
 
     /// Build a count result with sensible defaults, overriding only what a case cares about.
-    #[allow(clippy::too_many_arguments)]
     fn count_result(
         requested: u64,
         freed: u64,

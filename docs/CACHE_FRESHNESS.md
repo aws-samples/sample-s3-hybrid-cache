@@ -21,11 +21,12 @@ What always holds:
 | Situation | What a client can receive | For how long | Mitigation | Details |
 |---|---|---|---|---|
 | The object is overwritten or deleted without passing through a proxy that shares this cache volume: a client writing to S3 directly, S3 Lifecycle, replication, or a proxy with its own cache volume | The older object, or one S3 has deleted. Reading an uncached range of that object removes the cached copy once S3 returns a different ETag, so later reads get S3's current object. A ranged download without `If-Match` can still combine both versions, from ranges it read before that. A lone `If-Match` naming the old ETag gets the old object where S3 would answer `412`. A download sized from a cached HEAD can be planned against the older `Content-Length` | GET: until `get_ttl` has passed since the entry was cached or last confirmed by S3 (default `1d`). HEAD: until `head_ttl` has passed (default `60s`). The next read after that revalidates by ETag. A client that sends a HEAD before its GET, as `aws s3 cp` does, is covered by `head_ttl`. The first HEAD after it passes revalidates with S3, and a changed ETag or length removes the cached ranges, so the following GET fetches the new object ([Scenario 3d](#scenario-3d-head-detects-object-change-range-invalidation)). A client that sends no HEAD gets no such check | Send writes through the proxy. Lower `get_ttl` and `head_ttl` for the prefix in `cache_rules.json`; `"0s"` revalidates every read. A lowered TTL reaches entries already cached, as [Settings are re-evaluated on each read](CACHING.md#settings-are-re-evaluated-on-each-read) describes | [GET TTL](#get-ttl-get_ttl), [HEAD TTL](#head-ttl-head_ttl) |
-| A caller loses access after the object was cached: an IAM or bucket policy change, revoked credentials, or a request carrying a non-matching `x-amz-expected-bucket-owner` | The cached object, where S3 would answer `403` | As the row above: `get_ttl` for GET, `head_ttl` for HEAD | For the prefix, set `get_ttl: "0s"` and `head_ttl: "0s"`, so every read reaches S3, including a `?partNumber=` GET, a HEAD that carries a `Range` header, and a request whose only conditional header is `If-Match` or `If-Range`. Restrict network access to the proxy. The proxy refuses an expired presigned URL whatever the cache holds | [Shared cache access model](ARCHITECTURE.md#shared-cache-access-model), [Zero TTL revalidation](CACHING.md#zero-ttl-revalidation), [Request validation limitations](ARCHITECTURE.md#request-validation-limitations) |
+| A caller loses access after the object was cached: an IAM or bucket policy change, a change to the object's tags where a policy condition reads them, revoked credentials, or a request carrying a non-matching `x-amz-expected-bucket-owner` | The cached object, where S3 would answer `403` | As the row above: `get_ttl` for GET, `head_ttl` for HEAD | For the prefix, set `get_ttl: "0s"` and `head_ttl: "0s"`, so every read reaches S3, including a `?partNumber=` GET, a HEAD that carries a `Range` header, and a request whose only conditional header is `If-Match` or `If-Range`. Restrict network access to the proxy. For a tag condition, the zero TTL must cover every key that can carry the tag, because cache rules match keys, not tags ([Shared cache access model](ARCHITECTURE.md#shared-cache-access-model)). The proxy refuses an expired presigned URL whatever the cache holds | [Shared cache access model](ARCHITECTURE.md#shared-cache-access-model), [Zero TTL revalidation](CACHING.md#zero-ttl-revalidation), [Request validation limitations](ARCHITECTURE.md#request-validation-limitations) |
 | An object is written through one hostname and read through another: an access point or Multi-Region Access Point and the bucket's own hostname, or two access points | The older object, or a deleted one | As the first row: `get_ttl` for GET, `head_ttl` for HEAD, including the HEAD-before-GET check | Write and read each object through the same hostname, or give the access point's key prefix a short or `"0s"` TTL | [Access points and Multi-Region Access Points](CACHING.md#access-points-and-multi-region-access-points) |
-| Another proxy sharing the cache volume acknowledges an overwrite or delete while this proxy holds the object in RAM | The older object, or a deleted one, from this proxy | A RAM range hit: up to `cache.ram_cache_verification_interval` (default `1s`). An answer from the RAM metadata cache, such as a HEAD: up to `cache.metadata_cache.refresh_interval` (default `5s`). A key with `page_widening: true`: a widened read re-checks a page held in this proxy's RAM against the shared metadata after `cache.ram_cache_verification_interval`, like a RAM range hit | Read after write through the proxy that took the write. Lower both intervals on every proxy, since each bounds only its own RAM. For keys where even one second of RAM staleness matters, set `ram_cache_eligible: false` | [RAM cache coherency](#ram-tier-coherency-contract), [Write-through ordering](CACHING.md#write-through-ordering) |
+| The origin answers a read or a revalidation from a replica that has not yet received the latest write or delete, as a Multi-Region Access Point over several buckets can | The older object, or a deleted one, which the proxy then keeps | GET: until `get_ttl` has passed since the replica's answer was cached or confirmed (default `1d`). HEAD: until `head_ttl` has passed (default `60s`) | For the key prefix, set a short `get_ttl` and `head_ttl` in a cache rule, such as `{ "pattern": "<id>.mrap/**", "get_ttl": "60s", "head_ttl": "60s" }`, or `"0s"` to check with the origin on every read | [Access points and Multi-Region Access Points](CACHING.md#access-points-and-multi-region-access-points) |
+| Another proxy sharing the cache volume acknowledges an overwrite or delete while this proxy holds the object's metadata in its RAM metadata cache | The older object's metadata, or a deleted one's, from this proxy, such as a HEAD answer | Up to `cache.metadata_cache.refresh_interval` (default `5s`) | Read after write through the proxy that took the write. Lower `cache.metadata_cache.refresh_interval` on every proxy, since each bounds only its own RAM | [RAM cache coherency](#ram-tier-coherency-contract), [Write-through ordering](CACHING.md#write-through-ordering) |
 | A key has `page_widening: true`, and a PUT, CompleteMultipartUpload or DELETE is acknowledged within one consolidation cycle of a page of that key being cached | On a widened read, the earlier object, or a deleted one, from any proxy including the one that took the write | About one consolidation cycle after the acknowledgement: `cache.shared_storage.consolidation_interval`, default `5s` | Leave `page_widening` off for keys that are read back right after they are written or deleted | [Write-through ordering](CACHING.md#write-through-ordering) |
-| The cache volume is slow or unavailable when a proxy acknowledges a write or delete, so the invalidation does not finish within the write's cache budget (1 second, or 3 seconds for a DeleteObjects). The same holds when the volume refuses both to delete the object's `.meta` file and to rewrite it | From other proxies sharing the volume: the object the write replaced or deleted. The proxy that took the write sends the key to S3 | Until that proxy's background retry lands after the volume recovers, plus the RAM bounds in the row above on the other proxies. The other proxies wait on that retry only while the proxy that took the write keeps running, or has the key in `logging.local_state_dir`, and still tracks the key by name. That ends early if the proxy restarts before the retry lands and the key had no record in `logging.local_state_dir`. It also ends if the proxy ran out of room to track keys by name and sent every read to S3 instead. The other proxies can then serve the replaced or deleted object until `get_ttl` (GET, default `1d`) or `head_ttl` (HEAD, default `60s`) passes, or until the key's next write | Keep `logging.local_state_dir` (default `/var/lib/s3-proxy`) writable on a local file system. Alert on `cache.write_stamp_log_memory_only` and `cache.volume_stall_breaker_open`. Fix the volume's metadata-operation latency | [Write-through ordering](CACHING.md#write-through-ordering), [A slow cache volume on the write path](ERROR_HANDLING.md#8-a-slow-cache-volume-on-the-write-path-bounded-waits) |
+| When a proxy acknowledges a write or delete, the invalidation does not finish within the write's cache budget (1 second, or 3 seconds for a DeleteObjects). The cache volume may be slow or unavailable, or other operations may hold the object's metadata lock, such as range fills of the object on this proxy or another. The same holds when the volume refuses both to delete the object's `.meta` file and to rewrite it | From other proxies sharing the volume: the object the write replaced or deleted. The proxy that took the write sends the key to S3 | Until that proxy's background retry lands after the volume recovers, plus `cache.metadata_cache.refresh_interval` on the other proxies. The other proxies wait on that retry only while the proxy that took the write keeps running, or has the key in `logging.local_state_dir`, and still tracks the key by name. That ends early if the proxy restarts before the retry lands and the key had no record in `logging.local_state_dir`. It also ends if the proxy ran out of room to track keys by name and sent every read to S3 instead. The other proxies can then serve the replaced or deleted object until `get_ttl` (GET, default `1d`) or `head_ttl` (HEAD, default `60s`) passes, or until the key's next write | Read after a write through the proxy that took it. Keep `logging.local_state_dir` (default `/var/lib/s3-proxy`) writable on a local file system. Alert on `cache.write_stamp_log_memory_only`, `cache.volume_stall_breaker_open` and `cache.write_stamp_retried_total`. Fix the volume's metadata-operation latency | [Write-through ordering](CACHING.md#write-through-ordering), [A slow cache volume on the write path](ERROR_HANDLING.md#8-a-slow-cache-volume-on-the-write-path-bounded-waits) |
 | A write through the proxy is sent in full, then times out, loses its connection or gets an answer cut short, and S3 applies it after the proxy has given up | The object the write replaced, from a GET or HEAD that reached S3 before S3 finished applying the write. The proxy drops its cached copy before it answers the write, so only such a request can cache the older object | GET: until `get_ttl` has passed since that GET cached it (default `1d`). HEAD: until `head_ttl` has passed (default `60s`). A later write of the key through a proxy ends it sooner | Retry the write through the proxy: a write that succeeds drops the cached copy again. Lower `get_ttl` for the prefix | [Writes the origin stops answering](ERROR_HANDLING.md#10-writes-the-origin-stops-answering) |
 | One bucket name is in use at two S3-compatible stores and the proxy cannot tell them apart: the stores share a hostname (two ports, or two transports), or the bucket's cached entries were written before the proxy recorded which store the bucket belongs to | An object, or HEAD headers, from the other store | GET: until `get_ttl` has passed since the copy was cached or last confirmed (default `1d`). HEAD: until `head_ttl` has passed (default `60s`). With a shared hostname this recurs for as long as both stores are in use | Give each store its own bucket names: that is the only way both stores are cached. Otherwise give each store its own hostname, so the bucket name binds to one of them and the other's requests are forwarded uncached. Or set `get_ttl: "0s"`, `head_ttl: "0s"` and `evaluate_conditions_from_cache: false` on the bucket, so every read is checked against the client's own store | [Cache-key note](CONFIGURATION.md#cache-key-note), [One bucket name at two origins](CACHING.md#one-bucket-name-at-two-origins), [Removing one bucket's cached data](CACHING.md#removing-one-buckets-cached-data) |
 | A proxy fronts Amazon S3 in both the commercial and GovCloud (US) partitions on one cache volume, and one bucket name exists in both | An object, or HEAD headers, from the other partition | As the row above | Use a separate cache volume for each partition, or set `get_ttl: "0s"`, `head_ttl: "0s"` and `evaluate_conditions_from_cache: false` for the shared bucket names | [What counts as one origin](CACHING.md#what-counts-as-one-origin) |
@@ -617,7 +618,7 @@ ranges are fetched as usual.
 
 When a HEAD response carries a different ETag or content length from the cached one, the proxy
 removes every range file that the key's metadata and pending journal records name, drops them and the
-object's part layout from the metadata, and expires the entry. It then clears this proxy's RAM copies of the key's ranges and
+object's part layout from the metadata, and expires the entry. It then clears this proxy's RAM copy of the key's
 metadata. This reaches the same ranges as the invalidation under Cache invalidation behavior in
 [Scenario 3](#scenario-3-client-conditional-headers-forwarded-to-s3), and misses the same one case:
 a range whose journal record has not been written yet.
@@ -628,15 +629,15 @@ Client HEAD → proxy forwards to S3 → S3 returns a new ETag or content length
            → mismatch: remove the range files named by the metadata and the pending
              journal records, clear the ranges from the metadata, expire the object
            → update the metadata with the values from the HEAD
-           → clear this proxy's RAM ranges and RAM metadata for the key
+           → clear this proxy's RAM metadata for the key
            → the next GET fetches fresh data from S3
 ```
 
 This stops the proxy serving stale range data when the object was overwritten between GETs.
 
 **A RAM copy on another proxy can outlast this.** The invalidation runs on the proxy that detected
-the change. The `.meta` it clears is shared, but nothing sends the event to another proxy's RAM
-cache. [RAM cache coherency](#ram-tier-coherency-contract) gives the bound that applies
+the change. The `.meta` it clears is shared, but nothing sends the event to another proxy's
+metadata cache. [RAM cache coherency](#ram-tier-coherency-contract) gives the bound that applies
 instead.
 
 #### Scenario 3e: Cached data too large to assemble in memory
@@ -663,7 +664,7 @@ Client GET bytes=0-104857599 with a gap in coverage, or an extent that cannot be
             request is a single-extent cache hit
 
 Client HEAD bytes=1024-5119
-          → answered from the cached metadata alone; no range bytes are read from disk or RAM
+          → answered from the cached metadata alone; no range bytes are read from the cache volume
           → bounded by head_ttl, and, where that metadata comes from the RAM metadata
             cache, also by cache.metadata_cache.refresh_interval
 ```
@@ -674,36 +675,23 @@ so its bytes cannot mix two object versions; the merge that would have needed an
 
 ### RAM tier coherency contract
 
-Each proxy keeps two RAM caches of its own: a metadata cache, which answers HEAD and GET metadata
-lookups, and a range cache, which holds cached object bytes. A request to one proxy cannot evict,
-update or invalidate anything in another proxy's RAM. The `.meta` file on the cache volume is the
-only thing proxies share.
-
-A response from RAM can therefore be stale, within these bounds:
-
+Each proxy keeps one RAM cache of its own, the metadata cache, which answers HEAD and GET metadata
+lookups. Object bytes are read from the cache volume, and the operating system's page cache keeps
+hot range files in memory. A request to one proxy cannot evict, update or invalidate anything in
+another proxy's RAM. The `.meta` file on the cache volume is the only thing proxies share.
+A response built from RAM can therefore be stale, within these bounds:
 - **RAM metadata answers** (a GET or HEAD answered from the RAM metadata cache instead of a disk
   read) are bounded by `cache.metadata_cache.refresh_interval` (default `5s`). An entry expires
   from the metadata cache after this interval, and the next lookup reads the shared `.meta` again.
-- **RAM range hits** are bounded by `cache.ram_cache_verification_interval` (default `1s`). Within
-  the interval, a RAM range hit reads nothing from the cache volume. The bytes and the response
-  headers (`etag`, `last-modified`, `content-length`) all come from the RAM entry, which keeps the
-  response to one version. Past the interval, the proxy reads the shared `.meta` once, coalesced
-  per key so that concurrent hits share one read per interval. It compares the `.meta` ETag with the
-  RAM entry's ETag before trusting the entry further.
-- **A HEAD never takes the range bound, because it reads no range bytes.** A HEAD carrying a
-  `Range` header is answered from the cached metadata, never from the RAM range cache, so the
-  metadata bound applies, and the HEAD does not count as a RAM range hit. A dashboard that reads
-  the RAM range hit rate as a guide to HEAD traffic reads low for that reason.
-- **Both bounds nest inside `get_ttl`.** An answer from RAM never replaces the live TTL check
+- **Range bytes follow the metadata's listing.** Before it reads a range, the proxy re-reads the
+  key's metadata and serves the range only when the metadata lists it under the version the
+  lookup found. A range another proxy has overwritten since the lookup is therefore a miss. A
+  listed file identity is also checked against the file the proxy opens, so a range file
+  replaced under an unchanged listing is a miss too.
+- **The bound nests inside `get_ttl`.** An answer from RAM never replaces the live TTL check
   against S3. It says only that the RAM copy agrees with the fleet's shared metadata, which is
-  itself subject to `get_ttl`.
-- **`get_ttl: "0s"` takes a key out of the RAM range cache, and only that cache.** A key whose
-  `get_ttl` resolves to `"0s"` has `ram_cache_eligible` forced to `false`. Every RAM range serve
-  path (full-object serves, range serves and page widening) skips the RAM lookup for such a key,
-  including for bytes promoted before the rule was tightened. On the main GET and ranged-GET
-  paths, the live `get_ttl` check runs before any cached bytes are considered, so a `"0s"` key
-  revalidates with S3 first.
-
+  itself subject to `get_ttl`. On the main GET and ranged-GET paths, the live `get_ttl` check runs
+  before any cached bytes are considered, so a `"0s"` key revalidates with S3 first.
 The RAM metadata cache follows a different rule: each consumer applies its own TTL, not `get_ttl`
 alone.
 
@@ -719,11 +707,11 @@ IAM evaluation is the point and not only freshness, must also set `head_ttl: "0s
 field is needed.
 
 A client cannot tell "the proxy did not know about a change yet" from "the proxy learned of it a
-moment ago", provided the response is self-consistent, which both bounds guarantee. They do not
-guarantee immediacy across the fleet. Tightening either interval on one proxy shrinks only that
-proxy's window, because nothing about RAM state passes between proxies. Do not read either bound as
+moment ago", provided the response is self-consistent. They do not
+guarantee immediacy across the fleet. Tightening `refresh_interval` on one proxy shrinks only that
+proxy's window, because nothing about RAM state passes between proxies. Do not read the bound as
 a promise about how quickly a change made on one proxy becomes visible on another, beyond what the
-shared `.meta` and these intervals provide.
+shared `.meta` and this interval provide.
 
 ### HEAD request scenarios
 

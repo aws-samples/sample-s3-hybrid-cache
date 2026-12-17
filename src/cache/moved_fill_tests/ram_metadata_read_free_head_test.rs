@@ -86,8 +86,8 @@
 //!
 //! Residency is then re-asserted **immediately before** the asserted HEAD, because
 //! `metadata_cache.refresh_interval` is 5s by default and a slow run would re-read disk and
-//! fail for a reason unrelated to the property. `MetadataCacheEntry::touch` moves
-//! `last_accessed` only, and `is_stale` reads `loaded_at`, so the residency check does not
+//! fail for a reason unrelated to the property. `MetadataCache::get` moves the entry in the
+//! LRU order only, and its age check reads `loaded_at`, so the residency check does not
 //! extend the window it is checking. Same shape as
 //! `tests/ram_metadata_absence_confirmation_test.rs`.
 //!
@@ -152,10 +152,10 @@ impl Fixture {
         // `new_with_defaults` resolves both TTLs to an hour and takes
         // `MetadataCacheConfig::default()` (enabled, 5s `refresh_interval`). Both asserted
         // rather than assumed — see `assert_apparatus`.
-        let cache = Arc::new(CacheManager::new_with_defaults(cache_dir.clone(), false, 0));
+        let cache = Arc::new(CacheManager::new_with_defaults(cache_dir.clone()));
 
         // Compression off so `.bin` arithmetic never depends on a ratio.
-        let seeder = DiskCacheManager::new(cache_dir.clone(), false, 1024, false, 1_048_576);
+        let seeder = DiskCacheManager::new(cache_dir.clone(), false, false, 1_048_576);
         seeder
             .initialize()
             .await

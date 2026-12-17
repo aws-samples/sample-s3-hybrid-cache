@@ -9,8 +9,8 @@
 //! - the `?partNumber=N` lookup applies the live verdict, and its conditionals reach S3;
 //! - a coalesced waiter's stale-if-error fallback is off for a zero `get_ttl` key and
 //!   still on for a non-zero one;
-//! - page widening never widens a zero `get_ttl` key, and its RAM arm is bounded by
-//!   `ram_cache_verification_interval`;
+//! - page widening never widens a zero `get_ttl` key, and a widened read after a peer's
+//!   overwrite serves the version the shared `.meta` names;
 //! - an expired part is revalidated, not re-transferred;
 //! - a Mode B `If-Match` serve is bounded by the live `get_ttl`;
 //! - a HEAD carrying `Range` is bounded by `head_ttl`;
@@ -27,7 +27,7 @@ use hyper::{Method, StatusCode};
 use super::common::expired_fixture::{
     body_of, proxy_get, proxy_head, short_ttl, test_config, test_config_full_object_checks,
     test_config_full_object_checks_with_get_ttl, test_config_full_object_checks_with_ttls,
-    zero_ttl, Fixture, SeedSpec, OLD_FILL,
+    zero_ttl, Fixture, SeedSpec, NEW_FILL, OLD_FILL,
 };
 use super::common::{StubResponse, StubS3Client};
 use s3_proxy::bucket_settings::ResolvedSettings;
@@ -712,44 +712,51 @@ async fn zero_ttl_key_is_never_widened() {
     );
 }
 
-/// The page-widening RAM arm is bounded by `ram_cache_verification_interval`. A page in
-/// RAM whose object a peer overwrote is not served once the interval has passed, even
-/// with no `current_etag` known to the caller.
+/// A widened read after a peer overwrote the object serves the version the shared `.meta`
+/// names. This proxy has read the page under v1, so its metadata cache holds v1's document;
+/// the peer's overwrite left a `.meta` naming v2 over a `.bin` of other bytes. The read must
+/// serve v2's bytes from the cache volume, or S3's under v2, and never v1's bytes or v1's ETag.
 #[tokio::test(flavor = "multi_thread")]
-async fn ram_page_is_not_served_past_the_verification_interval_after_an_overwrite() {
-    let mut config = (*test_config(OBJECT_SIZE)).clone();
-    config.cache.ram_cache_enabled = true;
-    let fixture = Fixture::new(Arc::new(config)).await;
-    let key = "bucket/widen-ram-overwritten.bin";
-    let stale_page = vec![b'Z'; 1024];
-    assert!(
-        fixture.cache_manager.promote_range_to_ram_cache_frame(
+async fn a_widened_read_after_a_peer_overwrite_serves_the_version_the_shared_meta_names() {
+    const PEER_FILL: u8 = b'C';
+    let fixture = Fixture::new(test_config(OBJECT_SIZE)).await;
+    let key = "bucket/widen-peer-overwritten.bin";
+    let mut v1 = SeedSpec::stored_fresh_live_expired(vec![(0, 1023)], OBJECT_SIZE, "\"wp-v1\"");
+    v1.created_age = Duration::from_secs(1);
+    fixture.seed(key, &v1);
+    let unreachable = StubS3Client::new().with_default(s3_503());
+    let first = fixture
+        .range_get(
             key,
-            (0, 1023),
-            stale_page.clone(),
-            s3_proxy::compression::CompressionAlgorithm::None,
-            "\"ram-v1\"".to_string(),
-            String::new(),
-            1u64 << 40,
-        ),
-        "PRECONDITION: the page must be in RAM"
+            "bytes=5-14",
+            HashMap::new(),
+            &widened(Duration::from_secs(3600)),
+            None,
+            unreachable.clone().into_trait_object(),
+        )
+        .await;
+    let first_etag = first
+        .headers()
+        .get("etag")
+        .map(|v| v.to_str().unwrap().to_string());
+    let first_body = body_of(first).await;
+    assert!(
+        first_body.len() == 10 && first_body.iter().all(|b| *b == OLD_FILL),
+        "PRECONDITION: the first widened read serves v1's bytes from the cache volume; got \
+         {first_body:?}, etag {first_etag:?}, S3 requests {}",
+        unreachable.captured().len()
     );
-    // A peer overwrote the object: the shared `.meta` now names another version.
-    let mut spec = SeedSpec::stored_fresh_live_expired(vec![(0, 1023)], OBJECT_SIZE, "\"ram-v2\"");
-    spec.created_age = Duration::from_secs(1);
-    fixture.seed(key, &spec);
-    fixture.invalidate_metadata_cache(key).await;
-
-    tokio::time::sleep(
-        fixture.cache_manager.ram_cache_verification_interval() + Duration::from_millis(200),
-    )
-    .await;
-
+    // The peer overwrites the object: a new `.bin` of other bytes and a `.meta` naming v2.
+    // This proxy's metadata cache still holds v1's document.
+    std::thread::sleep(Duration::from_millis(20));
+    let mut v2 = SeedSpec::stored_fresh_live_expired(vec![(0, 1023)], OBJECT_SIZE, "\"wp-v2\"");
+    v2.created_age = Duration::from_secs(1);
+    fixture.seed_with_fill(key, &v2, PEER_FILL);
     let stub = StubS3Client::new().with_default(
         StubResponse::with_status(StatusCode::PARTIAL_CONTENT)
-            .with_body(Bytes::from(vec![OLD_FILL; 1024]))
+            .with_body(Bytes::from(vec![NEW_FILL; 1024]))
             .with_header("content-range", format!("bytes 0-1023/{}", OBJECT_SIZE))
-            .with_header("etag", "\"ram-v2\""),
+            .with_header("etag", "\"wp-v2\""),
     );
     let response = fixture
         .range_get(
@@ -761,68 +768,18 @@ async fn ram_page_is_not_served_past_the_verification_interval_after_an_overwrit
             stub.clone().into_trait_object(),
         )
         .await;
+    let etag = response
+        .headers()
+        .get("etag")
+        .map(|v| v.to_str().unwrap().to_string());
     let body = body_of(response).await;
+    let from_disk = body.iter().all(|b| *b == PEER_FILL);
+    let from_s3 = body.iter().all(|b| *b == NEW_FILL);
     assert!(
-        !body.iter().all(|b| *b == b'Z'),
-        "the overwritten RAM page was served {:?} past the verification interval",
-        fixture.cache_manager.ram_cache_verification_interval()
-    );
-}
-
-/// The same bound after a peer DELETED the object, so no `.meta` remains. The widened path's
-/// header check (`serve_widened_pages`, which refuses bytes whose ETag differs from a non-empty
-/// cached ETag) catches the overwrite above even without the verification interval, so that
-/// test alone does not show the interval is enforced. With no `.meta` that check has nothing
-/// to compare, and the interval is the only bound.
-#[tokio::test(flavor = "multi_thread")]
-async fn ram_page_is_not_served_past_the_verification_interval_after_a_delete() {
-    let mut config = (*test_config(OBJECT_SIZE)).clone();
-    config.cache.ram_cache_enabled = true;
-    let fixture = Fixture::new(Arc::new(config)).await;
-    let key = "bucket/widen-ram-deleted.bin";
-    assert!(
-        fixture.cache_manager.promote_range_to_ram_cache_frame(
-            key,
-            (0, 1023),
-            vec![b'Z'; 1024],
-            s3_proxy::compression::CompressionAlgorithm::None,
-            "\"ram-del-v1\"".to_string(),
-            String::new(),
-            1u64 << 40,
-        ),
-        "PRECONDITION: the page must be in RAM"
-    );
-    assert!(
-        fixture.read_meta(key).is_none(),
-        "PRECONDITION: no .meta (a peer deleted the object)"
-    );
-
-    tokio::time::sleep(
-        fixture.cache_manager.ram_cache_verification_interval() + Duration::from_millis(200),
-    )
-    .await;
-
-    let stub = StubS3Client::new().with_default(
-        StubResponse::with_status(StatusCode::PARTIAL_CONTENT)
-            .with_body(Bytes::from(vec![OLD_FILL; 1024]))
-            .with_header("content-range", format!("bytes 0-1023/{}", OBJECT_SIZE))
-            .with_header("etag", "\"ram-del-v2\""),
-    );
-    let response = fixture
-        .range_get(
-            key,
-            "bytes=5-14",
-            HashMap::new(),
-            &widened(Duration::from_secs(3600)),
-            None,
-            stub.clone().into_trait_object(),
-        )
-        .await;
-    let body = body_of(response).await;
-    assert!(
-        !body.iter().all(|b| *b == b'Z'),
-        "the RAM page of a deleted object was served {:?} past the verification interval",
-        fixture.cache_manager.ram_cache_verification_interval()
+        body.len() == 10 && (from_disk || from_s3) && etag.as_deref() == Some("\"wp-v2\""),
+        "WRONG VERSION: after the peer's overwrite the widened read served {body:?} under \
+         etag {etag:?}; v1's bytes are {OLD_FILL:?}, the shared .meta names \"wp-v2\" over \
+         {PEER_FILL:?}, and S3 answers {NEW_FILL:?}"
     );
 }
 
@@ -1050,9 +1007,8 @@ async fn part_waiter_zero_gate_holds_when_lookup_part_finds_the_part() {
 }
 
 /// A Mode B `If-Match` serve on a live-fresh entry moves neither stored expiry nor the live
-/// anchor. In shared-storage mode a stored-expiry refresh is a buffered journal `TtlRefresh`
-/// that reaches the `.meta` only once the buffer flushes and the consolidator folds it, so
-/// the test flushes and consolidates the key before reading the `.meta` back.
+/// anchor. The test flushes the cache-hit buffer and consolidates the key before reading the
+/// `.meta` back, so a change that travelled by journal would be visible.
 #[tokio::test(flavor = "multi_thread")]
 async fn mode_b_local_serve_moves_neither_stored_expiry_nor_the_live_anchor() {
     let config = test_config_full_object_checks_with_get_ttl(OBJECT_SIZE, Duration::from_secs(600));

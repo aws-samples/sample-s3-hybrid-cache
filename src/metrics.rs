@@ -34,13 +34,6 @@ pub(crate) fn disk_full_events_total() -> u64 {
     DISK_FULL_EVENTS_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Convert the RAM cache hit rate held in `CacheStatistics::ram_cache_hit_rate`
-/// (a 0.0-1.0 fraction, sourced from `ShardedRamCache::stats()`) into the
-/// percentage published as `cache.ram_cache_hit_rate_percent` on `/metrics`.
-fn ram_hit_rate_percent(fraction: f32) -> f32 {
-    fraction * 100.0
-}
-
 /// Cache metrics
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheMetrics {
@@ -61,7 +54,6 @@ pub struct CacheMetrics {
     #[serde(default)]
     pub read_cache_size_inverted_secs: u64,
     pub write_cache_size: u64,
-    pub ram_cache_size: u64,
     /// Bytes occupied by multipart-upload parts staged under `mpus_in_progress/` and
     /// not yet completed — **compressed on-disk bytes**, the same unit as
     /// `total_cache_size`, summed from the `compressed_size` field of each
@@ -168,7 +160,6 @@ pub struct CacheMetrics {
     #[serde(flatten)]
     pub eviction_rates: EvictionRateGauges,
     pub cache_hit_rate_percent: f32,
-    pub ram_cache_hit_rate_percent: f32,
     pub total_requests: u64,
     pub cache_hits: u64,
     pub cache_misses: u64,
@@ -205,6 +196,17 @@ pub struct CacheMetrics {
     /// (`AtomicU64` in `crate::signed_put_handler`). **Per-instance.** Each one is an
     /// upload that went to S3 uncached because the cache volume stalled.
     pub tee_abandoned_total_put: u64,
+    /// Streamed GET-miss fills, whole-object and ranged, served uncached because the GET-miss
+    /// commit backlog (`crate::disk_cache::get_miss_commit_backlog_slots`, min(600,
+    /// `server.max_concurrent_requests`) slots) was full, process-wide (`AtomicU64` in
+    /// `crate::disk_cache`). **Per-instance.** Non-zero means fills arrived faster than the
+    /// cache volume committed them for long enough to fill the backlog.
+    pub get_miss_commit_backlog_full_total: u64,
+    /// Buffered range fills (a partly cached range's missing parts, a page-widened suffix, a
+    /// missing range file's refetch) not cached because the same GET-miss commit backlog was
+    /// full, process-wide (`AtomicU64` in `crate::disk_cache`). **Per-instance.** Their
+    /// responses were served unchanged.
+    pub buffered_fill_backlog_full_total: u64,
     /// Unparseable `.meta` documents replaced by a freshly fetched one, process-wide
     /// (`AtomicU64` in `crate::disk_cache`). **Per-instance.** Read against
     /// `corruption_metadata_total`: a detection is healed only when a later fill of the same
@@ -355,23 +357,6 @@ pub struct CacheMetrics {
     pub cache_part_errors: u64,
     // Write cache metrics - Requirement 11.4
     pub incomplete_uploads_evicted: u64,
-    // Per-tier RAM cache stats (from ram_cache.get_stats())
-    pub ram_cache_hits: u64,
-    pub ram_cache_misses: u64,
-    pub ram_cache_evictions: u64,
-    pub ram_cache_max_size: u64,
-    /// Entries resident in this instance's RAM tier right now, one per cached extent, summed
-    /// across shards. A level, per-instance. Read with `ram_cache_size` for the
-    /// mean entry size; an invalidation drops entries without moving `ram_cache_evictions`, and
-    /// this figure shows it.
-    #[serde(default)]
-    pub ram_cache_entries: u64,
-    /// RAM-tier admissions declined because the key's resolved `ram_cache_eligible` was
-    /// `false` (a `cache_rules.json` rule). Per-instance, since process start. A rising value
-    /// with a low `ram_cache_hit_rate_percent` means the gate is closed for the traffic, not that
-    /// the tier is ineffective. Page-widening skips are `page_cache.ram_page_promotion_skipped`.
-    #[serde(default)]
-    pub ram_cache_eligibility_skips_total: u64,
     // Per-tier metadata cache stats (from metadata_cache.metrics())
     pub metadata_cache_hits: u64,
     pub metadata_cache_misses: u64,
@@ -391,9 +376,9 @@ pub struct CacheMetrics {
     /// substitution, so until these three were published an operator had the warning and no
     /// substitute.
     ///
-    /// **Raw counters, not a rate.** `cache.ram_cache_hit_rate_percent` is the precedent not to
-    /// follow: it is cumulative since process start and a sub-range access pattern caps it at 50%,
-    /// and neither qualification fits in a field name. Divide these yourself, over a window.
+    /// **Raw counters, not a rate.** A rate cumulative since process start hides a change in
+    /// the traffic, and that qualification does not fit in a field name. Divide these yourself,
+    /// over a window.
     ///
     /// **Per-instance**, like every other `metadata_cache_*` figure — the tier is per-process RAM
     /// and nothing propagates between proxies, so read them on the proxy that served the traffic.
@@ -879,7 +864,7 @@ pub struct AtomicMetadataMetrics {
     /// See `disk_cache::RANGE_HEAL_LIMIT`.
     pub range_file_corruption_heal_suppressed: u64,
     /// Cached range files a read refused because the file it opened is not the one its listing
-    /// describes (inode or length differ), on a read for a client or for RAM promotion. Healed
+    /// describes (inode or length differ), on a read for a client. Healed
     /// outside the heal limit. See `disk_cache::range_file_identity_mismatch_detected`.
     pub range_file_identity_mismatch_detected: u64,
     /// Ranges not served or not cached for want of a file identity: listings and pending
@@ -952,11 +937,6 @@ pub struct PageCacheMetrics {
     /// Widened/page fetches that failed and fell back to the client's
     /// original range (Requirement 8.5)
     pub fallbacks: u64,
-    /// Pages successfully promoted to the RAM cache (Requirement 8.6)
-    pub ram_page_promotions: u64,
-    /// Pages not promoted to RAM because they exceeded the applicable RAM
-    /// budget (Requirement 8.6, see Requirement 7.7)
-    pub ram_page_promotion_skipped: u64,
 }
 
 /// System-wide metrics
@@ -1053,14 +1033,14 @@ pub struct CacheHitBufferMetrics {
     /// The `pending_disk_updates` figure the deleted documentation named. Zero is a normal and
     /// meaningful reading — an empty queue — and is distinguishable from "not wired" because the
     /// whole section is `null` in that case. A value that stays near
-    /// `MAX_BUFFER_ENTRIES` (10 000) means the buffer is reaching its cap between ticks and
-    /// flushing inline on the request path.
+    /// `MAX_BUFFER_ENTRIES` (10 000) means the buffer is reaching its cap between 30 s
+    /// boundaries and waking the flush task early.
     pub pending_updates: u64,
     /// Cache-hit updates accepted into the buffer since process start.
     ///
-    /// Moves on any cache-hit traffic: `DiskCacheManager::refresh_object_ttl` (three
-    /// `http_proxy` call sites) and `record_range_access`/`update_range_access` (one
-    /// `range_handler` and one `http_proxy` call site) are the producers.
+    /// Moves on every cached GET body serve: `DiskCacheManager::record_range_access`, once per
+    /// stored range served (three `http_proxy` call sites and one `range_handler` call site),
+    /// is the producer.
     pub updates_recorded_total: u64,
     /// Recorded updates successfully appended to this instance's journal since process start.
     /// A coalesced journal line counts every update folded into it, so this compares directly
@@ -1075,17 +1055,17 @@ pub struct CacheHitBufferMetrics {
     /// could not be opened or written.
     ///
     /// The one figure the deleted documentation told operators to alert on, and it is genuinely
-    /// load-bearing: these entries carry the TTL refreshes and access counts that eviction ranks
+    /// load-bearing: these entries carry the access counts and access times that eviction ranks
     /// candidates by, so losing them silently skews eviction toward objects that are in fact
     /// hot. Non-zero warrants checking the cache volume's free space and permissions.
     pub flush_errors_total: u64,
-    /// RAM-cache hits whose access record was dropped since process start because the bounded
-    /// queue feeding this buffer was full (`cache::RAM_ACCESS_QUEUE_CAPACITY`, 4096 records).
-    ///
-    /// Each drop is one access count lost for the stored ranges that hit was served from, so
-    /// eviction ranks those ranges as slightly colder than they are. Zero is the normal reading;
-    /// a climbing figure means RAM hits are arriving faster than one task can record them.
-    pub ram_records_dropped_total: u64,
+    /// Cache-hit updates dropped since process start because the buffer held 20,000 distinct
+    /// entries and the hit named a range not already buffered. The buffer reaches that size
+    /// only while the journal flush keeps failing or cannot keep up; a dropped update changes
+    /// eviction order and nothing a client is served. Non-zero warrants the same checks as
+    /// `flush_errors_total`.
+    #[serde(default)]
+    pub updates_dropped_total: u64,
 }
 
 /// The fill-visibility tracker's figures (`src/fill_visibility_tracker.rs`).
@@ -1570,23 +1550,19 @@ pub struct MetricsCollectionGauges {
 /// In-flight buffered-byte ledger statistics.
 ///
 /// Exposed as `inflight_memory.{reserved_bytes,ceiling_bytes,peak_reserved_bytes,
-/// rejected_total,aborted_accumulations_total,ram_cache_max_bytes,
+/// rejected_total,aborted_accumulations_total,
 /// buffered_serve_sliced_streams_total, buffered_serve_degraded_<reason>_total}` in the
 /// `/metrics` JSON.
 ///
 /// **Relationship to `request_metrics.rejected_requests`**: `rejected_requests`
 /// is the top-level counter incremented for *every* Shed_Response, regardless of
-/// cause — it currently counts both `max_concurrent_requests` exhaustion and
-/// in-flight ceiling exhaustion. `rejected_total` here is the subset of those
-/// sheds specifically caused by the in-flight ceiling. An operator comparing the
-/// two should expect `rejected_total <= request_metrics.rejected_requests`, with
-/// the difference attributable to concurrency-limit sheds; the same relationship
-/// the Phase C permit-metrics work already had to make explicit for
-/// `permits_held`/`permits_held_peak` vs `rejected_requests`.
-///
-/// `ram_cache_max_bytes` is included alongside so an operator can compare the two
-/// independent memory budgets side by side (Requirement 8.7) without a second
-/// `/metrics` field lookup or a separate config read.
+/// cause — it counts both `max_concurrent_requests` exhaustion and in-flight
+/// ceiling exhaustion. `rejected_total` here counts every refusal by the in-flight
+/// ceiling, which includes the cache copy of a streamed GET response (the tee)
+/// aborted mid-stream (also counted in `aborted_accumulations_total`). That abort
+/// sends no Shed_Response, since the client still gets its bytes, so `rejected_total` can
+/// exceed `request_metrics.rejected_requests`, and neither counter bounds the
+/// other.
 ///
 /// Spec: inflight-memory-accounting. Requirements: 8.1-8.7
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1615,10 +1591,6 @@ pub struct InflightMemoryMetrics {
     /// Cumulative bytes granted by those grants.
     #[serde(default)]
     pub granted_bytes_total: u64,
-    /// Configured `cache.max_ram_cache_size`, reported alongside the ledger so
-    /// the two independent memory budgets are directly comparable.
-    /// Requirement: 8.7
-    pub ram_cache_max_bytes: u64,
     /// Buffered-serve requests answered by streaming a slice of one contained cached
     /// extent instead of loading the whole extent into memory. Per-instance, since
     /// process start. Counted independently of the ledger, so it moves with
@@ -1667,6 +1639,11 @@ pub struct InflightMemoryMetrics {
     /// path rather than the ranged one. Per-instance, since process start.
     #[serde(default)]
     pub buffered_serve_full_object_total: u64,
+    /// `page_widening` reads the ceiling refused to widen: the Page reservation was refused, so
+    /// the read was served as the client sent it. Per-instance, since process start. `0` while
+    /// the ledger is disabled, which never refuses.
+    #[serde(default)]
+    pub page_widening_served_unwidened_total: u64,
 }
 
 /// Write-cache (staging tier) observability metrics.
@@ -1712,9 +1689,10 @@ pub struct InflightMemoryMetrics {
 ///   with `staging_evictions_total` it accounts for the two ways an entry leaves
 ///   the tier — this one leaves the bytes on disk (they move to the read tier),
 ///   the other reclaims them. Not the accounting authority: the authoritative
-///   decrement is applied to Size_State by the `Graduation` journal entry under
-///   the consolidation lock, so two proxies racing the same key can both count
-///   here while only one decrement lands.
+///   decrement is the graduating GET's own `write_cache_size` debit, taken under
+///   the key's slot lock from the locked `.meta`
+///   (`CacheManager::refresh_write_cache_ttl`), so a second graduator of the
+///   same version finds it graduated and debits nothing.
 /// - `staging_evictions_total` / `staging_eviction_bytes_total`: cumulative
 ///   objects evicted / bytes freed by staging (write-cache) eviction,
 ///   per-instance (`WriteCacheManager::evict_write_cached_object`).
@@ -2332,9 +2310,6 @@ pub struct MetricsManager {
     /// Shared in-flight buffered-byte ledger (shared with HttpProxy and every
     /// Buffering_Site). Spec: inflight-memory-accounting. Requirements: 8.1-8.6
     inflight_ledger: Option<Arc<crate::inflight_ledger::InflightLedger>>,
-    /// Configured `cache.max_ram_cache_size`, reported alongside the ledger.
-    /// Requirement: 8.7
-    ram_cache_max_bytes: u64,
     /// `metrics.collection_interval` after clamping: the background collector's period, and the
     /// base the slow-collection threshold is derived from.
     collection_interval: Duration,
@@ -2856,11 +2831,6 @@ struct PageCacheStats {
     /// Widened/page fetches that failed and fell back to the client's
     /// original range (Requirement 8.5)
     pub fallbacks: u64,
-    /// Pages successfully promoted to the RAM cache (Requirement 8.6)
-    pub ram_page_promotions: u64,
-    /// Pages not promoted to RAM because they exceeded the applicable RAM
-    /// budget (Requirement 8.6, see Requirement 7.7)
-    pub ram_page_promotion_skipped: u64,
 }
 
 impl Default for MetricsManager {
@@ -2902,7 +2872,6 @@ impl MetricsManager {
             request_semaphore: None,
             hedge_metrics: None,
             inflight_ledger: None,
-            ram_cache_max_bytes: 0,
             // `MetricsConfig::default().collection_interval`; overridden by
             // `set_collection_interval` from the loaded config.
             collection_interval: Duration::from_secs(60),
@@ -3006,13 +2975,6 @@ impl MetricsManager {
         self.inflight_ledger = Some(ledger);
     }
 
-    /// Set the configured `cache.max_ram_cache_size`, reported alongside the
-    /// ledger so the two independent memory budgets are directly comparable.
-    /// Requirement: 8.7
-    pub fn set_ram_cache_max_bytes(&mut self, bytes: u64) {
-        self.ram_cache_max_bytes = bytes;
-    }
-
     /// Collect in-flight buffered-byte ledger stats.
     /// Returns a disabled snapshot (`ceiling_bytes: 0`) when the ledger has not
     /// been wired in, so `/metrics` always carries the section (Requirement 8.6).
@@ -3026,7 +2988,6 @@ impl MetricsManager {
                 aborted_accumulations_total: ledger.aborted_total(),
                 granted_total: ledger.granted_total(),
                 granted_bytes_total: ledger.granted_bytes_total(),
-                ram_cache_max_bytes: self.ram_cache_max_bytes,
                 buffered_serve_sliced_streams_total:
                     crate::http_proxy::buffered_serve_sliced_streams_total(),
                 buffered_serve_degraded_chained_stream_total:
@@ -3069,9 +3030,10 @@ impl MetricsManager {
                     crate::http_proxy::buffered_serve_peak_materialised_bytes(),
                 buffered_serve_full_object_total:
                     crate::http_proxy::buffered_serve_full_object_total(),
+                page_widening_served_unwidened_total:
+                    crate::http_proxy::page_widening_served_unwidened_total(),
             },
             None => InflightMemoryMetrics {
-                ram_cache_max_bytes: self.ram_cache_max_bytes,
                 buffered_serve_sliced_streams_total:
                     crate::http_proxy::buffered_serve_sliced_streams_total(),
                 buffered_serve_degraded_chained_stream_total:
@@ -3114,6 +3076,8 @@ impl MetricsManager {
                     crate::http_proxy::buffered_serve_peak_materialised_bytes(),
                 buffered_serve_full_object_total:
                     crate::http_proxy::buffered_serve_full_object_total(),
+                page_widening_served_unwidened_total:
+                    crate::http_proxy::page_widening_served_unwidened_total(),
                 ..Default::default()
             },
         }
@@ -3941,8 +3905,7 @@ impl MetricsManager {
         let error_stats = self.error_stats.read().await;
         let range_stats = self.range_storage_stats.read().await;
 
-        // Per-tier stats: RAM cache and metadata cache (same source as dashboard)
-        let ram_stats = cache_manager.ram_cache_stats().await;
+        // Metadata cache stats (same source as dashboard)
         let metadata_cache = cache_manager.get_metadata_cache();
         let metadata_snap = metadata_cache.metrics();
         let metadata_entries = metadata_cache.len().await as u64;
@@ -4004,7 +3967,6 @@ impl MetricsManager {
             read_cache_size: sizes.read_cache_size,
             read_cache_size_inverted_secs: sizes.read_cache_size_inverted_secs,
             write_cache_size: sizes.write_cache_size,
-            ram_cache_size: stats.ram_cache_size,
             // Read here rather than from `CacheSizes`, so that none of the three
             // composite figures above can pick it up as a side effect. A walk of
             // in-flight uploads only — see `in_progress_part_bytes` for why its cost
@@ -4098,7 +4060,6 @@ impl MetricsManager {
                 cache_manager.eviction_trigger_percent(),
             ),
             cache_hit_rate_percent: hit_rate,
-            ram_cache_hit_rate_percent: ram_hit_rate_percent(stats.ram_cache_hit_rate),
             total_requests,
             cache_hits: stats.cache_hits,
             cache_misses: stats.cache_misses,
@@ -4116,6 +4077,9 @@ impl MetricsManager {
             tee_backpressure_wait_ms_total_put:
                 crate::signed_request_proxy::tee_backpressure_wait_ms_total_put(),
             tee_abandoned_total_put: crate::signed_put_handler::tee_abandoned_total_put(),
+            get_miss_commit_backlog_full_total:
+                crate::disk_cache::get_miss_commit_backlog_full_total(),
+            buffered_fill_backlog_full_total: crate::disk_cache::buffered_fill_backlog_full_total(),
             metadata_heal_overwrite_total: crate::disk_cache::metadata_heal_overwrite_total(),
             upstream_idle_abort_total_mid_stream:
                 crate::tee_stream::upstream_idle_abort_total_mid_stream(),
@@ -4165,13 +4129,6 @@ impl MetricsManager {
             cache_part_errors: error_stats.cache_part_errors,
             // Write cache metrics - Requirement 11.4
             incomplete_uploads_evicted: stats.incomplete_uploads_evicted,
-            // Per-tier RAM cache stats
-            ram_cache_hits: ram_stats.as_ref().map_or(0, |r| r.hit_count),
-            ram_cache_misses: ram_stats.as_ref().map_or(0, |r| r.miss_count),
-            ram_cache_evictions: ram_stats.as_ref().map_or(0, |r| r.eviction_count),
-            ram_cache_max_size: ram_stats.as_ref().map_or(0, |r| r.max_size),
-            ram_cache_entries: ram_stats.as_ref().map_or(0, |r| r.entries_count),
-            ram_cache_eligibility_skips_total: cache_manager.ram_eligibility_skips_total(),
             // Per-tier metadata cache stats
             metadata_cache_hits: metadata_snap.hits,
             metadata_cache_misses: metadata_snap.misses,
@@ -4369,7 +4326,7 @@ impl MetricsManager {
             updates_recorded_total: stats.updates_recorded,
             entries_flushed_total: stats.entries_flushed,
             flush_errors_total: stats.flush_errors,
-            ram_records_dropped_total: cache_manager.ram_access_records_dropped(),
+            updates_dropped_total: stats.updates_dropped,
         })
     }
 
@@ -4421,8 +4378,6 @@ impl MetricsManager {
             page_hits: stats.page_hits,
             skipped_signed_range: stats.skipped_signed_range,
             fallbacks: stats.fallbacks,
-            ram_page_promotions: stats.ram_page_promotions,
-            ram_page_promotion_skipped: stats.ram_page_promotion_skipped,
         }
     }
 
@@ -5153,27 +5108,6 @@ impl MetricsManager {
         );
     }
 
-    /// Record a Page successfully promoted to the RAM cache
-    /// (Requirement 8.6).
-    pub(crate) async fn record_ram_page_promotion(&self) {
-        let mut stats = self.page_cache_stats.write().await;
-        stats.ram_page_promotions += 1;
-        debug!(
-            "Recorded RAM page promotion (total: {})",
-            stats.ram_page_promotions
-        );
-    }
-
-    /// Record a Page that was not promoted to RAM because it exceeded the
-    /// applicable RAM budget (Requirement 8.6, see Requirement 7.7).
-    pub(crate) async fn record_ram_page_promotion_skipped(&self) {
-        let mut stats = self.page_cache_stats.write().await;
-        stats.ram_page_promotion_skipped += 1;
-        debug!(
-            "Recorded RAM page promotion skipped (total: {})",
-            stats.ram_page_promotion_skipped
-        );
-    }
     /// Number of per-rule cache series held in memory. Test seam.
     #[cfg(test)]
     pub(crate) async fn tracked_cache_series_for_test(&self) -> usize {
@@ -5407,7 +5341,9 @@ impl MetricsManager {
     ///
     /// # The canonical key is the signed Host, and BOTH producers now use it
     /// `total_requests` is keyed here on `S3RequestContext::host`
-    /// (`src/s3_client.rs`, the port-stripped signed Host). That string is
+    /// (`src/s3_client.rs`, the port-stripped signed Host), ASCII-lowercased with one
+    /// trailing dot removed (`connection_pool::normalise_host`), the form
+    /// `get_metrics_endpoint_key` returns for every spelling of a host. That string is
     /// canonical: it is stable per logical endpoint and it is what an operator
     /// recognises on a dashboard. `connections_created` used to be keyed on the
     /// connector's `tls_hostname`, which is an SNI name and can be a dotted quad,
@@ -5433,6 +5369,8 @@ impl MetricsManager {
     /// # Arguments
     /// * `endpoint` - The endpoint for which the request was made
     pub(crate) async fn record_request_to_endpoint(&self, endpoint: &str) {
+        let endpoint = crate::connection_pool::normalise_host(endpoint);
+        let endpoint = endpoint.as_ref();
         let mut stats = self.connection_keepalive_stats.write().await;
 
         // Increment total requests for this endpoint
@@ -5964,8 +5902,6 @@ mod tests {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
             temp_dir.path().to_path_buf(),
-            false, // RAM cache disabled — irrelevant to write_cache metrics
-            0,
             max_cache_size,
             crate::cache::CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -5986,7 +5922,6 @@ mod tests {
             1_048_576,
             false,
             Duration::from_secs(10),
-            4,
             Duration::from_secs(5),
         ));
 
@@ -7913,21 +7848,6 @@ mod bandwidth_metrics_tests {
         assert_eq!(system_metrics.hedged_requests.won, 0);
         assert_eq!(system_metrics.hedged_requests.suppressed, 0);
     }
-
-    /// Pin the scale of `cache.ram_cache_hit_rate_percent`. The source field
-    /// (`CacheStatistics::ram_cache_hit_rate`) is a 0.0-1.0 fraction, and this
-    /// metric name promises a percentage, so the conversion must be x100. It was
-    /// published unscaled before 2.5.0.
-    #[test]
-    fn ram_cache_hit_rate_is_published_as_a_percentage() {
-        assert_eq!(ram_hit_rate_percent(0.0), 0.0);
-        assert_eq!(ram_hit_rate_percent(1.0), 100.0);
-        assert_eq!(ram_hit_rate_percent(0.4), 40.0);
-        assert!(
-            (ram_hit_rate_percent(0.855) - 85.5).abs() < 0.01,
-            "a 0.855 fraction must publish as ~85.5 percent"
-        );
-    }
 }
 
 /// R12.3's rate arithmetic, and specifically the WINDOW design § 8 corrects itself to.
@@ -8328,85 +8248,44 @@ mod eviction_rate_gauge_tests {
             created, reused
         );
     }
-}
-/// `cache.ram_cache_entries` publishes the RAM tier's live entry count.
-///
-/// # RED SIDE
-///
-/// With `collect_cache_metrics`' `ram_cache_entries: ram_stats...entries_count` line replaced by
-/// `ram_cache_entries: 0`, the two-entry assertion fails with `left: 0, right: 2`.
-#[cfg(test)]
-mod ram_cache_entries_metric_tests {
-    use super::*;
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_published_entry_count_follows_the_ram_tier() {
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
-            temp_dir.path().to_path_buf(),
-            true, // RAM tier under test
-            16 * 1024 * 1024,
-            1_000_000_000,
-            crate::cache::CacheEvictionAlgorithm::TinyLFU,
-            1024,
-            false,
-            Duration::from_secs(3600),
-            Duration::from_secs(3600),
-            Duration::from_secs(3600),
-            false,
-            crate::config::SharedStorageConfig::default(),
-            10.0,
-            false,
-            Duration::from_secs(86400),
-            crate::config::MetadataCacheConfig::default(),
-            95,
-            80,
-            true,
-            Duration::from_secs(60),
-            1_048_576,
-            false,
-            Duration::from_secs(10),
-            4,
-            Duration::from_secs(5),
-        ));
-        let _ = cache_manager.create_configured_disk_cache_manager();
-        cache_manager
-            .get_journal_consolidator()
-            .await
-            .expect("consolidator set by create_configured_disk_cache_manager")
-            .initialize()
-            .await
-            .unwrap();
-        let mut manager = MetricsManager::new();
-        manager.set_cache_manager(cache_manager.clone());
-        let empty = manager
-            .collect_metrics()
-            .await
-            .cache
-            .expect("cache section");
-        assert_eq!(empty.ram_cache_entries, 0, "a fresh RAM tier holds nothing");
-        for (i, key) in ["bucket/a", "bucket/b"].iter().enumerate() {
-            assert!(
-                cache_manager.promote_range_to_ram_cache_frame(
-                    key,
-                    (0, 1023),
-                    vec![i as u8; 1024],
-                    crate::compression::CompressionAlgorithm::None,
-                    "\"e\"".to_string(),
-                    String::new(),
-                    1u64 << 40,
-                ),
-                "PRECONDITION MISSING: {key} was not promoted into the RAM tier"
-            );
-        }
-        let two = manager
-            .collect_metrics()
-            .await
-            .cache
-            .expect("cache section");
+
+    /// EO2 (W1036) item 2: a mixed-case request's creations and requests land under one key.
+    ///
+    /// The request side is `record_request_to_endpoint`, which `S3Client::note_request_to_endpoint`
+    /// calls with `S3RequestContext::host` on every request (the vacuity trap is counting a
+    /// figure the request path does not move); the creation key is the one the connector files
+    /// under, from `get_metrics_endpoint_key`.
+    ///
+    /// RED SIDE: the request side keyed on the raw host. `total_requests` holds the mixed-case
+    /// spelling and `connections_created` the lower-case one.
+    #[tokio::test]
+    async fn a_mixed_case_requests_counts_share_one_metrics_key() {
+        use std::collections::BTreeSet;
+        const LISTED: &str = "s3.us-west-2.amazonaws.com";
+        const REQUESTED: &str = "S3.US-West-2.AmazonAWS.com.";
+        let ip: std::net::IpAddr = "10.0.1.100".parse().unwrap();
+        let mut config = crate::config::ConnectionPoolConfig::default();
+        config
+            .endpoint_overrides
+            .insert(LISTED.to_string(), vec![ip.to_string()]);
+        let manager =
+            crate::connection_pool::ConnectionPoolManager::new_with_config(config).unwrap();
+        let key = manager
+            .get_metrics_endpoint_key(&ip)
+            .expect("FIXTURE: the listed address has a metrics key");
+        assert_eq!(key, LISTED, "FIXTURE: the creation side's key");
+        let metrics = crate::metrics::MetricsManager::new();
+        metrics.record_connection_created(&key).await;
+        metrics.record_request_to_endpoint(REQUESTED).await;
+        metrics.record_request_to_endpoint(REQUESTED).await;
+        let stats = metrics.get_connection_keepalive_stats().await;
+        let created: BTreeSet<&str> = stats.connections_created.keys().map(|s| &**s).collect();
+        let requested: BTreeSet<&str> = stats.total_requests.keys().map(|s| &**s).collect();
         assert_eq!(
-            two.ram_cache_entries, 2,
-            "cache.ram_cache_entries must report the RAM tier's resident entry count"
+            created, requested,
+            "CREATIONS AND REQUESTS OF ONE HOST LANDED UNDER TWO KEYS"
         );
+        assert_eq!(stats.connections_reused.get(LISTED), Some(&1));
     }
 }
 /// `cache.read_cache_size_inverted_secs` publishes the age the read-size guard computed.
@@ -8433,8 +8312,6 @@ mod inverted_age_metric_tests {
         }
         let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
             dir.to_path_buf(),
-            false,
-            0,
             1_000_000_000,
             crate::cache::CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -8455,7 +8332,6 @@ mod inverted_age_metric_tests {
             1_048_576,
             false,
             Duration::from_secs(10),
-            4,
             Duration::from_secs(5),
         ));
         let _ = cache_manager.create_configured_disk_cache_manager();

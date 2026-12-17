@@ -101,10 +101,10 @@ impl Fixture {
         // `new_with_defaults` resolves both TTLs to an hour and takes
         // `MetadataCacheConfig::default()` (enabled, 5s `refresh_interval`). Both are asserted
         // rather than assumed — see `assert_apparatus`.
-        let cache = Arc::new(CacheManager::new_with_defaults(cache_dir.clone(), false, 0));
+        let cache = Arc::new(CacheManager::new_with_defaults(cache_dir.clone()));
 
         // Compression off so `.bin` arithmetic never depends on a ratio.
-        let seeder = DiskCacheManager::new(cache_dir.clone(), false, 1024, false, 1_048_576);
+        let seeder = DiskCacheManager::new(cache_dir.clone(), false, false, 1_048_576);
         seeder
             .initialize()
             .await

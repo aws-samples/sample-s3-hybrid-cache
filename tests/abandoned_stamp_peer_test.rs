@@ -51,7 +51,11 @@ const LANDING: Duration = Duration::from_secs(50);
 const STEP: Duration = Duration::from_secs(30);
 /// Whole-test bound.
 const TEST_BOUND: Duration = Duration::from_secs(150);
-/// The retry bounds are process-wide, so the tests in this binary run one at a time.
+/// The retry bounds are process-wide statics, and `SERIAL` keeps this file's tests from
+/// changing them under each other. It does not reach the other files of `group_write`: nextest
+/// runs every test in its own process, but plain `cargo test` runs this file's test as a thread
+/// beside theirs, and one of them that reaches a write-stamp retry sees the bounds set here.
+/// `abandoned_stamp_retry_test`, the other file that sets them, has a binary of its own.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Restores the default retry bounds when a test ends, pass or fail.
@@ -188,7 +192,6 @@ struct Answer {
 fn config_for(dir: &Path, mock_host: &str) -> Arc<Config> {
     let mut config = Config::default();
     config.cache.cache_dir = dir.to_path_buf();
-    config.cache.ram_cache_enabled = false;
     config.cache.write_cache_enabled = true;
     config.cache.read_cache_enabled = true;
     config.cache.download_coordination.enabled = false;
@@ -211,8 +214,6 @@ async fn proxy(dir: &Path, mock_host: &str, state_name: &str) -> Proxy {
     let config = config_for(dir, mock_host);
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         config.cache.cache_dir.clone(),
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         config.compression.threshold,
@@ -233,7 +234,6 @@ async fn proxy(dir: &Path, mock_host: &str, state_name: &str) -> Proxy {
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         config.cache.ram_cache_flush_interval,
-        config.cache.ram_cache_shard_count,
         config.connection_pool.upstream_first_byte_timeout,
     ));
     let inflight_ledger = Arc::new(s3_proxy::inflight_ledger::InflightLedger::new(

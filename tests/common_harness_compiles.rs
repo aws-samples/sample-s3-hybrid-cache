@@ -1,16 +1,18 @@
-//! Ensures `tests/common/mod.rs` (the shared StubS3Client harness introduced
+//! Ensures `tests/common/common.rs` (the shared StubS3Client harness introduced
 //! by Task 0 of the `download-coordination-ttl-correctness` spec) compiles
 //! alongside the rest of the integration test suite.
 //!
 //! No tests are authored here yet. Later tasks will import `common::StubS3Client`
 //! from their own integration-test files.
 
+#[path = "common/common.rs"]
 mod common;
 
 // Touch the symbols so the module is not considered dead code by the compiler
-// when no other test file references them. `#[allow(dead_code)]` inside
-// `tests/common/mod.rs` covers the API surface; this assertion guards the
-// trait-object conversion so stub routing stays wired up correctly.
+// when no other test file references them. The `#![expect(dead_code, reason = ...)]` at the
+// top of `tests/common/common.rs` covers the API surface, and this file uses part of it so
+// the expectation is fulfilled; this assertion guards the trait-object conversion so stub
+// routing stays wired up correctly.
 #[test]
 fn stub_harness_trait_object_conversion_compiles() {
     let stub = common::StubS3Client::new().with_default(common::StubResponse::forbidden());
@@ -42,7 +44,7 @@ async fn put_through_write_cache_stages_and_reads_back() {
     let cache_dir = temp_dir.path().to_path_buf();
     // Before `initialize()` — see `common::seed_validation_metadata`.
     common::seed_validation_metadata(&cache_dir);
-    let cache_manager = Arc::new(CacheManager::new_with_defaults(cache_dir, false, 0));
+    let cache_manager = Arc::new(CacheManager::new_with_defaults(cache_dir));
     let _disk_cache = cache_manager.create_configured_disk_cache_manager();
     cache_manager.initialize().await.unwrap();
 

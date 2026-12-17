@@ -20,13 +20,10 @@ const TTL: Duration = Duration::from_secs(3600);
 fn manager(dir: &Path) -> Arc<CacheManager> {
     let mut config = Config::default();
     config.cache.cache_dir = dir.to_path_buf();
-    config.cache.ram_cache_enabled = false;
     config.cache.write_cache_enabled = true;
     config.cache.incomplete_upload_ttl = TTL;
     Arc::new(CacheManager::new_with_shared_storage(
         config.cache.cache_dir.clone(),
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         config.compression.threshold,
@@ -47,7 +44,6 @@ fn manager(dir: &Path) -> Arc<CacheManager> {
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         config.cache.ram_cache_flush_interval,
-        config.cache.ram_cache_shard_count,
         config.connection_pool.upstream_first_byte_timeout,
     ))
 }

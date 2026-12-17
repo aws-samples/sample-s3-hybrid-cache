@@ -21,7 +21,7 @@ fn main() {
     println!("Demonstrates per-entry compression metadata for cache consistency");
     println!();
 
-    let mut handler = CompressionHandler::new(100, true); // 100-byte threshold, compression enabled
+    let mut handler = CompressionHandler::new(true); // compression enabled
 
     println!();
 

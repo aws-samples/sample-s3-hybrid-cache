@@ -9,7 +9,7 @@ use tempfile::TempDir;
 #[tokio::test]
 async fn test_sanitization_produces_same_results() {
     let temp_dir = TempDir::new().unwrap();
-    let cache_manager = CacheManager::new_with_defaults(temp_dir.path().to_path_buf(), false, 0);
+    let cache_manager = CacheManager::new_with_defaults(temp_dir.path().to_path_buf());
 
     // Test various cache keys to ensure consistent sanitization
     let long_key = format!("my-bucket/{}/object.jpg", "very/long/path/".repeat(20));
@@ -62,7 +62,7 @@ async fn test_sanitization_produces_same_results() {
 #[tokio::test]
 async fn test_long_key_hashing_consistency() {
     let temp_dir = TempDir::new().unwrap();
-    let cache_manager = CacheManager::new_with_defaults(temp_dir.path().to_path_buf(), false, 0);
+    let cache_manager = CacheManager::new_with_defaults(temp_dir.path().to_path_buf());
 
     // Create a key that's exactly at the threshold
     let threshold_key = format!("b/{}", "a".repeat(198));
@@ -124,7 +124,7 @@ async fn test_long_key_hashing_consistency() {
 #[tokio::test]
 async fn test_percent_encoding_special_chars() {
     let temp_dir = TempDir::new().unwrap();
-    let cache_manager = CacheManager::new_with_defaults(temp_dir.path().to_path_buf(), false, 0);
+    let cache_manager = CacheManager::new_with_defaults(temp_dir.path().to_path_buf());
 
     // Test that special characters are properly percent-encoded
     let special_chars = vec![

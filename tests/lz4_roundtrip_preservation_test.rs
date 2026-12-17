@@ -53,7 +53,7 @@ fn prop_lz4_roundtrip_arbitrary_bytes() {
             return TestResult::discard();
         }
 
-        let mut handler = CompressionHandler::new(0, true);
+        let mut handler = CompressionHandler::new(true);
 
         let compressed = match handler
             .compress_with_algorithm(&data, s3_proxy::compression::CompressionAlgorithm::Lz4)
@@ -138,7 +138,7 @@ fn prop_lz4_concatenated_frames_roundtrip() {
 
         // Encode each chunk independently (one LZ4 frame per chunk, alternating
         // compressed / store-mode so the concatenated buffer mixes both kinds)
-        let mut handler = CompressionHandler::new(0, true);
+        let mut handler = CompressionHandler::new(true);
         let mut concatenated = Vec::new();
         for (i, chunk) in chunks.iter().enumerate() {
             match encode_chunk_frame(&mut handler, chunk, i) {
@@ -191,7 +191,7 @@ fn prop_lz4_concatenated_frames_roundtrip() {
 // ---------------------------------------------------------------------------
 fn roundtrip_fixture(size: usize, label: &str) {
     let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
-    let mut handler = CompressionHandler::new(0, true);
+    let mut handler = CompressionHandler::new(true);
 
     let compressed = handler
         .compress_with_algorithm(&data, s3_proxy::compression::CompressionAlgorithm::Lz4)
@@ -213,7 +213,7 @@ fn concatenated_frames_fixture(size: usize, n_chunks: usize, label: &str) {
     let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
     let chunks = split_into_n_chunks(&data, n_chunks);
 
-    let mut handler = CompressionHandler::new(0, true);
+    let mut handler = CompressionHandler::new(true);
     let mut concatenated = Vec::new();
     for (i, chunk) in chunks.iter().enumerate() {
         let frame = encode_chunk_frame(&mut handler, chunk, i)

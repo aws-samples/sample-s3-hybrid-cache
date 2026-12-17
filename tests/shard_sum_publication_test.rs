@@ -157,8 +157,6 @@ async fn the_drift_ignores_in_progress_part_bytes() {
     .unwrap();
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         dir.to_path_buf(),
-        false,
-        0,
         1024 * 1024 * 1024,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -179,7 +177,6 @@ async fn the_drift_ignores_in_progress_part_bytes() {
         1_048_576,
         false,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     ));
     let _ = cache_manager.create_configured_disk_cache_manager();

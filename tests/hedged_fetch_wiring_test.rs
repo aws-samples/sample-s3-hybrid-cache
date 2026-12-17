@@ -233,8 +233,6 @@ async fn make_test_cache(config: &Config) -> (TempDir, Arc<CacheManager>, Arc<Ra
     let cache_dir = temp_dir.path().to_path_buf();
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         cache_dir,
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -255,7 +253,6 @@ async fn make_test_cache(config: &Config) -> (TempDir, Arc<CacheManager>, Arc<Ra
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     ));
     let disk_cache_manager = Arc::new(tokio::sync::RwLock::new(
@@ -604,12 +601,16 @@ async fn test_per_rule_trigger_override_honoured() {
 // Range-path hedge budget sharing tests (Task 8)
 // ---------------------------------------------------------------------------
 
+/// Each request's `Range` header and `body_reserved_by_caller`, in arrival order.
+type ReservedLog = Arc<std::sync::Mutex<Vec<(String, Option<u64>)>>>;
+
 /// A stub that always responds slowly with 206 Partial Content,
 /// counting calls per fetch type for budget assertion.
 #[derive(Clone)]
 struct SlowRangeStub {
     delay: Duration,
     call_count: Arc<AtomicUsize>,
+    reserved: ReservedLog,
 }
 
 impl SlowRangeStub {
@@ -617,22 +618,42 @@ impl SlowRangeStub {
         Self {
             delay,
             call_count: Arc::new(AtomicUsize::new(0)),
+            reserved: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
     fn calls(&self) -> usize {
         self.call_count.load(Ordering::SeqCst)
     }
+    fn record(&self, context: &S3RequestContext) {
+        let range = context
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("range"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        self.reserved
+            .lock()
+            .unwrap()
+            .push((range, context.body_reserved_by_caller));
+    }
 }
 
-fn make_range_response() -> S3Response {
+/// A `206` for the range `context` asked for, with that range in its `Content-Range`.
+fn make_range_response(context: &S3RequestContext) -> S3Response {
+    let range = context
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("range"))
+        .map(|(_, v)| v.trim_start_matches("bytes=").to_string())
+        .unwrap_or_else(|| "0-3".to_string());
     S3Response {
         status: StatusCode::PARTIAL_CONTENT,
         headers: {
             let mut h = HashMap::new();
             h.insert("content-length".to_string(), "4".to_string());
             h.insert("etag".to_string(), "\"range-etag\"".to_string());
-            h.insert("content-range".to_string(), "bytes 0-3/100".to_string());
+            h.insert("content-range".to_string(), format!("bytes {range}/100"));
             h
         },
         body: Some(S3ResponseBody::Buffered(Bytes::from("data"))),
@@ -642,20 +663,21 @@ fn make_range_response() -> S3Response {
 
 #[async_trait]
 impl S3ClientApi for SlowRangeStub {
-    async fn forward_request(&self, _context: S3RequestContext) -> Result<S3Response> {
+    async fn forward_request(&self, context: S3RequestContext) -> Result<S3Response> {
         self.call_count.fetch_add(1, Ordering::SeqCst);
+        self.record(&context);
         tokio::time::sleep(self.delay).await;
-        Ok(make_range_response())
+        Ok(make_range_response(&context))
     }
-
     async fn forward_request_pinned(
         &self,
-        _context: S3RequestContext,
+        context: S3RequestContext,
         _pinned_ip: Option<IpAddr>,
     ) -> Result<S3Response> {
         self.call_count.fetch_add(1, Ordering::SeqCst);
+        self.record(&context);
         tokio::time::sleep(self.delay).await;
-        Ok(make_range_response())
+        Ok(make_range_response(&context))
     }
 
     fn extract_metadata_from_response(&self, _headers: &HashMap<String, String>) -> CacheMetadata {
@@ -740,6 +762,7 @@ async fn test_range_hedge_budget_shared_across_subfetches() {
             Some(&hedge_budget),
             trigger_after,
             max_inflight_fraction,
+            1024,
         )
         .await;
 
@@ -798,6 +821,7 @@ async fn test_range_hedge_budget_2_allows_two_hedges() {
             Some(&hedge_budget),
             trigger_after,
             max_inflight_fraction,
+            1024,
         )
         .await;
 
@@ -850,6 +874,7 @@ async fn test_range_no_hedging_when_budget_none() {
             None, // Not rule-enabled
             Duration::from_millis(50),
             0.1,
+            1024,
         )
         .await;
 
@@ -862,6 +887,51 @@ async fn test_range_no_hedging_when_budget_none() {
         stub.calls(),
         2,
         "Without hedging, exactly 2 calls (one per range) expected"
+    );
+}
+/// The missing-range sub-fetches' shares of the caller's reservation never sum past it.
+/// Each share is the range's length or what the ranges before it left, and it is the
+/// `body_reserved_by_caller` the S3 client's buffered collection counts as covered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_missing_range_shares_never_sum_past_the_caller_reservation() {
+    let _metrics_guard = HEDGE_METRICS_LOCK.lock().await;
+    use s3_proxy::range_handler::RangeSpec;
+    hedged_fetch::init_global_hedging();
+    let stub = SlowRangeStub::new(Duration::ZERO);
+    let s3_client: Arc<dyn S3ClientApi + Send + Sync> = Arc::new(stub.clone());
+    let config = test_config(Duration::from_secs(5), 0);
+    let (_temp_dir, _cache_manager, range_handler) = make_test_cache(&config).await;
+    // Three 4-byte holes under a 6-byte reservation.
+    let missing_ranges = vec![
+        RangeSpec { start: 0, end: 3 },
+        RangeSpec { start: 10, end: 13 },
+        RangeSpec { start: 20, end: 23 },
+    ];
+    let result = range_handler
+        .fetch_missing_ranges(
+            "test-bucket/shares.bin",
+            &missing_ranges,
+            &s3_client,
+            "s3.amazonaws.com",
+            &"/test-bucket/shares.bin".parse().unwrap(),
+            &HashMap::new(),
+            None,
+            Duration::from_millis(50),
+            1.0,
+            6,
+        )
+        .await;
+    assert!(result.is_ok(), "fetch_missing_ranges should succeed");
+    let mut shares = stub.reserved.lock().unwrap().clone();
+    shares.sort();
+    assert_eq!(
+        shares,
+        vec![
+            ("bytes=0-3".to_string(), Some(4)),
+            ("bytes=10-13".to_string(), Some(2)),
+            ("bytes=20-23".to_string(), Some(0)),
+        ],
+        "EACH SUB-FETCH'S body_reserved_by_caller WHEN THREE 4-BYTE HOLES SHARE A 6-BYTE RESERVATION"
     );
 }
 

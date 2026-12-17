@@ -57,15 +57,13 @@ const ETAG: &str = "\"resolve-once-etag\"";
 const LAST_MODIFIED: &str = "Wed, 01 Jan 2025 00:00:00 GMT";
 
 /// Config with coordination disabled (so the range request routes straight
-/// through `forward_range_request_to_s3`), RAM cache disabled (so the only
-/// internal resolve — RAM-promotion — is gated off), and a zero range-merge gap
+/// through `forward_range_request_to_s3`), and a zero range-merge gap
 /// threshold (so the two missing ranges stay separate and genuinely fan out into
 /// two spawned cache-write tasks rather than being consolidated into one).
 fn resolve_once_config(cache_dir: std::path::PathBuf) -> Arc<Config> {
     let mut config = Config::default();
     config.cache.cache_dir = cache_dir;
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.range_merge_gap_threshold = 0;
     config.cache.max_cache_size = 64 * 1024 * 1024;
     Arc::new(config)
@@ -79,8 +77,6 @@ async fn make_cache_infra(
 ) {
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         config.cache.cache_dir.clone(),
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -101,7 +97,6 @@ async fn make_cache_infra(
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         Duration::from_secs(10),
-        64,                                // ram_cache_shard_count
         std::time::Duration::from_secs(5), // upstream_first_byte_timeout
     ));
 
@@ -251,14 +246,19 @@ async fn multi_range_request_resolves_settings_exactly_once() {
         "the request decision gate resolves exactly once"
     );
 
-    // Stub S3 returns 206 + 100 bytes for each missing-range fetch. Both missing
-    // ranges are 100 bytes, so a single default body satisfies both, producing a
-    // clean merge back to the full 300-byte object.
-    let stub = StubS3Client::new().with_default(
+    // Stub S3 returns 206 + 100 bytes for each missing-range fetch, with that range's
+    // Content-Range, producing a clean merge back to the full 300-byte object.
+    let hole = |start: u64, end: u64| {
         StubResponse::with_status(StatusCode::PARTIAL_CONTENT)
             .with_body(Bytes::from(vec![0xCDu8; 100]))
-            .with_header("content-range", format!("bytes 0-99/{}", OBJECT_SIZE)),
-    );
+            .with_header(
+                "content-range",
+                format!("bytes {start}-{end}/{}", OBJECT_SIZE),
+            )
+    };
+    let stub = StubS3Client::new()
+        .with_response_for_range("bytes=0-99", hole(0, 99))
+        .with_response_for_range("bytes=200-299", hole(200, 299));
     let s3_client = stub.clone().into_trait_object();
     let inflight_tracker = Arc::new(InFlightTracker::new());
 

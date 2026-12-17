@@ -15,7 +15,6 @@
 
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use s3_proxy::cache::CacheManager;
-use s3_proxy::http_proxy::detect_path_style_alias;
 
 // ============================================================================
 // Generators
@@ -139,7 +138,7 @@ fn regional_ap_host(name: &str, account_id: &str, region: &str) -> String {
 }
 
 fn mrap_host(alias: &str) -> String {
-    format!("{}.accesspoint.s3-global.amazonaws.com", alias)
+    format!("{}.mrap.accesspoint.s3-global.amazonaws.com", alias)
 }
 
 // ============================================================================
@@ -364,7 +363,7 @@ fn test_extract_regional_ap_prefix() {
 
 #[test]
 fn test_extract_mrap_prefix() {
-    let host = "mfzwi23gnjvgw.accesspoint.s3-global.amazonaws.com";
+    let host = "mfzwi23gnjvgw.mrap.accesspoint.s3-global.amazonaws.com";
     // Expected: returns prefix WITH reserved `.mrap` suffix to prevent collision with bucket names
     // **Validates: Requirements 2.2**
     assert_eq!(
@@ -437,256 +436,6 @@ fn test_extract_base_ap_domain_returns_none() {
     // Base AP domain without any prefix — should return None
     let host = "s3-accesspoint.us-east-1.amazonaws.com";
     assert_eq!(extract_access_point_prefix(host), None);
-}
-
-// ============================================================================
-// Bug Condition 2 — Path-Style Alias Not Recognized
-//
-// The `detect_path_style_alias` function does not exist yet. These property-based
-// tests are commented out because they won't compile until the function is
-// implemented in task 3.2. They encode the expected behavior per the design doc.
-//
-// Additionally, concrete unit tests below test the expected behavior through
-// the cache key generation flow (which currently fails because path-style alias
-// detection doesn't exist).
-//
-// **Validates: Requirements 1.4, 1.5, 1.6, 1.7, 2.4, 2.5, 2.6, 2.7**
-// ============================================================================
-
-// --- PBT for detect_path_style_alias ---
-
-/// Scoped PBT: AP alias path-style detection
-/// Generate random AP alias strings ending with `-s3alias` and random regions;
-/// construct Host `s3-accesspoint.{region}.amazonaws.com` with path `/{alias}/{key}`;
-/// assert detection returns reconstructed host, stripped path, and cache key prefix.
-/// **Validates: Requirements 2.4, 2.6**
-fn prop_detect_ap_alias_path_style(
-    ap_name: ApName,
-    account_id: AccountId,
-    region: AwsRegion,
-    path: ObjectPath,
-) -> TestResult {
-    // Construct an AP alias: {name}-{metadata}-s3alias
-    let alias = format!("{}-{}-s3alias", ap_name.0, account_id.0);
-    let host = format!("s3-accesspoint.{}.amazonaws.com", region.0);
-    let object_part = path.0.strip_prefix('/').unwrap_or(&path.0);
-    let full_path = format!("/{}/{}", alias, object_part);
-
-    let result = detect_path_style_alias(&host, &full_path);
-    match result {
-        Some(detected) => {
-            let expected_host = format!("{}.s3-accesspoint.{}.amazonaws.com", alias, region.0);
-            let expected_path = format!("/{}", object_part);
-            TestResult::from_bool(
-                detected.upstream_host == expected_host
-                    && detected.forwarded_path == expected_path
-                    && detected.cache_key_prefix == alias,
-            )
-        }
-        None => TestResult::failed(),
-    }
-}
-
-#[test]
-fn test_detect_ap_alias_path_style() {
-    QuickCheck::new().tests(100).quickcheck(
-        prop_detect_ap_alias_path_style
-            as fn(ApName, AccountId, AwsRegion, ObjectPath) -> TestResult,
-    );
-}
-
-/// Scoped PBT: MRAP alias path-style detection
-/// Generate random MRAP alias strings ending with `.mrap`;
-/// construct Host `accesspoint.s3-global.amazonaws.com` with path `/{alias}.mrap/{key}`;
-/// assert detection returns reconstructed host (`.mrap` stripped from hostname),
-/// stripped path, and cache key prefix (with `.mrap`).
-/// **Validates: Requirements 2.5, 2.7**
-fn prop_detect_mrap_alias_path_style(mrap_alias: MrapAlias, path: ObjectPath) -> TestResult {
-    let alias_with_suffix = format!("{}.mrap", mrap_alias.0);
-    let host = "accesspoint.s3-global.amazonaws.com";
-    let object_part = path.0.strip_prefix('/').unwrap_or(&path.0);
-    let full_path = format!("/{}/{}", alias_with_suffix, object_part);
-
-    let result = detect_path_style_alias(host, &full_path);
-    match result {
-        Some(detected) => {
-            // `.mrap` is stripped from hostname but kept in cache key prefix
-            let expected_host = format!("{}.accesspoint.s3-global.amazonaws.com", mrap_alias.0);
-            let expected_path = format!("/{}", object_part);
-            TestResult::from_bool(
-                detected.upstream_host == expected_host
-                    && detected.forwarded_path == expected_path
-                    && detected.cache_key_prefix == alias_with_suffix,
-            )
-        }
-        None => TestResult::failed(),
-    }
-}
-
-#[test]
-fn test_detect_mrap_alias_path_style() {
-    QuickCheck::new()
-        .tests(100)
-        .quickcheck(prop_detect_mrap_alias_path_style as fn(MrapAlias, ObjectPath) -> TestResult);
-}
-
-// ============================================================================
-// Concrete unit tests for path-style alias expected behavior
-// These test through the cache key generation flow. On unfixed code, the base
-// AP/MRAP domain returns None from extract_access_point_prefix, so no AP prefix
-// is added to the cache key — the alias in the path is treated as a regular
-// path segment, producing incorrect cache keys.
-// ============================================================================
-
-#[test]
-fn test_ap_alias_path_style_detected_as_access_point() {
-    // AP alias path-style: Host is base AP domain, alias is first path segment.
-    // The system should DETECT this as an access point request via detect_path_style_alias.
-    //
-    // extract_access_point_prefix correctly returns None for the base domain (no prefix).
-    // Path-style alias detection is handled by detect_path_style_alias, which inspects
-    // both host and path to detect the alias in the first path segment.
-    //
-    // **Validates: Requirements 1.4, 1.6, 2.4, 2.6**
-    let host = "s3-accesspoint.us-east-1.amazonaws.com";
-    let path = "/myname-abcdef123456-s3alias/data/file.txt";
-
-    // Base AP domain should return None from extract_access_point_prefix (correct)
-    let prefix = extract_access_point_prefix(host);
-    assert!(
-        prefix.is_none(),
-        "Base AP domain should return None from extract_access_point_prefix"
-    );
-
-    // detect_path_style_alias should detect the alias in the path
-    let result = detect_path_style_alias(host, path);
-    assert!(result.is_some(), "AP alias path-style should be detected");
-    let alias_info = result.unwrap();
-    assert_eq!(
-        alias_info.upstream_host,
-        "myname-abcdef123456-s3alias.s3-accesspoint.us-east-1.amazonaws.com"
-    );
-    assert_eq!(alias_info.forwarded_path, "/data/file.txt");
-    assert_eq!(alias_info.cache_key_prefix, "myname-abcdef123456-s3alias");
-}
-
-#[test]
-fn test_mrap_alias_path_style_detected_as_access_point() {
-    // MRAP alias path-style: Host is base MRAP domain, alias is first path segment.
-    // The system should DETECT this as an MRAP request via detect_path_style_alias.
-    //
-    // extract_access_point_prefix correctly returns None for the base domain (no prefix).
-    // Path-style alias detection is handled by detect_path_style_alias.
-    //
-    // **Validates: Requirements 1.5, 1.7, 2.5, 2.7**
-    let host = "accesspoint.s3-global.amazonaws.com";
-    let path = "/mrymoq6iot5o4.mrap/data/file.txt";
-
-    // Base MRAP domain should return None from extract_access_point_prefix (correct)
-    let prefix = extract_access_point_prefix(host);
-    assert!(
-        prefix.is_none(),
-        "Base MRAP domain should return None from extract_access_point_prefix"
-    );
-
-    // detect_path_style_alias should detect the alias in the path
-    let result = detect_path_style_alias(host, path);
-    assert!(result.is_some(), "MRAP alias path-style should be detected");
-    let alias_info = result.unwrap();
-    assert_eq!(
-        alias_info.upstream_host,
-        "mrymoq6iot5o4.accesspoint.s3-global.amazonaws.com"
-    );
-    assert_eq!(alias_info.forwarded_path, "/data/file.txt");
-    assert_eq!(alias_info.cache_key_prefix, "mrymoq6iot5o4.mrap");
-}
-
-// ============================================================================
-// Property 2d: Non-alias path segment guard
-//
-// For requests where the Host is a base AP/MRAP domain but the first path
-// segment does NOT end with `-s3alias` or `.mrap`, the system SHALL NOT treat
-// it as an alias request. On unfixed code, there is no alias detection at all,
-// so this trivially holds. This test captures the baseline to ensure the fix
-// does not introduce false positive alias detection.
-//
-// **Validates: Requirements 3.5**
-// ============================================================================
-
-/// A random path segment that does NOT end with `-s3alias` or `.mrap`
-#[derive(Debug, Clone)]
-struct NonAliasSegment(String);
-
-impl Arbitrary for NonAliasSegment {
-    fn arbitrary(g: &mut Gen) -> Self {
-        let len = 3 + (u8::arbitrary(g) % 20) as usize;
-        let segment: String = (0..len)
-            .map(|_| {
-                let idx = u8::arbitrary(g) % 37;
-                if idx < 26 {
-                    (b'a' + idx) as char
-                } else if idx < 36 {
-                    (b'0' + idx - 26) as char
-                } else {
-                    '-'
-                }
-            })
-            .collect();
-        // Ensure the segment does NOT end with reserved suffixes
-        let mut s = segment;
-        if s.ends_with("-s3alias") {
-            s.push('x');
-        }
-        if s.ends_with(".mrap") {
-            s.push('x');
-        }
-        NonAliasSegment(s)
-    }
-}
-
-fn prop_non_alias_path_segment_guard(
-    region: AwsRegion,
-    segment: NonAliasSegment,
-    path: ObjectPath,
-) -> TestResult {
-    // Construct a request with a base AP domain and a non-alias first path segment
-    let host = format!("s3-accesspoint.{}.amazonaws.com", region.0);
-    let object_part = path.0.strip_prefix('/').unwrap_or(&path.0);
-    let full_path = format!("/{}/{}", segment.0, object_part);
-
-    // detect_path_style_alias should return None for non-alias segments.
-    // No AP prefix should be added because the segment is not an alias.
-    let result = detect_path_style_alias(&host, &full_path);
-    TestResult::from_bool(result.is_none())
-}
-
-#[test]
-fn test_non_alias_path_segment_guard() {
-    QuickCheck::new().tests(200).quickcheck(
-        prop_non_alias_path_segment_guard
-            as fn(AwsRegion, NonAliasSegment, ObjectPath) -> TestResult,
-    );
-}
-
-// Also test with MRAP base domain
-fn prop_non_alias_path_segment_guard_mrap(
-    segment: NonAliasSegment,
-    path: ObjectPath,
-) -> TestResult {
-    let host = "accesspoint.s3-global.amazonaws.com";
-    let object_part = path.0.strip_prefix('/').unwrap_or(&path.0);
-    let full_path = format!("/{}/{}", segment.0, object_part);
-
-    // detect_path_style_alias should return None for non-alias segments on MRAP base domain.
-    let result = detect_path_style_alias(host, &full_path);
-    TestResult::from_bool(result.is_none())
-}
-
-#[test]
-fn test_non_alias_path_segment_guard_mrap() {
-    QuickCheck::new().tests(200).quickcheck(
-        prop_non_alias_path_segment_guard_mrap as fn(NonAliasSegment, ObjectPath) -> TestResult,
-    );
 }
 
 // ============================================================================
@@ -768,4 +517,51 @@ fn test_virtual_hosted_mrap_routing_unchanged() {
     QuickCheck::new().tests(200).quickcheck(
         prop_virtual_hosted_mrap_routing_unchanged as fn(MrapAlias, ObjectPath) -> TestResult,
     );
+}
+// ============================================================================
+// A path-style request through a base AP or MRAP domain keys like the virtual-hosted one
+//
+// The base domains (`s3-accesspoint.<region>.amazonaws.com`, `accesspoint.s3-global.amazonaws.com`)
+// name no resource, so the cache key is the path itself and its first segment is the access
+// point alias. The alias is the same bucket identity the virtual-hosted host yields, so both
+// forms share one cached object and a write through either invalidates the other's copy.
+// The tests asserted the old alias router's detection result, never this key.
+// ============================================================================
+
+#[test]
+fn a_path_style_ap_alias_keys_like_the_virtual_hosted_access_point() {
+    let virtual_hosted = CacheManager::generate_cache_key(
+        "/data/file.txt",
+        Some("myname-123456789012.s3-accesspoint.us-east-1.amazonaws.com"),
+    );
+    let path_style = CacheManager::generate_cache_key(
+        "/myname-123456789012-s3alias/data/file.txt",
+        Some("s3-accesspoint.us-east-1.amazonaws.com"),
+    );
+    assert_eq!(virtual_hosted, "myname-123456789012-s3alias/data/file.txt");
+    assert_eq!(path_style, virtual_hosted);
+}
+
+#[test]
+fn a_path_style_mrap_alias_keys_like_the_virtual_hosted_mrap() {
+    let virtual_hosted = CacheManager::generate_cache_key(
+        "/data/file.txt",
+        Some("mfzwi23gnjvgw.mrap.accesspoint.s3-global.amazonaws.com"),
+    );
+    let path_style = CacheManager::generate_cache_key(
+        "/mfzwi23gnjvgw.mrap/data/file.txt",
+        Some("accesspoint.s3-global.amazonaws.com"),
+    );
+    assert_eq!(virtual_hosted, "mfzwi23gnjvgw.mrap/data/file.txt");
+    assert_eq!(path_style, virtual_hosted);
+}
+
+#[test]
+fn a_path_style_key_on_a_base_ap_domain_takes_no_access_point_prefix() {
+    // A first segment that is not an alias is an ordinary bucket: no prefix is added.
+    let key = CacheManager::generate_cache_key(
+        "/plain-bucket/data/file.txt",
+        Some("s3-accesspoint.us-east-1.amazonaws.com"),
+    );
+    assert_eq!(key, "plain-bucket/data/file.txt");
 }

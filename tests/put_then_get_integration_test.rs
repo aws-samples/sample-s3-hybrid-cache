@@ -6,6 +6,7 @@
 //!
 //! Validates Requirements 1.1, 1.2 from legacy-write-cache-removal spec
 
+#[path = "common/common.rs"]
 mod common;
 
 use s3_proxy::{
@@ -18,8 +19,6 @@ use tempfile::TempDir;
 fn create_test_cache_manager(temp_dir: &TempDir) -> CacheManager {
     CacheManager::new_with_shared_storage(
         temp_dir.path().to_path_buf(),
-        false, // RAM cache disabled for these tests
-        0,
         1024 * 1024 * 1024, // 1GB max cache size
         s3_proxy::cache::CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -40,7 +39,6 @@ fn create_test_cache_manager(temp_dir: &TempDir) -> CacheManager {
         1_048_576,                          // compression_batch_size
         false,                              // evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     )
 }

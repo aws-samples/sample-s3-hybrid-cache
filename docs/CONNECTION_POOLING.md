@@ -163,7 +163,7 @@ When a cache rule enables hedging for a key, the proxy can send a second, identi
 }
 ```
 
-Both per-endpoint maps are keyed by the hostname the proxy dialed and count since the process started. `connections_created` counts requests that had to open a new upstream connection, and `connections_reused` counts requests sent over a connection already in the pool. Together they account for the requests forwarded to that endpoint: `15` and `142` above describe 157 forwarded requests, 15 of which needed a new connection. Neither map resets, so every scrape includes the startup burst, when there is no connection to reuse yet.
+Both per-endpoint maps are keyed by the hostname the proxy dialed, in lower case without a trailing dot, and count since the process started. `connections_created` counts requests that had to open a new upstream connection, and `connections_reused` counts requests sent over a connection already in the pool. Together they account for the requests forwarded to that endpoint: `15` and `142` above describe 157 forwarded requests, 15 of which needed a new connection. Neither map resets, so every scrape includes the startup burst, when there is no connection to reuse yet.
 
 `idle_timeout_closures` always reads zero: nothing in the proxy attributes a pool closure to the idle timeout. Read `max_lifetime_closures` and `error_closures`, which are counted, and do not conclude from the zero that connections outlive `idle_timeout`.
 
@@ -180,6 +180,11 @@ Both per-endpoint maps are keyed by the hostname the proxy dialed and count sinc
   }
 }
 ```
+
+`/health` reports the connection pool as `Degraded` when every hostname it has registered has
+no addresses, as after DNS resolution failed for each of them. An origin addressed by IP
+address registers with none, so a proxy whose only origins are IP addresses reports `Degraded`
+while it serves normally.
 
 ## Troubleshooting
 

@@ -1,11 +1,12 @@
 //! Cache Hit Update Buffer
 //!
-//! RAM buffer for cache-hit metadata updates (TTL refresh, access tracking).
+//! RAM buffer for cache-hit metadata updates (access tracking).
 //! Provides efficient I/O on shared storage by buffering updates in RAM.
 //!
 //! Key features:
 //! - RAM buffer for cache-hit updates (reduces disk I/O dramatically)
-//! - Periodic flush every 5 seconds (configurable)
+//! - A background flush every 30 seconds, at a fixed offset within the 30 s period derived from
+//!   the instance id, so a fleet's flushes spread over the period instead of landing together
 //! - Per-instance journal files (no cross-instance contention on shared storage)
 //! - Batched writes reduce I/O overhead
 //! - Repeated updates to one stored range inside a flush window coalesce into one journal
@@ -28,18 +29,31 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
-use tokio::sync::{Mutex, RwLock};
-use tracing::{debug, error};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Mutex, Notify};
+use tracing::{debug, error, info, warn};
 
-/// Default flush interval for RAM buffer (5 seconds)
-const DEFAULT_FLUSH_INTERVAL_SECS: u64 = 5;
+/// The background flush's period. Each proxy flushes once per period, at its own fixed offset
+/// past each multiple of the period since the Unix epoch ([`flush_phase`]), so the fleet's
+/// flushes spread over the period instead of all landing in one consolidation cycle. A stored
+/// range hit on every proxy costs one journal line per period per proxy. A constant: no
+/// configuration field changes it.
+const DEFAULT_FLUSH_INTERVAL_SECS: u64 = 30;
 
-/// Maximum distinct buffered entries (one per cache key, stored range and update kind; see
-/// [`CoalesceKey`]) before an inline flush. This, not the hit rate, bounds the buffer's memory:
+/// Maximum distinct buffered entries (one per cache key and stored range; see
+/// [`CoalesceKey`]) at which a recording call wakes the background flush before its next
+/// boundary. This, not the hit rate, bounds the buffer's memory:
 /// a hit on an entry already buffered folds into it and adds nothing.
 const MAX_BUFFER_ENTRIES: usize = 10000;
 
+/// Distinct entries the buffer never exceeds. `MAX_BUFFER_ENTRIES` only wakes the flush task, and
+/// a flush that keeps failing puts its entries back, so without this ceiling hits would grow the
+/// buffer without bound. At it, a hit on a range not already buffered is dropped and counted;
+/// a hit on one already buffered still folds in. A dropped hit changes only the access
+/// statistics eviction ranks by, never what is served.
+const HARD_CEILING_ENTRIES: usize = 2 * MAX_BUFFER_ENTRIES;
+/// The least time between two WARNs about dropped hits.
+const DROP_WARN_INTERVAL: Duration = Duration::from_secs(60);
 /// Times a flush try-locks the journal's `.journal.lock` before writing a fresh journal.
 const FLUSH_LOCK_ATTEMPTS: usize = 5;
 
@@ -98,11 +112,6 @@ async fn append_flush_lines(
 /// Type of cache-hit update
 #[derive(Debug, Clone, PartialEq)]
 enum CacheHitUpdateType {
-    /// Refresh TTL for a cached range
-    TtlRefresh {
-        /// New TTL duration in seconds
-        new_ttl_secs: u64,
-    },
     /// Update access count and last_accessed timestamp
     AccessUpdate {
         /// Number of accesses to add
@@ -125,13 +134,12 @@ struct BufferedCacheHitUpdate {
     pub timestamp: SystemTime,
 }
 
-/// What one flush window folds together: updates of one kind to one stored range of one key.
+/// What one flush window folds together: updates to one stored range of one key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CoalesceKey {
     cache_key: String,
     range_start: u64,
     range_end: u64,
-    ttl_refresh: bool,
 }
 
 /// A buffered entry and the number of recorded updates folded into it.
@@ -161,60 +169,54 @@ impl PendingBuffer {
 
     /// Folds `entry`, standing for `updates` recorded updates, into the window.
     ///
-    /// `AccessUpdate` sums the increments and keeps the latest timestamp; `TtlRefresh` keeps
-    /// the latest refresh. The consolidator applies a key's entries in timestamp order, its
-    /// `AccessUpdate` arm adds `access_increment` to the matching range's `access_count` and
-    /// sets `last_accessed` to the entry's timestamp, and its `TtlRefresh` arm sets
-    /// `expires_at` from consolidation time plus `new_ttl_secs` and `last_accessed` to the
-    /// entry's timestamp. So one folded entry leaves the `.meta` as the sequence would have.
+    /// `AccessUpdate` sums the increments and keeps the latest timestamp. The consolidator
+    /// applies a key's entries in timestamp order, and its `AccessUpdate` arm adds
+    /// `access_increment` to the matching range's `access_count` and raises `last_accessed` to
+    /// the entry's timestamp when that is later. So one folded entry leaves the `.meta` as the
+    /// sequence would have.
     ///
     /// One case differs: hits recorded before the `Add` of a range not yet in `.meta` are
     /// credited after it in the same window, so
     /// `access_count` can read slightly high and eviction keeps the range a little longer. This
     /// is accepted.
-    fn merge(&mut self, entry: BufferedCacheHitUpdate, updates: u64) {
+    ///
+    /// Adds no new entry at `ceiling` distinct entries. Returns the
+    /// recorded updates dropped for that reason: `updates` when `entry` names a range not
+    /// already buffered and the buffer is full, otherwise 0.
+    fn merge_within(&mut self, entry: BufferedCacheHitUpdate, updates: u64, ceiling: usize) -> u64 {
         #[cfg(test)]
         if NO_COALESCE_LEVER {
             self.entries.push(PendingEntry {
                 update: entry,
                 updates,
             });
-            return;
+            return 0;
         }
         let key = CoalesceKey {
             cache_key: entry.cache_key.clone(),
             range_start: entry.range_start,
             range_end: entry.range_end,
-            ttl_refresh: matches!(entry.update_type, CacheHitUpdateType::TtlRefresh { .. }),
         };
         let Some(&i) = self.index.get(&key) else {
+            if self.entries.len() >= ceiling {
+                return updates;
+            }
             self.index.insert(key, self.entries.len());
             self.entries.push(PendingEntry {
                 update: entry,
                 updates,
             });
-            return;
+            return 0;
         };
         let pending = &mut self.entries[i];
         pending.updates = pending.updates.saturating_add(updates);
-        let newer = entry.timestamp >= pending.update.timestamp;
-        match entry.update_type {
-            CacheHitUpdateType::AccessUpdate { increment: add } => {
-                if let CacheHitUpdateType::AccessUpdate { increment } =
-                    &mut pending.update.update_type
-                {
-                    *increment = increment.saturating_add(add);
-                }
-            }
-            CacheHitUpdateType::TtlRefresh { .. } => {
-                if newer {
-                    pending.update.update_type = entry.update_type;
-                }
-            }
-        }
-        if newer {
+        let CacheHitUpdateType::AccessUpdate { increment: add } = entry.update_type;
+        let CacheHitUpdateType::AccessUpdate { increment } = &mut pending.update.update_type;
+        *increment = increment.saturating_add(add);
+        if entry.timestamp >= pending.update.timestamp {
             pending.update.timestamp = entry.timestamp;
         }
+        0
     }
 }
 
@@ -250,15 +252,17 @@ pub struct CacheHitUpdateBufferStats {
     /// [`CacheHitUpdateBuffer::flush`].
     ///
     /// Retained rather than returned-and-discarded: [`FlushResult::errors`] is computed per
-    /// flush and its only consumer was a `debug!` line, so a proxy silently losing every TTL
-    /// refresh and access update — the figures eviction ranks candidates by — published
+    /// flush and its only consumer was a `debug!` line, so a proxy silently losing every access
+    /// update — the figures eviction ranks candidates by — published
     /// nothing an operator could scrape or alert on.
     pub flush_errors: u64,
+    /// Total updates dropped because the buffer was at its hard ceiling, since creation.
+    pub updates_dropped: u64,
 }
 
 /// RAM buffer for cache-hit metadata updates with periodic flush to journal
 ///
-/// This buffer collects TTL refresh and access update operations in memory,
+/// This buffer collects access updates in memory,
 /// then periodically flushes them to a per-instance journal file. This approach:
 /// - Reduces disk I/O by ~99% (batching hundreds of updates into single writes)
 /// - Eliminates cross-instance contention on journal writes
@@ -270,12 +274,15 @@ pub struct CacheHitUpdateBuffer {
     instance_id: String,
     /// RAM buffer for updates, coalesced per flush window
     buffer: Arc<Mutex<PendingBuffer>>,
-    /// Last flush time
-    last_flush: Arc<RwLock<Instant>>,
-    /// Flush interval
+    /// The background flush's period (see [`Self::run_flush_task`])
     flush_interval: Duration,
-    /// Maximum buffer size before forced flush
+    /// This proxy's offset within `flush_interval`, from [`flush_phase`]
+    flush_phase: Duration,
+    /// Distinct entries at which a recording call wakes the background flush
     max_buffer_size: usize,
+    /// Wakes [`Self::run_flush_task`] before its next boundary. A recording call never flushes
+    /// itself, so no request task waits on the journal's `fdatasync`.
+    flush_wake: Notify,
     /// Flag to indicate if flush is in progress
     flush_in_progress: AtomicBool,
     /// Counter for updates recorded
@@ -285,6 +292,12 @@ pub struct CacheHitUpdateBuffer {
     /// Cumulative count of entries a flush failed to write. See
     /// [`CacheHitUpdateBufferStats::flush_errors`].
     flush_errors: AtomicU64,
+    /// Updates dropped at `HARD_CEILING_ENTRIES`. See [`CacheHitUpdateBufferStats::updates_dropped`].
+    updates_dropped: AtomicU64,
+    /// When this buffer was created; the clock `last_drop_warn_ms` counts from.
+    started: Instant,
+    /// Milliseconds after `started`, plus one, of the last drop WARN; 0 before the first.
+    last_drop_warn_ms: AtomicU64,
 }
 
 impl CacheHitUpdateBuffer {
@@ -305,17 +318,46 @@ impl CacheHitUpdateBuffer {
         flush_interval: Duration,
         max_buffer_size: usize,
     ) -> Self {
+        let phase = flush_phase(&instance_id, flush_interval);
         Self {
             cache_dir,
             instance_id,
             buffer: Arc::new(Mutex::new(PendingBuffer::default())),
-            last_flush: Arc::new(RwLock::new(Instant::now())),
             flush_interval,
+            flush_phase: phase,
             max_buffer_size,
+            flush_wake: Notify::new(),
             flush_in_progress: AtomicBool::new(false),
             updates_recorded: AtomicU64::new(0),
             entries_flushed: AtomicU64::new(0),
             flush_errors: AtomicU64::new(0),
+            updates_dropped: AtomicU64::new(0),
+            started: Instant::now(),
+            last_drop_warn_ms: AtomicU64::new(0),
+        }
+    }
+    /// Count `dropped` updates lost to the hard ceiling and WARN at most once per
+    /// `DROP_WARN_INTERVAL`.
+    fn note_dropped(&self, dropped: u64) {
+        if dropped == 0 {
+            return;
+        }
+        self.updates_dropped.fetch_add(dropped, Ordering::Relaxed);
+        let now = self.started.elapsed().as_millis() as u64 + 1;
+        let last = self.last_drop_warn_ms.load(Ordering::Relaxed);
+        if (last == 0 || now.saturating_sub(last) >= DROP_WARN_INTERVAL.as_millis() as u64)
+            && self
+                .last_drop_warn_ms
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            warn!(
+                ceiling = HARD_CEILING_ENTRIES,
+                dropped_total = self.updates_dropped.load(Ordering::Relaxed),
+                "Cache-hit update buffer is full; dropping access updates for ranges not already \
+                 buffered (the journal flush is failing or not keeping up). Eviction order may be \
+                 less accurate; nothing served changes."
+            );
         }
     }
 
@@ -327,23 +369,8 @@ impl CacheHitUpdateBuffer {
             .join(format!("{}.journal", self.instance_id))
     }
 
-    /// Record a TTL refresh (buffered in RAM)
-    pub async fn record_ttl_refresh(&self, cache_key: &str, new_ttl: Duration) -> Result<()> {
-        let entry = BufferedCacheHitUpdate {
-            cache_key: cache_key.to_string(),
-            range_start: 0,
-            range_end: 0,
-            update_type: CacheHitUpdateType::TtlRefresh {
-                new_ttl_secs: new_ttl.as_secs(),
-            },
-            timestamp: SystemTime::now(),
-        };
-
-        self.add_to_buffer(entry).await?;
-        self.maybe_flush().await
-    }
-
-    /// Record an access update (buffered in RAM)
+    /// Record an access update (buffered in RAM). Writes nothing: when the buffer reaches
+    /// `max_buffer_size` distinct entries it wakes the background flush instead.
     pub async fn record_access_update(
         &self,
         cache_key: &str,
@@ -359,38 +386,25 @@ impl CacheHitUpdateBuffer {
             timestamp: SystemTime::now(),
         };
 
-        self.add_to_buffer(entry).await?;
-        self.maybe_flush().await
-    }
-
-    /// Add an entry to the buffer
-    async fn add_to_buffer(&self, entry: BufferedCacheHitUpdate) -> Result<()> {
-        let mut buffer = self.buffer.lock().await;
-        buffer.merge(entry, 1);
-        self.updates_recorded.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-
-    /// Check if flush is needed and perform it if so
-    async fn maybe_flush(&self) -> Result<()> {
-        let buffer_len = {
-            let buffer = self.buffer.lock().await;
-            buffer.len()
-        };
-
-        let should_flush = {
-            let last_flush = self.last_flush.read().await;
-            let time_since_flush = last_flush.elapsed();
-
-            // Flush if: time exceeded OR buffer is full
-            time_since_flush >= self.flush_interval || buffer_len >= self.max_buffer_size
-        };
-
-        if should_flush {
-            self.flush().await?;
+        if self.add_to_buffer(entry).await >= self.max_buffer_size {
+            self.flush_wake.notify_one();
         }
-
         Ok(())
+    }
+
+    /// Add an entry to the buffer and return the distinct entries it now holds.
+    async fn add_to_buffer(&self, entry: BufferedCacheHitUpdate) -> usize {
+        let (len, dropped) = {
+            let mut buffer = self.buffer.lock().await;
+            let dropped = buffer.merge_within(entry, 1, HARD_CEILING_ENTRIES);
+            (buffer.len(), dropped)
+        };
+        if dropped == 0 {
+            self.updates_recorded.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.note_dropped(dropped);
+        }
+        len
     }
 
     /// Flush the RAM buffer to the journal file
@@ -421,11 +435,6 @@ impl CacheHitUpdateBuffer {
 
         if entries.is_empty() {
             self.flush_in_progress.store(false, Ordering::SeqCst);
-            // Update last flush time even if empty
-            {
-                let mut last_flush = self.last_flush.write().await;
-                *last_flush = Instant::now();
-            }
             return Ok(FlushResult::default());
         }
 
@@ -437,13 +446,21 @@ impl CacheHitUpdateBuffer {
                     "Failed to create journal directory: path={:?}, error={}",
                     parent, e
                 );
-                // Put entries back in buffer, folding into any recorded since the take
-                {
+                // Put entries back in buffer, folding into any recorded since the take, and
+                // dropping what no longer fits under the hard ceiling.
+                let dropped = {
                     let mut buffer = self.buffer.lock().await;
+                    let mut dropped = 0;
                     for pending in entries {
-                        buffer.merge(pending.update, pending.updates);
+                        dropped += buffer.merge_within(
+                            pending.update,
+                            pending.updates,
+                            HARD_CEILING_ENTRIES,
+                        );
                     }
-                }
+                    dropped
+                };
+                self.note_dropped(dropped);
                 self.flush_in_progress.store(false, Ordering::SeqCst);
                 return Err(ProxyError::CacheError(format!(
                     "Failed to create journal directory: {}",
@@ -491,15 +508,15 @@ impl CacheHitUpdateBuffer {
         // `journal_manager::append_lines_locked_or_fresh`). A JournalManager append holds the
         // lock for one short write, so the retry nearly always reaches the primary journal
         // and avoids a fresh file per contended flush; a cleanup can hold it for a whole
-        // journal rewrite, and waiting that out would stall the inline flush below on a
-        // request thread. The wait is bounded at about 40 ms and loses nothing either way.
+        // journal rewrite, and waiting that out would stall the flush task. The wait is
+        // bounded at about 40 ms and loses nothing either way.
         //
         // fdatasync after every flush for shared-storage durability and read-after-write
         // visibility (fixes a CI flake on overlay2 storage drivers that can return a stale
         // page-cache read immediately after an async append with no fsync between write and
-        // read). flush() is a batched background task on a 5 s interval (see main.rs), so a
-        // million cache hits in 5 s collapse to one write + one fdatasync; the only inline
-        // flush (buffer_len >= 10 000 between ticks) absorbs one sync per 10 000 entries.
+        // read). flush() runs on the background task every 30 s (`run_flush_task`), so a
+        // million cache hits in 30 s collapse to one write + one fdatasync; 10 000 distinct
+        // entries between boundaries wake that task early, one sync per 10 000 entries.
         // On EFS/NFS close() already forces a COMMIT per flush. Do NOT reduce the flush
         // interval below 1 s or the buffer cap below 1 000 without revisiting this cost.
         // A sync failure is logged, not counted: the bytes are readable.
@@ -515,14 +532,10 @@ impl CacheHitUpdateBuffer {
             }
         }
 
-        // Update counters and timestamps
+        // Update counters
         self.entries_flushed
             .fetch_add(entries_flushed, Ordering::Relaxed);
         self.flush_errors.fetch_add(errors, Ordering::Relaxed);
-        {
-            let mut last_flush = self.last_flush.write().await;
-            *last_flush = Instant::now();
-        }
 
         let duration_ms = start.elapsed().as_millis() as u64;
 
@@ -546,23 +559,18 @@ impl CacheHitUpdateBuffer {
 
     /// Convert a buffered entry to a journal entry
     fn to_journal_entry(&self, entry: &BufferedCacheHitUpdate) -> Result<JournalEntry> {
-        let (operation, new_ttl_secs, access_increment) = match &entry.update_type {
-            CacheHitUpdateType::TtlRefresh { new_ttl_secs } => {
-                (JournalOperation::TtlRefresh, Some(*new_ttl_secs), None)
-            }
-            CacheHitUpdateType::AccessUpdate { increment } => {
-                (JournalOperation::AccessUpdate, None, Some(*increment))
-            }
-        };
+        let CacheHitUpdateType::AccessUpdate { increment } = &entry.update_type;
+        let (operation, new_ttl_secs, access_increment) =
+            (JournalOperation::AccessUpdate, None, Some(*increment));
 
         // Create a minimal RangeSpec for identification purposes.
         //
         // `staged: None` here is safe and is not an R12.2 violation. Traced through
-        // `apply_journal_entries` on 2026-08-27: the TtlRefresh and AccessUpdate arms locate
-        // the existing range by `(start, end)` and mutate `last_accessed` /
-        // `access_count` **in place** — neither replaces the stored `RangeSpec` — so a
+        // `apply_journal_entries` on 2026-08-27: the AccessUpdate arm locates
+        // the existing range by `(start, end)` and mutates `last_accessed` /
+        // `access_count` **in place** — it does not replace the stored `RangeSpec` — so a
         // cache hit cannot wipe the recorded membership. That is worth checking rather
-        // than assuming: were either arm to assign `*existing_range = entry.range_spec`
+        // than assuming: were the arm to assign `*existing_range = entry.range_spec`
         // (as the Update arm does), every cache hit would also zero `compressed_size`
         // and reset `staged`, silently un-tiering the range.
         let range_spec = RangeSpec {
@@ -621,6 +629,7 @@ impl CacheHitUpdateBuffer {
             entries_flushed: self.entries_flushed.load(Ordering::Relaxed),
             buffer_size,
             flush_errors: self.flush_errors.load(Ordering::Relaxed),
+            updates_dropped: self.updates_dropped.load(Ordering::Relaxed),
         }
     }
 
@@ -628,6 +637,99 @@ impl CacheHitUpdateBuffer {
     pub fn instance_id(&self) -> &str {
         &self.instance_id
     }
+
+    /// The background flush's period.
+    pub fn flush_interval(&self) -> Duration {
+        self.flush_interval
+    }
+
+    /// The background flush task. Flushes once per [`Self::flush_interval`], at this proxy's
+    /// offset ([`flush_phase`]) past each multiple of it since the Unix epoch on `wall_clock`,
+    /// and early when a recording call finds `max_buffer_size` distinct entries buffered. When
+    /// `shutdown` completes it flushes what the buffer holds and returns.
+    ///
+    /// The next boundary is recomputed from `wall_clock` before every wait, so the schedule
+    /// follows the system clock, not the process's start time, and a clock step moves it with
+    /// the clock. A boundary is flushed once: a timer that fires a moment before the clock
+    /// reaches it waits for the next one. `main.rs` passes `SystemTime::now`; the tests pass a
+    /// clock that advances with tokio's paused time.
+    pub async fn run_flush_task<C, S>(&self, wall_clock: C, shutdown: S)
+    where
+        C: Fn() -> SystemTime,
+        S: std::future::Future<Output = ()>,
+    {
+        let period = self.flush_interval;
+        let mut last_boundary = None;
+        tokio::pin!(shutdown);
+        loop {
+            let (boundary, wait) =
+                next_flush_boundary(wall_clock(), period, self.flush_phase, last_boundary);
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => last_boundary = Some(boundary),
+                _ = self.flush_wake.notified() => {}
+                _ = &mut shutdown => {
+                    match self.flush().await {
+                        Ok(result) if result.entries_flushed > 0 => info!(
+                            "Cache hit update buffer final flush: {} entries",
+                            result.entries_flushed
+                        ),
+                        Ok(_) => {}
+                        Err(e) => warn!("Cache hit update buffer final flush failed: {}", e),
+                    }
+                    return;
+                }
+            }
+            if let Err(e) = self.flush().await {
+                warn!("Cache hit update buffer flush failed: {}", e);
+            }
+        }
+    }
+}
+
+/// A proxy's offset within the flush period: FNV-1a (64-bit) over the bytes of `instance_id`,
+/// modulo the period in milliseconds, so in `[0, period)`. The hash depends on the bytes alone,
+/// so the same id gets the same offset in every process and every build; `std`'s
+/// `DefaultHasher` promises neither. The id is `hostname:pid`, so a restarted proxy takes a new
+/// offset. Two ids whose offsets are equal or close flush in the same consolidation cycle, as
+/// every proxy would without the offset; that cycle carries both proxies' hit lines, and no
+/// statistic changes.
+fn flush_phase(instance_id: &str, period: Duration) -> Duration {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let hash = instance_id.bytes().fold(FNV_OFFSET_BASIS, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
+    });
+    let period_ms = u64::try_from(period.as_millis()).unwrap_or(u64::MAX).max(1);
+    Duration::from_millis(hash % period_ms)
+}
+
+/// The next flush boundary after wall-clock `now`: the next instant `phase` past a multiple of
+/// `period` since the Unix epoch, as that multiple's count, and the wait until it. When that
+/// is `last`, the boundary just flushed (the timer fired before the clock reached it), the one
+/// after it is returned instead.
+fn next_flush_boundary(
+    now: SystemTime,
+    period: Duration,
+    phase: Duration,
+    last: Option<u128>,
+) -> (u128, Duration) {
+    let period_ns = period.as_nanos().max(1);
+    let phase_ns = phase.as_nanos();
+    let now_ns = now
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let natural = now_ns.saturating_sub(phase_ns) / period_ns + 1;
+    let boundary = if last == Some(natural) {
+        natural + 1
+    } else {
+        natural
+    };
+    let wait_ns = (boundary * period_ns + phase_ns).saturating_sub(now_ns);
+    (
+        boundary,
+        Duration::from_nanos(u64::try_from(wait_ns).unwrap_or(u64::MAX)),
+    )
 }
 
 #[cfg(test)]
@@ -643,28 +745,6 @@ mod tests {
 
         assert_eq!(buffer.instance_id(), "test-instance");
         assert_eq!(buffer.buffer_len().await, 0);
-    }
-
-    #[tokio::test]
-    async fn test_record_ttl_refresh() {
-        let temp_dir = TempDir::new().unwrap();
-        let buffer = CacheHitUpdateBuffer::with_config(
-            temp_dir.path().to_path_buf(),
-            "test-instance".to_string(),
-            Duration::from_secs(60), // Long interval to prevent auto-flush
-            10000,
-        );
-
-        buffer
-            .record_ttl_refresh("test-bucket/test-object", Duration::from_secs(3600))
-            .await
-            .unwrap();
-
-        assert_eq!(buffer.buffer_len().await, 1);
-
-        let stats = buffer.get_stats().await;
-        assert_eq!(stats.updates_recorded, 1);
-        assert_eq!(stats.entries_flushed, 0);
     }
 
     #[tokio::test]
@@ -700,7 +780,7 @@ mod tests {
 
         // Record some updates
         buffer
-            .record_ttl_refresh("test-bucket/obj1", Duration::from_secs(3600))
+            .record_access_update("test-bucket/obj1", 0, 1000, 1)
             .await
             .unwrap();
         buffer
@@ -729,8 +809,8 @@ mod tests {
         // Parse and verify entries
         let entry1: JournalEntry = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(entry1.cache_key, "test-bucket/obj1");
-        assert_eq!(entry1.operation, JournalOperation::TtlRefresh);
-        assert_eq!(entry1.new_ttl_secs, Some(3600));
+        assert_eq!(entry1.operation, JournalOperation::AccessUpdate);
+        assert_eq!(entry1.access_increment, Some(1));
 
         let entry2: JournalEntry = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(entry2.cache_key, "test-bucket/obj2");
@@ -803,7 +883,7 @@ mod tests {
         );
 
         buffer
-            .record_ttl_refresh("test-bucket/obj1", Duration::from_secs(3600))
+            .record_access_update("test-bucket/obj1", 0, 1000, 1)
             .await
             .unwrap();
 
@@ -816,7 +896,7 @@ mod tests {
 
     /// N access updates for one stored range and M for another, inside one flush
     /// window, flush as two journal lines carrying increments N and M and each range's latest
-    /// timestamp; two TTL refreshes of one key flush as one line carrying the later TTL.
+    /// timestamp.
     /// Red side: `NO_COALESCE_LEVER` (one line per recorded update).
     #[tokio::test]
     async fn repeated_hits_on_a_stored_range_coalesce_to_one_line_per_window() {
@@ -843,14 +923,6 @@ mod tests {
                 .await
                 .unwrap();
         }
-        buffer
-            .record_ttl_refresh(key, Duration::from_secs(600))
-            .await
-            .unwrap();
-        buffer
-            .record_ttl_refresh(key, Duration::from_secs(1200))
-            .await
-            .unwrap();
         let result = buffer.force_flush().await.unwrap();
         let journal = temp_dir
             .path()
@@ -886,28 +958,18 @@ mod tests {
                 "range {start}: the line must carry the latest hit's timestamp"
             );
         }
-        let ttl: Vec<&JournalEntry> = entries
-            .iter()
-            .filter(|e| e.operation == JournalOperation::TtlRefresh)
-            .collect();
-        assert_eq!(
-            ttl.len(),
-            1,
-            "two TTL refreshes of one key flush as one line"
-        );
-        assert_eq!(ttl[0].new_ttl_secs, Some(1200), "the later refresh wins");
         assert_eq!(
             (result.entries_flushed, result.lines_written),
-            (N + M + 2, 3),
+            (N + M, 2),
             "entries_flushed counts recorded updates; lines_written counts lines"
         );
-        assert_eq!(buffer.get_stats().await.entries_flushed, N + M + 2);
+        assert_eq!(buffer.get_stats().await.entries_flushed, N + M);
     }
 
-    /// The inline-flush cap counts distinct entries, not calls. 20 hits on one stored
-    /// range against a cap of 5 stay one buffered entry carrying the summed increment, and
-    /// nothing is flushed. Red side: `maybe_flush` comparing `updates_recorded` (calls) with
-    /// `max_buffer_size`.
+    /// The early-wake cap counts distinct entries, not calls. 20 hits on one stored range
+    /// against a cap of 5 stay one buffered entry carrying the summed increment, no wake is
+    /// requested and nothing is flushed. Red side: the recording call comparing
+    /// `updates_recorded` (calls) with `max_buffer_size`.
     #[tokio::test]
     async fn hits_on_one_stored_range_never_trip_the_distinct_entry_cap() {
         const HITS: u64 = 20;
@@ -933,7 +995,11 @@ mod tests {
         );
         assert!(
             !temp_dir.path().join("metadata/_journals").exists(),
-            "no inline flush may have touched the journal directory"
+            "no recording call may have touched the journal directory"
+        );
+        assert!(
+            futures::FutureExt::now_or_never(buffer.flush_wake.notified()).is_none(),
+            "CAP COUNTED CALLS: {HITS} hits on one stored range requested an early flush"
         );
         let result = buffer.force_flush().await.unwrap();
         assert_eq!((result.entries_flushed, result.lines_written), (HITS, 1));
@@ -994,28 +1060,415 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].access_increment, Some(5));
     }
+    /// With the journal directory blocked, every flush fails and puts its entries back. Recording
+    /// 3 x `MAX_BUFFER_ENTRIES` distinct entries leaves the buffer at the hard ceiling and the
+    /// counter at the excess.
+    ///
+    /// # RED SIDE
+    ///
+    /// With `HARD_CEILING_ENTRIES` set to `usize::MAX` the buffer holds all 30,000 entries and
+    /// the counter reads 0. The precondition assertions (the flush fails; the first 20,000 are
+    /// all accepted) stop it passing because the flush or the ceiling never ran.
     #[tokio::test]
-    async fn test_auto_flush_on_buffer_full() {
+    async fn a_failing_flush_cannot_grow_the_buffer_past_the_hard_ceiling() {
         let temp_dir = TempDir::new().unwrap();
-        let buffer = CacheHitUpdateBuffer::with_config(
-            temp_dir.path().to_path_buf(),
-            "test-instance".to_string(),
-            Duration::from_secs(60), // Long interval
-            5,                       // Small buffer size to trigger auto-flush
-        );
-
-        // Record entries up to buffer limit
-        for i in 0..5 {
+        let buffer = CacheHitUpdateBuffer::new(temp_dir.path().to_path_buf(), "bound".to_string());
+        std::fs::write(temp_dir.path().join("metadata"), b"not a directory").unwrap();
+        for i in 0..3 * MAX_BUFFER_ENTRIES {
             buffer
-                .record_ttl_refresh(&format!("test-bucket/obj{}", i), Duration::from_secs(3600))
+                .record_access_update(&format!("bkt/bound-{i}"), 0, 1023, 1)
+                .await
+                .unwrap();
+            if i == MAX_BUFFER_ENTRIES {
+                assert!(
+                    buffer.force_flush().await.is_err(),
+                    "PRECONDITION MISSING: the flush must fail at create_dir_all"
+                );
+            }
+        }
+        assert!(buffer.force_flush().await.is_err(), "PRECONDITION MISSING");
+        let stats = buffer.get_stats().await;
+        assert!(
+            stats.buffer_size <= HARD_CEILING_ENTRIES,
+            "the buffer holds {} entries, over the ceiling of {HARD_CEILING_ENTRIES}",
+            stats.buffer_size
+        );
+        assert_eq!(stats.buffer_size, HARD_CEILING_ENTRIES);
+        assert_eq!(
+            stats.updates_dropped,
+            (3 * MAX_BUFFER_ENTRIES - HARD_CEILING_ENTRIES) as u64
+        );
+        assert_eq!(stats.updates_recorded, HARD_CEILING_ENTRIES as u64);
+    }
+    /// A hit on a range already buffered still folds in at the ceiling, and is neither dropped
+    /// nor counted as dropped (a guard: it reads `updates_dropped == 1` and a size of exactly the ceiling, so it
+    /// fails on the base, where nothing is dropped).
+    #[tokio::test]
+    async fn a_hit_on_a_buffered_range_still_merges_at_the_ceiling() {
+        let temp_dir = TempDir::new().unwrap();
+        let buffer = CacheHitUpdateBuffer::new(temp_dir.path().to_path_buf(), "guard".to_string());
+        for i in 0..HARD_CEILING_ENTRIES {
+            buffer
+                .record_access_update(&format!("bkt/guard-{i}"), 0, 1023, 1)
                 .await
                 .unwrap();
         }
-
-        // Buffer should have been flushed
+        for _ in 0..5 {
+            buffer
+                .record_access_update("bkt/guard-7", 0, 1023, 1)
+                .await
+                .unwrap();
+        }
+        buffer
+            .record_access_update("bkt/guard-new", 0, 1023, 1)
+            .await
+            .unwrap();
         let stats = buffer.get_stats().await;
-        assert_eq!(stats.entries_flushed, 5);
-        assert_eq!(stats.buffer_size, 0);
+        assert_eq!(stats.buffer_size, HARD_CEILING_ENTRIES);
+        assert_eq!(stats.updates_dropped, 1, "only the new range is dropped");
+        assert_eq!(stats.updates_recorded, HARD_CEILING_ENTRIES as u64 + 5);
+        let result = buffer.force_flush().await.unwrap();
+        assert_eq!(result.entries_flushed, HARD_CEILING_ENTRIES as u64 + 5);
+        assert_eq!(result.lines_written, HARD_CEILING_ENTRIES as u64);
+    }
+    /// The put-back after a failed flush keeps the buffer at or under the ceiling, dropping the
+    /// excess and counting it by recorded updates.
+    #[test]
+    fn merge_within_drops_new_ranges_at_the_ceiling_and_counts_their_updates() {
+        let entry = |key: &str| BufferedCacheHitUpdate {
+            cache_key: key.to_string(),
+            range_start: 0,
+            range_end: 1023,
+            update_type: CacheHitUpdateType::AccessUpdate { increment: 1 },
+            timestamp: SystemTime::now(),
+        };
+        let mut pending = PendingBuffer::default();
+        assert_eq!(pending.merge_within(entry("a"), 1, 2), 0);
+        assert_eq!(pending.merge_within(entry("b"), 1, 2), 0);
+        assert_eq!(pending.merge_within(entry("c"), 4, 2), 4);
+        assert_eq!(pending.merge_within(entry("a"), 3, 2), 0);
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending.entries[0].updates, 4);
+    }
+    /// A wall clock that starts at `start` and advances with tokio's clock, so a test under
+    /// paused time drives `run_flush_task`'s boundaries.
+    fn paused_wall_clock(start: SystemTime) -> impl Fn() -> SystemTime + Copy {
+        let origin = tokio::time::Instant::now();
+        move || start + origin.elapsed()
+    }
+
+    /// The journal lines `instance`'s flushes wrote under `dir`, none if it has no journal.
+    fn journal_entries(dir: &std::path::Path, instance: &str) -> Vec<JournalEntry> {
+        let path = dir.join(format!("metadata/_journals/{instance}.journal"));
+        std::fs::read_to_string(path)
+            .map(|c| {
+                c.lines()
+                    .map(|l| serde_json::from_str(l).unwrap())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Spawn `buffer`'s flush task on `clock`; the returned sender stops it.
+    fn spawn_flush_task(
+        buffer: &Arc<CacheHitUpdateBuffer>,
+        clock: impl Fn() -> SystemTime + Send + 'static,
+    ) -> (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let buffer = Arc::clone(buffer);
+        let task = tokio::spawn(async move {
+            buffer
+                .run_flush_task(clock, async move {
+                    let _ = stopped.await;
+                })
+                .await
+        });
+        (stop, task)
+    }
+
+    /// 1_800_000_000 s since the epoch is a multiple of 30 s.
+    const EPOCH_BOUNDARY: u64 = 1_800_000_000;
+
+    /// One stored range hit every second for 60 s writes at most 3 `AccessUpdate` lines: the
+    /// id's flush instants, 16.415 s past each multiple of 30 s, fall twice in the minute (9.4 s
+    /// and 39.4 s after the task starts at 7 s past a multiple), plus the shutdown flush. It
+    /// counts lines in the journal, not flushes,
+    /// and checks every hit reached a line. Red side: a 5 s period (about 12 lines). Paused
+    /// time, so the verdict rests on no wall time.
+    #[tokio::test(start_paused = true)]
+    async fn a_range_hit_every_second_for_a_minute_writes_at_most_three_lines() {
+        let temp_dir = TempDir::new().unwrap();
+        let buffer = Arc::new(CacheHitUpdateBuffer::new(
+            temp_dir.path().to_path_buf(),
+            "epoch-60".to_string(),
+        ));
+        let clock = paused_wall_clock(UNIX_EPOCH + Duration::from_secs(EPOCH_BOUNDARY + 7));
+        let (stop, task) = spawn_flush_task(&buffer, clock);
+        for _ in 0..60 {
+            buffer
+                .record_access_update("bkt/epoch-60", 0, 1023, 1)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        stop.send(()).unwrap();
+        task.await.unwrap();
+        let lines: Vec<JournalEntry> = journal_entries(temp_dir.path(), "epoch-60")
+            .into_iter()
+            .filter(|e| e.operation == JournalOperation::AccessUpdate)
+            .collect();
+        let hits: u64 = lines.iter().filter_map(|e| e.access_increment).sum();
+        assert_eq!(hits, 60, "every hit reaches a journal line: {lines:?}");
+        assert!(
+            lines.len() <= 3,
+            "{} AccessUpdate lines for one stored range hit every second for 60 s; at most 3 \
+             at 30 s intervals",
+            lines.len()
+        );
+    }
+
+    /// Two buffers whose flush tasks start 7 s apart flush at instants set by their ids, not by
+    /// their start times, and not at the same instants: "phase-a" 15.898 s past each multiple
+    /// of 30 s since the epoch, "phase-b" 27.687 s past it. The test samples both journals
+    /// every second, half a second after each whole second, and records when each one grew. A
+    /// buffer built again with the same id gets the same offset. Red side: the boundary
+    /// computed without the offset (both journals grow at the multiples, the same instants).
+    /// Paused time.
+    #[tokio::test(start_paused = true)]
+    async fn two_buffers_started_seven_seconds_apart_flush_at_their_own_offsets() {
+        let temp_dir = TempDir::new().unwrap();
+        let clock = paused_wall_clock(UNIX_EPOCH + Duration::from_secs(EPOCH_BOUNDARY + 11));
+        let names = ["phase-a", "phase-b"];
+        let buffers: Vec<Arc<CacheHitUpdateBuffer>> = names
+            .iter()
+            .map(|n| {
+                Arc::new(CacheHitUpdateBuffer::new(
+                    temp_dir.path().to_path_buf(),
+                    n.to_string(),
+                ))
+            })
+            .collect();
+        let mut tasks = vec![spawn_flush_task(&buffers[0], clock)];
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        tasks.push(spawn_flush_task(&buffers[1], clock));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Seconds since the first task started (7.5 s now) at which each journal grew.
+        let mut grew: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
+        let mut seen = [0usize; 2];
+        for second in 8..=100u64 {
+            for (i, buffer) in buffers.iter().enumerate() {
+                buffer
+                    .record_access_update(&format!("bkt/{}", names[i]), 0, 1023, 1)
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            for i in 0..2 {
+                let n = journal_entries(temp_dir.path(), names[i]).len();
+                if n > seen[i] {
+                    grew[i].push(second);
+                    seen[i] = n;
+                }
+            }
+        }
+        for (stop, task) in tasks {
+            stop.send(()).unwrap();
+            task.await.unwrap();
+        }
+        assert_eq!(
+            CacheHitUpdateBuffer::new(temp_dir.path().to_path_buf(), names[0].to_string())
+                .flush_phase,
+            buffers[0].flush_phase,
+            "a buffer built again with the same id keeps its offset"
+        );
+        // The clock starts 11 s past a multiple of 30 s. "phase-a" flushes 4.9 s (nothing
+        // recorded yet), 34.9, 64.9 and 94.9 s after the first task started, "phase-b" 16.7,
+        // 46.7 and 76.7 s after; each shows at the next sample. Without the offsets both would
+        // read [19, 49, 79].
+        assert_eq!(
+            grew,
+            [vec![35, 65, 95], vec![17, 47, 77]],
+            "flush instants (seconds after the first task started) of two buffers whose tasks \
+             started 7 s apart"
+        );
+    }
+
+    /// Recording 10,001 distinct entries writes no journal bytes from the recording call; the
+    /// background task, woken by the cap, then flushes them all, 7.8 s before its next boundary
+    /// (17.787 s past a multiple of 30 s).
+    /// Red side: the recording call flushing inline at the cap. Paused time.
+    #[tokio::test(start_paused = true)]
+    async fn the_entry_cap_wakes_the_flush_task_and_the_recording_call_writes_nothing() {
+        const ENTRIES: u64 = 10_001;
+        let temp_dir = TempDir::new().unwrap();
+        let buffer = Arc::new(CacheHitUpdateBuffer::new(
+            temp_dir.path().to_path_buf(),
+            "cap".to_string(),
+        ));
+        for i in 0..ENTRIES {
+            buffer
+                .record_access_update(&format!("bkt/cap-{i}"), 0, 1023, 1)
+                .await
+                .unwrap();
+        }
+        assert!(
+            !temp_dir.path().join("metadata/_journals").exists(),
+            "A RECORDING CALL WROTE THE JOURNAL: {ENTRIES} distinct entries were flushed inline"
+        );
+        let clock = paused_wall_clock(UNIX_EPOCH + Duration::from_secs(EPOCH_BOUNDARY + 10));
+        let (stop, task) = spawn_flush_task(&buffer, clock);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let flushed = journal_entries(temp_dir.path(), "cap").len() as u64;
+        stop.send(()).unwrap();
+        task.await.unwrap();
+        assert_eq!(
+            flushed, ENTRIES,
+            "the woken task must flush every entry 1 s after it starts, 6.8 s before a boundary"
+        );
+    }
+
+    /// The shutdown flush writes what the buffer holds when no boundary has passed. Red side:
+    /// the task returning on shutdown without its final flush. Paused time.
+    #[tokio::test(start_paused = true)]
+    async fn the_shutdown_flush_writes_what_the_buffer_holds() {
+        let temp_dir = TempDir::new().unwrap();
+        let buffer = Arc::new(CacheHitUpdateBuffer::new(
+            temp_dir.path().to_path_buf(),
+            "shutdown".to_string(),
+        ));
+        let clock = paused_wall_clock(UNIX_EPOCH + Duration::from_secs(EPOCH_BOUNDARY + 1));
+        let (stop, task) = spawn_flush_task(&buffer, clock);
+        for i in 0..3 {
+            buffer
+                .record_access_update(&format!("bkt/shutdown-{i}"), 0, 1023, 1)
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            journal_entries(temp_dir.path(), "shutdown").is_empty(),
+            "fixture precondition: no boundary has passed, so nothing is flushed yet"
+        );
+        stop.send(()).unwrap();
+        task.await.unwrap();
+        assert_eq!(
+            journal_entries(temp_dir.path(), "shutdown").len(),
+            3,
+            "the shutdown flush must write the three held entries"
+        );
+    }
+
+    /// With no offset, `next_flush_boundary` names the next multiple of 30 s, and skips the one
+    /// just flushed when the timer fired a moment before the clock reached it.
+    #[test]
+    fn next_flush_boundary_steps_once_per_boundary() {
+        let period = Duration::from_secs(30);
+        let none = Duration::ZERO;
+        let at = |s: u64, ms: u64| UNIX_EPOCH + Duration::from_secs(s) + Duration::from_millis(ms);
+        let b = (EPOCH_BOUNDARY / 30) as u128;
+        assert_eq!(
+            next_flush_boundary(at(EPOCH_BOUNDARY + 7, 0), period, none, None),
+            (b + 1, Duration::from_secs(23))
+        );
+        // Fired 1 ms early for boundary b + 1: wait for b + 2, not again for b + 1.
+        assert_eq!(
+            next_flush_boundary(at(EPOCH_BOUNDARY + 29, 999), period, none, Some(b + 1)),
+            (b + 2, Duration::from_millis(30_001))
+        );
+        // Fired late: the next boundary as usual.
+        assert_eq!(
+            next_flush_boundary(at(EPOCH_BOUNDARY + 30, 2), period, none, Some(b + 1)),
+            (b + 2, Duration::from_millis(29_998))
+        );
+        // A clock stepped back an hour follows the clock.
+        assert_eq!(
+            next_flush_boundary(at(EPOCH_BOUNDARY - 3600, 0), period, none, Some(b + 1)),
+            (b - 119, Duration::from_secs(30))
+        );
+    }
+
+    /// With an offset, `next_flush_boundary` names the next instant that far past a multiple
+    /// of the period, and still skips the boundary just flushed. Red side: the offset ignored
+    /// (every wait as if the offset were zero).
+    #[test]
+    fn next_flush_boundary_offsets_every_boundary_by_the_phase() {
+        let period = Duration::from_secs(30);
+        let phase = Duration::from_millis(15_898);
+        let at = |s: u64, ms: u64| UNIX_EPOCH + Duration::from_secs(s) + Duration::from_millis(ms);
+        let b = (EPOCH_BOUNDARY / 30) as u128;
+        // 7 s past a multiple: the instant 15.898 s past it is 8.898 s away.
+        assert_eq!(
+            next_flush_boundary(at(EPOCH_BOUNDARY + 7, 0), period, phase, None),
+            (b, Duration::from_millis(8_898))
+        );
+        // 20 s past: this period's instant has passed, so the next period's.
+        assert_eq!(
+            next_flush_boundary(at(EPOCH_BOUNDARY + 20, 0), period, phase, None),
+            (b + 1, Duration::from_millis(25_898))
+        );
+        // Fired 1 ms early for boundary b: wait for b + 1, not again for b.
+        assert_eq!(
+            next_flush_boundary(at(EPOCH_BOUNDARY + 15, 897), period, phase, Some(b)),
+            (b + 1, Duration::from_millis(30_001))
+        );
+    }
+
+    /// `flush_phase` is FNV-1a over the id's bytes, so an id gets the same offset in every
+    /// process and build (the pinned values), and 32 proxies' ids spread over the period: all
+    /// distinct, no gap between neighbouring offsets above 6 s, and no 3 s tenth of the period
+    /// holding more than 8. Red side: one offset for every id.
+    #[test]
+    fn flush_phase_is_stable_per_id_and_spreads_a_fleet_over_the_period() {
+        let period = Duration::from_secs(30);
+        assert_eq!(
+            flush_phase("phase-a", period),
+            Duration::from_millis(15_898)
+        );
+        assert_eq!(
+            flush_phase("phase-b", period),
+            Duration::from_millis(27_687)
+        );
+        assert_eq!(
+            flush_phase("ip-10-0-32-3.ec2.internal:1000", period),
+            Duration::from_millis(19_165)
+        );
+        let mut phases: Vec<u128> = (0..32u64)
+            .map(|i| {
+                let id = format!(
+                    "ip-10-0-{}-{}.ec2.internal:{}",
+                    32 + i / 8,
+                    (i * 37) % 250 + 3,
+                    1000 + 97 * i
+                );
+                let phase = flush_phase(&id, period);
+                assert!(phase < period, "{id}: offset {phase:?} outside the period");
+                phase.as_millis()
+            })
+            .collect();
+        phases.sort_unstable();
+        phases.dedup();
+        assert_eq!(phases.len(), 32, "32 ids, offsets {phases:?}");
+        let max_gap = phases
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .chain(std::iter::once(phases[0] + 30_000 - phases[31]))
+            .max()
+            .unwrap();
+        assert!(
+            max_gap <= 6_000,
+            "offsets leave a {max_gap} ms gap: {phases:?}"
+        );
+        let mut tenths = [0usize; 10];
+        for p in &phases {
+            tenths[(p / 3_000) as usize] += 1;
+        }
+        assert!(
+            tenths.iter().all(|&n| n <= 8),
+            "offsets per 3 s tenth of the period: {tenths:?}"
+        );
     }
 
     #[tokio::test]
@@ -1030,7 +1483,7 @@ mod tests {
 
         // First batch
         buffer
-            .record_ttl_refresh("test-bucket/obj1", Duration::from_secs(3600))
+            .record_access_update("test-bucket/obj1", 0, 1000, 1)
             .await
             .unwrap();
         buffer.force_flush().await.unwrap();
@@ -1078,7 +1531,7 @@ mod tests {
     use quickcheck_macros::quickcheck;
 
     /// **Feature: journal-based-metadata-updates, Property 1: Journal Routing for Cache-Hit Updates**
-    /// *For any* cache-hit operation (TTL refresh, access count update) in shared storage mode,
+    /// *For any* cache-hit access count update in shared storage mode,
     /// the system shall create a journal entry rather than writing directly to the metadata file.
     /// **Validates: Requirements 1.1, 1.2, 1.3**
     #[quickcheck]
@@ -1086,8 +1539,6 @@ mod tests {
         cache_key_seed: u8,
         range_start: u64,
         range_end_offset: u64,
-        is_ttl_refresh: bool,
-        ttl_secs: u64,
         access_increment: u8,
     ) -> TestResult {
         // CI Docker overlay filesystem can return empty reads immediately after async
@@ -1099,7 +1550,7 @@ mod tests {
         }
 
         // Filter invalid inputs
-        if ttl_secs == 0 || access_increment == 0 {
+        if access_increment == 0 {
             return TestResult::discard();
         }
 
@@ -1119,22 +1570,10 @@ mod tests {
             );
 
             // Record the update
-            if is_ttl_refresh {
-                buffer
-                    .record_ttl_refresh(&cache_key, Duration::from_secs(ttl_secs))
-                    .await
-                    .unwrap();
-            } else {
-                buffer
-                    .record_access_update(
-                        &cache_key,
-                        range_start,
-                        range_end,
-                        access_increment as u64,
-                    )
-                    .await
-                    .unwrap();
-            }
+            buffer
+                .record_access_update(&cache_key, range_start, range_end, access_increment as u64)
+                .await
+                .unwrap();
 
             // Property 1: Update should be buffered (not written directly)
             let buffer_len = buffer.buffer_len().await;
@@ -1192,32 +1631,17 @@ mod tests {
             };
 
             // Property 5: Journal entry should have correct operation type
-            if is_ttl_refresh {
-                if entry.operation != JournalOperation::TtlRefresh {
-                    return TestResult::error(format!(
-                        "Expected TtlRefresh operation, got {:?}",
-                        entry.operation
-                    ));
-                }
-                if entry.new_ttl_secs != Some(ttl_secs) {
-                    return TestResult::error(format!(
-                        "Expected new_ttl_secs={}, got {:?}",
-                        ttl_secs, entry.new_ttl_secs
-                    ));
-                }
-            } else {
-                if entry.operation != JournalOperation::AccessUpdate {
-                    return TestResult::error(format!(
-                        "Expected AccessUpdate operation, got {:?}",
-                        entry.operation
-                    ));
-                }
-                if entry.access_increment != Some(access_increment as u64) {
-                    return TestResult::error(format!(
-                        "Expected access_increment={}, got {:?}",
-                        access_increment, entry.access_increment
-                    ));
-                }
+            if entry.operation != JournalOperation::AccessUpdate {
+                return TestResult::error(format!(
+                    "Expected AccessUpdate operation, got {:?}",
+                    entry.operation
+                ));
+            }
+            if entry.access_increment != Some(access_increment as u64) {
+                return TestResult::error(format!(
+                    "Expected access_increment={}, got {:?}",
+                    access_increment, entry.access_increment
+                ));
             }
 
             // Property 6: Journal entry should have correct cache key and range
@@ -1227,18 +1651,10 @@ mod tests {
                     cache_key, entry.cache_key
                 ));
             }
-            // TTL refresh entries have range 0-0 (record_ttl_refresh doesn't take range params)
-            if !is_ttl_refresh {
-                if entry.range_spec.start != range_start || entry.range_spec.end != range_end {
-                    return TestResult::error(format!(
-                        "Expected range {}-{}, got {}-{}",
-                        range_start, range_end, entry.range_spec.start, entry.range_spec.end
-                    ));
-                }
-            } else if entry.range_spec.start != 0 || entry.range_spec.end != 0 {
+            if entry.range_spec.start != range_start || entry.range_spec.end != range_end {
                 return TestResult::error(format!(
-                    "Expected range 0-0 for TTL refresh, got {}-{}",
-                    entry.range_spec.start, entry.range_spec.end
+                    "Expected range {}-{}, got {}-{}",
+                    range_start, range_end, entry.range_spec.start, entry.range_spec.end
                 ));
             }
 

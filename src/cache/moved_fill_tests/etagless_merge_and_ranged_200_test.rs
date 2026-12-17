@@ -365,9 +365,8 @@ impl Drop for Fixture {
 fn base_config(cache_dir: std::path::PathBuf) -> Config {
     let mut config = Config::default();
     config.cache.cache_dir = cache_dir;
-    // One request, one path: no fetcher/waiter layer, no RAM tier answering first.
+    // One request, one path: no fetcher/waiter layer answering first.
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.max_cache_size = 64 * 1024 * 1024;
     config
 }
@@ -450,7 +449,6 @@ async fn fixture_seeded(
     let seed_cache = Arc::new(tokio::sync::RwLock::new(DiskCacheManager::new(
         config.cache.cache_dir.clone(),
         false,
-        0,
         config.cache.write_cache_enabled,
         config.cache.compression_batch_size,
     )));
@@ -899,34 +897,6 @@ async fn range_check_stale_length_signed_suffix_is_not_filed_at_stale_offsets() 
     );
 }
 
-/// The buffered-origin twin of the test above: the same stale-length signed suffix
-/// through `handle_signed_range_s3_response`'s buffered arm.
-#[tokio::test]
-async fn range_check_buffered_stale_length_signed_suffix_is_not_filed_at_stale_offsets() {
-    let path = "/bucket/range-check-stale-suffix-buffered.bin";
-    let fx = fixture_seeded(path, &[(0, 4)], V2_STALE_LENGTH, OriginS3::new(V2), |_| {}).await;
-
-    let authorization = super::common::expired_fixture::signed_range_authorization();
-    let answer = send(
-        fx.addr,
-        Method::GET,
-        path,
-        &[
-            ("authorization", authorization.as_str()),
-            ("range", "bytes=-10"),
-        ],
-    )
-    .await;
-    assert_eq!(answer.status, StatusCode::PARTIAL_CONTENT);
-    assert_eq!(answer.body.as_ref(), &V2_BODY[38..48]);
-
-    let extents = consolidated_extents(&fx, path).await;
-    assert!(
-        !extents.contains(&(26, 35)),
-        "buffered arm: S3's bytes 38-47 were filed at the stale offsets 26-35: {extents:?}"
-    );
-}
-
 /// A cold key asked for a signed `bytes=0-95`, twice the 48-byte object. S3 clamps it to
 /// `206 bytes 0-47/48`, and the signed path keeps those 48 bytes as `0-47`.
 #[tokio::test]
@@ -1004,57 +974,6 @@ async fn ranged_200_to_a_signed_cold_offset_range_is_not_cached_as_the_range_str
         "bytes=10-69",
     )
     .await;
-}
-
-#[tokio::test]
-async fn ranged_200_to_a_signed_cold_offset_range_is_not_cached_as_the_range_buffered() {
-    signed_ranged_200_to_a_cold_offset_range(
-        "/bucket/scn2-signed-ranged-200-buffered.bin",
-        OriginS3::new(V2),
-        "buffered",
-        "bytes=10-69",
-    )
-    .await;
-}
-
-/// The buffered twin with a range whose length equals the object's: `bytes=10-57` on the
-/// 48-byte v2. The whole-object `200` body passes the buffered writer's length check, so
-/// only the arm's own `200` check keeps it from being filed at offsets 10..57.
-#[tokio::test]
-async fn ranged_200_to_a_signed_cold_offset_range_of_the_objects_length_is_not_cached_buffered() {
-    signed_ranged_200_to_a_cold_offset_range(
-        "/bucket/scn2-signed-ranged-200-buffered-same-length.bin",
-        OriginS3::new(V2),
-        "buffered same length",
-        "bytes=10-57",
-    )
-    .await;
-}
-
-/// The buffered-origin twin of `range_check_signed_cold_overshooting_range_caches_the_clamped_object`.
-#[tokio::test]
-async fn range_check_buffered_signed_cold_overshooting_range_caches_the_clamped_object() {
-    let path = "/bucket/range-check-signed-overshoot-buffered.bin";
-    let fx = fixture_with(path, &[], OriginS3::new(V2), |_| {}).await;
-    let authorization = super::common::expired_fixture::signed_range_authorization();
-    let first = send(
-        fx.addr,
-        Method::GET,
-        path,
-        &[
-            ("authorization", authorization.as_str()),
-            ("range", "bytes=0-95"),
-        ],
-    )
-    .await;
-    assert_eq!(first.status, StatusCode::PARTIAL_CONTENT);
-    assert_eq!(first.body.as_ref(), V2_BODY);
-    let extents = consolidated_extents(&fx, path).await;
-    assert_eq!(
-        extents,
-        vec![(0, 47)],
-        "buffered: a signed 206 clamped at the end of the object was not cached as 0-47"
-    );
 }
 
 /// Let the spawned cache write commit, then fold the journals, so a committed extent is

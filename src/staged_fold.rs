@@ -1991,6 +1991,44 @@ pub(crate) fn shard_checkpoint_reads_for_tests(cache_dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// Checkpoint documents opened by [`StagedShardCheckpoint::load_path`], by path.
+#[cfg(test)]
+static CHECKPOINT_OPENS: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+fn note_checkpoint_open(path: &Path) {
+    let mut map = CHECKPOINT_OPENS.lock().unwrap_or_else(|p| p.into_inner());
+    *map.entry(path.to_path_buf()).or_insert(0) += 1;
+}
+
+/// Opens so far of each checkpoint document under `cache_dir`'s `checkpoints/`, by path.
+#[cfg(test)]
+pub(crate) fn checkpoint_opens_for_tests(cache_dir: &Path) -> BTreeMap<PathBuf, u64> {
+    let root = checkpoints_dir(cache_dir);
+    CHECKPOINT_OPENS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter(|(path, _)| path.starts_with(&root))
+        .map(|(path, n)| (path.clone(), *n))
+        .collect()
+}
+
+/// Opens under `cache_dir` since `before` ([`checkpoint_opens_for_tests`]), by path.
+#[cfg(test)]
+pub(crate) fn checkpoint_opens_since_for_tests(
+    cache_dir: &Path,
+    before: &BTreeMap<PathBuf, u64>,
+) -> BTreeMap<PathBuf, u64> {
+    checkpoint_opens_for_tests(cache_dir)
+        .into_iter()
+        .filter_map(|(path, n)| {
+            let delta = n - before.get(&path).copied().unwrap_or(0);
+            (delta > 0).then_some((path, delta))
+        })
+        .collect()
+}
+
 /// Per-directory observation of checkpoint file loads: how many ran at once, and on which threads.
 ///
 /// Exists so "the checkpoint read runs in parallel, off the calling thread" is an assertion. A
@@ -4268,6 +4306,100 @@ fn own_hostnames() -> Vec<String> {
     hosts
 }
 
+/// Advance `cut` for each instance that has a pending credit naming `shard`, no ledger file in
+/// the shard, and is retired by the pending reaper's liveness rule ([`pending_owner_retired`],
+/// over its `.pending` file's mtime): to the highest seq of its credits naming the shard.
+///
+/// "No ledger file" is observed, never inferred. Absence from the visit's ledger read
+/// (`read.max_seq_per_instance` holds no seq for the instance) does not show it: a file with no
+/// header and no seq-bearing line is read and contributes no seq, and a listing that met an
+/// error is short by files it could not see. So nothing advances unless `read` is complete,
+/// which counts every directory entry the listing could not read or `stat`
+/// (`WriteLedger::read_shard_for_authority`), and then only for an instance whose
+/// `_write_ledger/{bucket}/{XX}/{instance}.ledger` answers `lstat` with `NotFound`
+/// ([`ledger_file_confirmed_absent`]). Any other answer leaves the cut where it is, so every cut
+/// is set by a ledger read or by a confirmed-absent file, and the pending reaper, which retires a
+/// file only when its shards' cuts cover every credit in it, never deletes a credit on an
+/// absence inferred from a short listing.
+///
+/// Such a credit can never pass this shard's cut by the ledger read: the read observes only the
+/// shard's own ledger files and the owner has none, typically because the shard's bucket was
+/// deleted. Its file would then never retire. Nothing of the owner's can be in this shard's
+/// figure either, because the figure is built from the same ledger files, so filtering the
+/// credit loses nothing the figure holds.
+///
+/// `pending` was read before this visit's ledger read, and a credit is appended after its
+/// ledger line, so a credit whose ledger file existed when it was appended and still exists is
+/// in `observed` and is not advanced over. A credit appended after the pending read carries a
+/// higher seq than any advanced to, so even an owner the rule misjudges as dead loses only
+/// credits already in its file for a shard where its ledger file was gone.
+fn advance_dead_owner_cuts(
+    cache_dir: &Path,
+    shard: &Shard,
+    pending: &PendingReadOutcome,
+    read: &crate::write_ledger::LedgerReadOutcome,
+    cut: &mut BTreeMap<String, u64>,
+) {
+    if !read.is_complete() {
+        return;
+    }
+    let observed = &read.max_seq_per_instance;
+    let mut highest: BTreeMap<&str, u64> = BTreeMap::new();
+    for (instance, credit) in &pending.credits {
+        if credit.bucket != shard.bucket || credit.l1 != shard.l1 || observed.contains_key(instance)
+        {
+            continue;
+        }
+        let slot = highest.entry(instance.as_str()).or_insert(0);
+        *slot = (*slot).max(credit.seq);
+    }
+    if highest.is_empty() {
+        return;
+    }
+    let hosts = own_hostnames();
+    let (my_pid, now) = (std::process::id(), SystemTime::now());
+    let store = PendingStore::new(cache_dir.to_path_buf());
+    for (instance, seq) in highest {
+        if !ledger_file_confirmed_absent(cache_dir, shard, instance) {
+            continue;
+        }
+        let Ok(quiet_since) =
+            std::fs::metadata(store.path_for(instance)).and_then(|m| m.modified())
+        else {
+            continue;
+        };
+        if !pending_owner_retired(instance, quiet_since, &hosts, my_pid, now) {
+            continue;
+        }
+        let slot = cut.entry(instance.to_string()).or_insert(0);
+        if seq > *slot {
+            debug!(
+                "Staged fold: dead instance {} has no ledger file in shard {}; its cut there \
+                 advances from {} to {}, so its pending file can retire",
+                instance, shard, slot, seq
+            );
+            *slot = seq;
+        }
+    }
+}
+/// Whether `instance` has no ledger file in `shard`: `true` only when `lstat` of
+/// `_write_ledger/{bucket}/{XX}/{instance}.ledger` answers `NotFound`. A file, a directory, a
+/// symlink or any other error is `false`.
+fn ledger_file_confirmed_absent(cache_dir: &Path, shard: &Shard, instance: &str) -> bool {
+    let path = WriteLedger::shard_ledger_path(cache_dir, &shard.bucket, &shard.l1, instance);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(_) => false,
+        Err(e) => {
+            debug!(
+                "Staged fold: could not stat {:?} ({}), so instance {}'s cut in shard {} \
+                 does not advance",
+                path, e, instance, shard
+            );
+            false
+        }
+    }
+}
 /// Whether another instance's `.pending` may be rewritten: the pending reaper's liveness rule.
 fn pending_owner_retired(
     instance: &str,
@@ -4470,6 +4602,12 @@ pub struct StagedShardCheckpoint {
 }
 
 impl StagedShardCheckpoint {
+    /// Whether this document's staged figure counts nothing: no staged bytes and no staged
+    /// ranges. The `st_size` fold's reap asks this instead of reading the staged fields, so
+    /// that fold still names no figure a decision reads.
+    pub(crate) fn counts_nothing_staged(&self) -> bool {
+        self.staged_byte_sum == 0 && self.staged_range_count == 0
+    }
     /// `{cache_dir}/metadata/_shard_state/checkpoints/{bucket}/{XX}.json`.
     pub fn path(cache_dir: &Path, shard: &Shard) -> PathBuf {
         checkpoints_dir(cache_dir)
@@ -4545,6 +4683,8 @@ impl StagedShardCheckpoint {
     }
 
     fn load_path(path: &Path) -> std::io::Result<Option<Self>> {
+        #[cfg(test)]
+        note_checkpoint_open(path);
         let content = match std::fs::read_to_string(path) {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -4613,6 +4753,15 @@ impl StagedShardCheckpoint {
 /// install without it would convert a rare lost update into a shard that never gets a figure
 /// at all, which is the worse of the two. `flock` cannot go stale — the kernel releases it on
 /// process death — so there is no stale-lock branch.
+///
+/// # The lock file can be unlinked while held
+///
+/// `crate::st_size_fold::reap_vanished_shard_state` unlinks this lock file while holding it.
+/// A caller that opened the old inode before the unlink would lock it afterwards while a later
+/// opener creates and locks a new inode at the same path, and both would hold "the" lock. So
+/// after the `flock` the path is re-checked to still name the locked inode
+/// (`crate::journal_manager::lock_file_still_named`), and on a mismatch the file is reopened,
+/// as `crate::journal_manager::lock_journal_lock_file` does for journal locks.
 pub(crate) fn lock_checkpoint_document(cache_dir: &Path, shard: &Shard) -> Option<std::fs::File> {
     let path = StagedShardCheckpoint::path(cache_dir, shard).with_extension("json.lock");
     if let Some(parent) = path.parent() {
@@ -4624,33 +4773,70 @@ pub(crate) fn lock_checkpoint_document(cache_dir: &Path, shard: &Shard) -> Optio
             return None;
         }
     }
-    let file = match std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)
-    {
-        Ok(f) => f,
-        Err(e) => {
-            debug!(
-                "Shard checkpoint lock: could not open {:?}: {}. Proceeding unlocked.",
-                path, e
-            );
-            return None;
-        }
-    };
-    match fs4::FileExt::lock(&file) {
-        Ok(()) => Some(file),
-        Err(e) => {
+    for _ in 0..CHECKPOINT_LOCK_REOPEN_ATTEMPTS {
+        let file = match std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                debug!(
+                    "Shard checkpoint lock: could not open {:?}: {}. Proceeding unlocked.",
+                    path, e
+                );
+                return None;
+            }
+        };
+        #[cfg(test)]
+        CHECKPOINT_LOCK_AFTER_OPEN.with(|hook| {
+            if let Some(action) = hook.borrow_mut().take() {
+                action();
+            }
+        });
+        if let Err(e) = fs4::FileExt::lock(&file) {
             debug!(
                 "Shard checkpoint lock: could not lock {:?}: {}. Proceeding unlocked.",
                 path, e
             );
-            None
+            return None;
         }
+        #[cfg(test)]
+        let skip_recheck = CHECKPOINT_LOCK_SKIPS_RECHECK;
+        #[cfg(not(test))]
+        let skip_recheck = false;
+        if skip_recheck || crate::journal_manager::lock_file_still_named(&file, &path) {
+            return Some(file);
+        }
+        debug!(
+            "Shard checkpoint lock: {:?} was unlinked between open and lock, reopening.",
+            path
+        );
     }
+    debug!(
+        "Shard checkpoint lock: {:?} was unlinked on every one of {} attempts. Proceeding \
+         unlocked.",
+        path, CHECKPOINT_LOCK_REOPEN_ATTEMPTS
+    );
+    None
 }
+/// How many times [`lock_checkpoint_document`] reopens a lock file that was unlinked between
+/// its open and its `flock` before it proceeds unlocked. Each retry needs another reap of the
+/// same shard in that window, so a second one is already improbable.
+const CHECKPOINT_LOCK_REOPEN_ATTEMPTS: usize = 4;
+#[cfg(test)]
+thread_local! {
+    /// A one-shot action [`lock_checkpoint_document`] runs between opening the lock file and
+    /// locking it, on the calling thread: a test unlinks the path there, as a reap would.
+    static CHECKPOINT_LOCK_AFTER_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// Red-side lever: [`lock_checkpoint_document`] returns the first inode it locks without
+/// re-checking that the path still names it.
+#[cfg(test)]
+const CHECKPOINT_LOCK_SKIPS_RECHECK: bool = false;
 
 /// Install a staged-fold checkpoint, taking the foreign fields from a read under the lock.
 ///
@@ -4693,7 +4879,10 @@ fn install_preserving_foreign_fields(
     }
     checkpoint.other = match StagedShardCheckpoint::load(cache_dir, &checkpoint.shard()) {
         Ok(Some(current)) => current.other,
-        Ok(None) => fallback_other,
+        // No document under the lock: none of its foreign fields exist on disk. The pass's
+        // earlier copy may be a document the `st_size` fold reaped since, and carrying it
+        // would bring back the figure the reap removed.
+        Ok(None) => serde_json::Map::new(),
         Err(e) => {
             warn!(
                 "Staged fold: could not re-read shard {}'s checkpoint under the document lock \
@@ -4725,6 +4914,48 @@ fn checkpoints_dir(cache_dir: &Path) -> PathBuf {
         .join(CHECKPOINTS_DIR)
 }
 
+/// The path of `shard`'s staged-fold claim, for the `st_size` fold's reap.
+pub(crate) fn claim_path(cache_dir: &Path, shard: &Shard) -> PathBuf {
+    ShardClaim::path(cache_dir, shard)
+}
+/// Shards named by any removal-debit entry: every instance's published document and this
+/// process's unflushed entries. `None` when the directory cannot be listed or a document
+/// cannot be read or parsed, so the caller keeps every shard.
+pub(crate) fn shards_named_by_removal_debits(cache_dir: &Path) -> Option<BTreeSet<Shard>> {
+    let mut out = BTreeSet::new();
+    match std::fs::read_dir(RemovalDebitDocument::dir(cache_dir)) {
+        Ok(listing) => {
+            for entry in listing {
+                let entry = entry.ok()?;
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !name.ends_with(".json") {
+                    continue;
+                }
+                let body = match std::fs::read_to_string(entry.path()) {
+                    Ok(b) => b,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return None,
+                };
+                let doc = RemovalDebitDocument::parse(&body)?;
+                out.extend(
+                    doc.entries
+                        .iter()
+                        .map(|e| Shard::new(e.bucket.clone(), e.l1.clone())),
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    let tag = dir_tag(cache_dir);
+    let guard = UNFLUSHED_DEBITS.lock().unwrap_or_else(|p| p.into_inner());
+    for ((t, _), shards) in guard.iter() {
+        if *t == tag {
+            out.extend(shards.keys().cloned());
+        }
+    }
+    Some(out)
+}
 /// `{cache_dir}/metadata/_shard_state/claims`.
 fn claims_dir(cache_dir: &Path) -> PathBuf {
     cache_dir
@@ -4991,6 +5222,29 @@ fn checkpoint_bytes_are_torn(bytes: &[u8]) -> bool {
 /// the set reads exactly as it does for every reader; the names are what let the fold pass fold
 /// those shards fresh. A document whose bytes cannot be read is not named: an I/O error is
 /// transient, and folding over it would abandon a cut that is still on disk.
+/// The documents of `shards` only, with the damaged ones named as
+/// [`read_shard_checkpoints_naming_damaged`] names them. A shard with no document is absent from
+/// the set and not counted as expected.
+fn read_named_shard_checkpoints(
+    cache_dir: &Path,
+    shards: &BTreeSet<Shard>,
+) -> (ShardCheckpointSet, BTreeSet<Shard>) {
+    let mut set = ShardCheckpointSet::default();
+    let mut damaged = BTreeSet::new();
+    for shard in shards {
+        let path = StagedShardCheckpoint::path(cache_dir, shard);
+        let loaded = StagedShardCheckpoint::load_path(&path);
+        if matches!(loaded, Ok(None)) {
+            continue;
+        }
+        set.files_expected += 1;
+        if loaded.is_err() && std::fs::read(&path).is_ok_and(|b| checkpoint_bytes_are_torn(&b)) {
+            damaged.insert(shard.clone());
+        }
+        record_checkpoint_load(&mut set, &path, loaded);
+    }
+    (set, damaged)
+}
 fn read_shard_checkpoints_naming_damaged(
     cache_dir: &Path,
 ) -> (ShardCheckpointSet, BTreeSet<Shard>) {
@@ -5056,9 +5310,19 @@ fn record_checkpoint_load(
             set.files_read += 1;
             set.by_shard.insert(c.shard(), c);
         }
-        // Vanished between the listing and the read — a peer's rename cannot produce this, but a
-        // cleanup could. Counted as unreadable so the sum is unknown rather than short.
-        Ok(None) | Err(_) => {
+        // Vanished between the listing and the read. A peer's rename cannot produce this; the
+        // `st_size` fold's reap does (`st_size_fold::reap_vanished_shard_state`), and it
+        // deletes only a document whose staged and `byte_sum` figures are 0 and whose cuts no
+        // pending credit needs, so the set is the same with or without it.
+        Ok(None) => {
+            set.files_expected = set.files_expected.saturating_sub(1);
+            debug!(
+                "Staged fold: shard checkpoint {:?} was removed between the listing and the \
+                 read; read as absent",
+                path
+            );
+        }
+        Err(_) => {
             set.files_unreadable += 1;
             warn!(
                 "Staged fold: shard checkpoint {:?} could not be read; the global staged figure \
@@ -5312,9 +5576,14 @@ async fn run_staged_fold_scoped(
     // unknown until its new document is installed, never as absent. A damaged shard this pass
     // does not visit (a peer holds its claim, the budget ran out, or a scoped pass was not
     // named it) keeps its document. An unreadable or newer document still refuses the pass.
-    let mut previous = read_shard_checkpoints(cache_dir);
-    let mut damaged: BTreeSet<Shard> = BTreeSet::new();
-    if !previous.is_complete() {
+    //
+    // A scoped pass reads only its named shards' documents: it visits nothing else, and the
+    // selection below keeps only named shards, so no other document can change what it does.
+    let (mut previous, mut damaged) = match only {
+        Some(only) => read_named_shard_checkpoints(cache_dir, only),
+        None => (read_shard_checkpoints(cache_dir), BTreeSet::new()),
+    };
+    if only.is_none() && !previous.is_complete() {
         (previous, damaged) = read_shard_checkpoints_naming_damaged(cache_dir);
     }
     if previous.files_unreadable != damaged.len()
@@ -5821,6 +6090,7 @@ async fn run_staged_fold_scoped(
                 *slot = *observed;
             }
         }
+        advance_dead_owner_cuts(cache_dir, shard, &pending_read, &read, &mut staged_fold_cut);
         // Foreign fields. See `StagedShardCheckpoint::other`: the `st_size` fold owns the rest
         // of this record. The copy from `previous` is only the FALLBACK — the live value is
         // re-read under the document lock at install time, because the `st_size` fold may have
@@ -5910,7 +6180,13 @@ async fn run_staged_fold_scoped(
     // by a single scalar cut, as the unpartitioned version did, would reclaim records in
     // shards this pass never visited — records no shard figure counts — which is § 16.6.1's
     // counted-by-neither outcome made permanent by a deletion.
-    let installed_set = read_shard_checkpoints(cache_dir);
+    //
+    // A scoped pass reads its named shards' documents only. The GC drops a record only where its
+    // own shard's cut covers it, so a record of a shard not read here is kept for a later pass.
+    let installed_set = match only {
+        Some(only) => read_named_shard_checkpoints(cache_dir, only).0,
+        None => read_shard_checkpoints(cache_dir),
+    };
     if installed_set.is_complete() {
         match pending.gc(instance_id, &installed_set).await {
             Ok(0) => {}
@@ -5931,12 +6207,17 @@ async fn run_staged_fold_scoped(
 
     info!(
         "Staged fold installed {} shard(s) ({} busy, {} retained): staged_byte_sum={}, \
-         staged_range_count={}",
+         staged_range_count={}{}",
         summary.installed.len(),
         summary.busy.len(),
         summary.retained.len(),
         installed_set.staged_byte_sum(),
-        installed_set.staged_range_count()
+        installed_set.staged_range_count(),
+        if only.is_some() {
+            " (the named shards only)"
+        } else {
+            ""
+        }
     );
     // Some shards installed AND at least one refused its own ledger read. Reported as a retain,
     // which is what `FoldOutcome::Retained`'s doc already requires: the completion stamp consumes
@@ -7937,6 +8218,25 @@ pub(crate) fn rotation_evidence(cache_dir: &Path) -> Option<u64> {
     }
     checkpoints.stalest_age_secs()
 }
+/// [`rotation_evidence`] from the last `st_size` pass's aggregate while it is fresh and holds
+/// the figure ([`crate::st_size_fold::read_fresh_aggregate`]), and from the checkpoint set
+/// otherwise; the flag is `true` when the aggregate supplied it.
+///
+/// For every checkpoint the aggregate saw, its age is never younger than a full read's: a
+/// staged install after it only makes the true stalest age smaller. A checkpoint created or made
+/// unreadable after the aggregate was written is not seen, and a full read would give a younger
+/// age or `None` for it. So the readiness record is this function's only reader, and
+/// `JournalConsolidator::maintain_staged_authority` re-reads the set ([`rotation_evidence`])
+/// before acting on a `Permitted` verdict computed from the aggregate. The staged fold's scanner
+/// gate reads the set.
+pub(crate) fn rotation_evidence_preferring_aggregate(cache_dir: &Path) -> (Option<u64>, bool) {
+    match crate::st_size_fold::read_fresh_aggregate(cache_dir)
+        .and_then(|a| a.stalest_staged_age_secs(now_nanos()))
+    {
+        Some(age) => (Some(age), true),
+        None => (rotation_evidence(cache_dir), false),
+    }
+}
 
 /// [`rotation_complete`] over evidence read `elapsed_secs` ago.
 ///
@@ -7962,6 +8262,50 @@ fn age_secs(scanned_at_nanos: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A checkpoint lock file unlinked between the caller's open and its `flock` (a reap of the
+    /// shard) must not leave the caller holding an inode the path no longer names: a later
+    /// opener of the path would lock a fresh inode and both would hold the lock.
+    ///
+    /// The test unlinks the path inside [`lock_checkpoint_document`], after its open, then
+    /// opens the path itself and tries the lock. The lock must be busy, which holds only if the
+    /// call reopened the path and locked what it names now.
+    ///
+    /// RED SIDE: with [`CHECKPOINT_LOCK_SKIPS_RECHECK`] set, the call keeps the unlinked inode
+    /// and the test's own try-lock succeeds.
+    #[test]
+    fn a_checkpoint_lock_unlinked_before_its_flock_is_reopened() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let shard = Shard::new("gone", "ab");
+        let path = StagedShardCheckpoint::path(dir, &shard).with_extension("json.lock");
+        let unlinked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (hook_path, hook_flag) = (path.clone(), unlinked.clone());
+        CHECKPOINT_LOCK_AFTER_OPEN.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::remove_file(&hook_path).unwrap();
+                hook_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }));
+        });
+        let held = lock_checkpoint_document(dir, &shard).expect("the lock is taken");
+        assert!(
+            unlinked.load(std::sync::atomic::Ordering::SeqCst),
+            "precondition: the lock file was unlinked between the open and the flock"
+        );
+        let other = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        let second_holder = fs4::FileExt::try_lock(&other).is_ok();
+        assert!(
+            !second_holder,
+            "A SECOND OPENER OF {path:?} TOOK THE CHECKPOINT LOCK while the first caller held \
+             it: the first caller kept an inode the path no longer names"
+        );
+        drop(held);
+    }
 
     /// Past [`REMOVAL_DEBIT_MAX_ENTRIES`] distinct shards (17 buckets), the merge keeps every
     /// shard's debit: nothing is dropped, and the merge is counted.
@@ -9970,6 +10314,312 @@ mod tests {
             .unwrap()
             .set_modified(SystemTime::now() - by)
             .unwrap();
+    }
+
+    /// D70: a dead owner's credit for a shard where it has no ledger file (its bucket deleted)
+    /// is post-cut forever, so its `.pending` never retires. After one visit of that shard the
+    /// owner's cut there covers the credit and the file retires.
+    ///
+    /// RED SIDE: no cut advance. `retire_if_nothing_uncut` keeps the file.
+    #[tokio::test]
+    async fn a_dead_owners_pending_credit_for_a_deleted_shard_retires_after_one_visit() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let ledger = WriteLedger::new(dir.to_path_buf(), "host:1".to_string());
+        let shard = Shard::new("gone", "ab");
+        let peer = pending_file_of(dir, "peer-host:4242");
+        append_raw(
+            &peer,
+            "{\"seq\":7,\"bucket\":\"gone\",\"l1\":\"ab\",\"bytes\":4096}\n",
+        );
+        // Another host's pid cannot be tested, so the rule is quiet for a day.
+        age_mtime(&peer, Duration::from_secs(25 * 60 * 60));
+        let outcome =
+            run_staged_fold_over_shards(dir, &ledger, "host:1", &BTreeSet::from([shard.clone()]))
+                .await;
+        installed(&outcome);
+        let set = read_shard_checkpoints(dir);
+        assert_eq!(
+            set.get(&shard)
+                .and_then(|c| c.staged_fold_cut.get("peer-host:4242"))
+                .copied(),
+            Some(7),
+            "THE DEAD OWNER'S CUT DID NOT ADVANCE OVER ITS CREDIT for the shard it has no ledger \
+             file in"
+        );
+        let (retired, _) = crate::journal_consolidator::reap_dead_instance_pending_files(
+            dir,
+            &["host-of-this-test".to_string()],
+            std::process::id(),
+            crate::journal_consolidator::DEAD_INSTANCE_TEMP_GRACE,
+            crate::journal_consolidator::FOREIGN_PENDING_REAP_GRACE,
+            SystemTime::now(),
+        );
+        assert_eq!(
+            retired, 1,
+            "THE DEAD OWNER'S .pending WAS KEPT after one visit"
+        );
+        assert!(
+            !peer.exists(),
+            "the reaper reported a retirement but the file is still there"
+        );
+    }
+
+    /// The guard: an owner the rule does not judge dead keeps its cut and its file.
+    #[tokio::test]
+    async fn a_live_owners_pending_credit_for_a_shard_without_its_ledger_file_is_kept() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let ledger = WriteLedger::new(dir.to_path_buf(), "host:1".to_string());
+        let shard = Shard::new("gone", "ab");
+        let peer = pending_file_of(dir, "peer-host:4242");
+        append_raw(
+            &peer,
+            "{\"seq\":7,\"bucket\":\"gone\",\"l1\":\"ab\",\"bytes\":4096}\n",
+        );
+        let outcome =
+            run_staged_fold_over_shards(dir, &ledger, "host:1", &BTreeSet::from([shard.clone()]))
+                .await;
+        installed(&outcome);
+        let set = read_shard_checkpoints(dir);
+        assert!(
+            set.get(&shard).is_some(),
+            "fixture precondition: the visit installed the shard"
+        );
+        assert_eq!(
+            set.get(&shard)
+                .and_then(|c| c.staged_fold_cut.get("peer-host:4242"))
+                .copied(),
+            None,
+            "a live owner's cut was advanced"
+        );
+        // Quiet for a day, so the reaper's own liveness arm passes it: only the cut decides.
+        age_mtime(&peer, Duration::from_secs(25 * 60 * 60));
+        let (retired, _) = crate::journal_consolidator::reap_dead_instance_pending_files(
+            dir,
+            &["host-of-this-test".to_string()],
+            std::process::id(),
+            crate::journal_consolidator::DEAD_INSTANCE_TEMP_GRACE,
+            crate::journal_consolidator::FOREIGN_PENDING_REAP_GRACE,
+            SystemTime::now(),
+        );
+        assert_eq!(
+            retired, 0,
+            "a .pending whose credit no cut covers was retired"
+        );
+        assert!(
+            peer.exists(),
+            "a .pending whose credit no cut covers was removed"
+        );
+    }
+
+    /// The fold's summary, whether or not the pass retained a shard.
+    fn summary_of(outcome: &FoldOutcome) -> &FoldPassSummary {
+        match outcome {
+            FoldOutcome::Installed(s) | FoldOutcome::Retained(_, s) => s,
+        }
+    }
+
+    /// The other-host reaper over `dir`, as the proxy runs it at startup.
+    fn reap_foreign_pending(dir: &Path) -> u64 {
+        crate::journal_consolidator::reap_dead_instance_pending_files(
+            dir,
+            &["host-of-this-test".to_string()],
+            std::process::id(),
+            crate::journal_consolidator::DEAD_INSTANCE_TEMP_GRACE,
+            crate::journal_consolidator::FOREIGN_PENDING_REAP_GRACE,
+            SystemTime::now(),
+        )
+        .0
+    }
+
+    /// W1040 (b): a dead owner whose ledger file in the shard the listing could not `stat` keeps
+    /// its cut there and its `.pending`. The file is a symlink to itself, which `stat` answers
+    /// with `ELOOP` whoever runs the test, root included: a stand-in for a transient `EACCES` or
+    /// `ESTALE` on the shared volume.
+    ///
+    /// RED SIDE: the listing skipped the entry without counting it, the read was complete
+    /// without the owner, its cut advanced over credit 7 and the reaper deleted the file.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_dead_owner_whose_ledger_file_the_listing_could_not_stat_keeps_its_cut_and_file() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let ledger = WriteLedger::new(dir.to_path_buf(), "host:1".to_string());
+        let shard = Shard::new("gone", "ab");
+        let peer = pending_file_of(dir, "peer-host:4242");
+        append_raw(
+            &peer,
+            "{\"seq\":7,\"bucket\":\"gone\",\"l1\":\"ab\",\"bytes\":4096}\n",
+        );
+        age_mtime(&peer, Duration::from_secs(25 * 60 * 60));
+        let ledger_file = WriteLedger::shard_ledger_path(dir, "gone", "ab", "peer-host:4242");
+        std::fs::create_dir_all(ledger_file.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&ledger_file, &ledger_file).unwrap();
+        let err = std::fs::metadata(&ledger_file)
+            .expect_err("fixture precondition: the owner's ledger entry must not stat");
+        assert_ne!(
+            err.kind(),
+            std::io::ErrorKind::NotFound,
+            "fixture precondition: the entry's stat must fail other than NotFound"
+        );
+        let outcome =
+            run_staged_fold_over_shards(dir, &ledger, "host:1", &BTreeSet::from([shard.clone()]))
+                .await;
+        let summary = summary_of(&outcome);
+        let cut = read_shard_checkpoints(dir)
+            .get(&shard)
+            .and_then(|c| c.staged_fold_cut.get("peer-host:4242"))
+            .copied();
+        assert_eq!(
+            cut, None,
+            "THE DEAD OWNER'S CUT ADVANCED OVER ITS CREDIT although its ledger file in the shard \
+             could not be stat'ed: retained {:?}",
+            summary.retained
+        );
+        assert!(
+            summary
+                .retained
+                .iter()
+                .any(|(s, r)| s == &shard && *r == FoldRetainReason::LedgerFileUnreadable),
+            "the visit must retain the shard on its short listing: retained {:?}",
+            summary.retained
+        );
+        assert_eq!(
+            reap_foreign_pending(dir),
+            0,
+            "THE DEAD OWNER'S .pending WAS RETIRED although no cut covers its credit"
+        );
+        assert!(peer.exists(), "the dead owner's .pending was removed");
+    }
+
+    /// W1040 (b2): a dead owner whose ledger file in the shard holds no header and no
+    /// seq-bearing line (a file created and never written) is absent from a COMPLETE read's
+    /// seqs, but the file is there: its cut stays and its `.pending` is kept. The read is
+    /// complete, so only the direct `stat` of the owner's ledger path decides this case.
+    ///
+    /// RED SIDE: absence from the read's seqs was taken as "no ledger file", the cut advanced to
+    /// 7 and the reaper deleted the file.
+    #[tokio::test]
+    async fn a_dead_owner_with_an_empty_ledger_file_in_the_shard_keeps_its_cut_and_file() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let ledger = WriteLedger::new(dir.to_path_buf(), "host:1".to_string());
+        let shard = Shard::new("gone", "ab");
+        let peer = pending_file_of(dir, "peer-host:4242");
+        append_raw(
+            &peer,
+            "{\"seq\":7,\"bucket\":\"gone\",\"l1\":\"ab\",\"bytes\":4096}\n",
+        );
+        age_mtime(&peer, Duration::from_secs(25 * 60 * 60));
+        let ledger_file = WriteLedger::shard_ledger_path(dir, "gone", "ab", "peer-host:4242");
+        std::fs::create_dir_all(ledger_file.parent().unwrap()).unwrap();
+        std::fs::write(&ledger_file, b"").unwrap();
+        let outcome =
+            run_staged_fold_over_shards(dir, &ledger, "host:1", &BTreeSet::from([shard.clone()]))
+                .await;
+        let summary = installed(&outcome);
+        assert!(
+            summary
+                .installed
+                .iter()
+                .any(|c| c.bucket == "gone" && c.l1 == "ab"),
+            "fixture precondition: the read was complete and the visit installed the shard, so \
+             the cut decision was reached; installed {:?}",
+            summary.installed
+        );
+        let cut = read_shard_checkpoints(dir)
+            .get(&shard)
+            .and_then(|c| c.staged_fold_cut.get("peer-host:4242"))
+            .copied();
+        assert_eq!(
+            cut, None,
+            "THE DEAD OWNER'S CUT ADVANCED OVER ITS CREDIT although its ledger file in the shard \
+             exists"
+        );
+        assert_eq!(
+            reap_foreign_pending(dir),
+            0,
+            "THE DEAD OWNER'S .pending WAS RETIRED although no cut covers its credit"
+        );
+        assert!(peer.exists(), "the dead owner's .pending was removed");
+    }
+
+    /// W1040 F1: a dead owner with no ledger file in a shard whose ledger directory exists and
+    /// holds another instance's file (the state after the owner's header-only file was reaped
+    /// while another instance still writes the shard) has its cut advanced and its `.pending`
+    /// retired. The directory exists, so only `ledger_file_confirmed_absent`'s `lstat` of the
+    /// owner's own path decides this case; the deleted-shard guard reaches the same rule through a
+    /// directory that is missing.
+    ///
+    /// RED SIDE: an `lstat` that answers for anything but the owner's own path (the shard
+    /// directory, say) answers `Ok`, so the cut stays and the file is kept, while the
+    /// deleted-shard guard still passes.
+    #[tokio::test]
+    async fn a_dead_owners_pending_credit_for_a_shard_another_instance_still_writes_retires() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let ledger = WriteLedger::new(dir.to_path_buf(), "host:1".to_string());
+        publish_staged_range(dir, &ledger, "bucket/first.bin", 4096).await;
+        let shard = shard_for("bucket/first.bin");
+        let other_file = WriteLedger::shard_ledger_path(dir, &shard.bucket, &shard.l1, "host:1");
+        let owner_file =
+            WriteLedger::shard_ledger_path(dir, &shard.bucket, &shard.l1, "peer-host:4242");
+        assert!(
+            other_file.is_file(),
+            "fixture precondition: another instance's ledger file is in the shard directory"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&owner_file)
+                .map_err(|e| e.kind())
+                .err(),
+            Some(std::io::ErrorKind::NotFound),
+            "fixture precondition: the dead owner has no ledger file in the shard"
+        );
+        let peer = pending_file_of(dir, "peer-host:4242");
+        append_raw(
+            &peer,
+            &format!(
+                "{{\"seq\":7,\"bucket\":\"{}\",\"l1\":\"{}\",\"bytes\":4096}}\n",
+                shard.bucket, shard.l1
+            ),
+        );
+        age_mtime(&peer, Duration::from_secs(25 * 60 * 60));
+        let outcome =
+            run_staged_fold_over_shards(dir, &ledger, "host:1", &BTreeSet::from([shard.clone()]))
+                .await;
+        let summary = installed(&outcome);
+        assert!(
+            summary
+                .installed
+                .iter()
+                .any(|c| c.bucket == shard.bucket && c.l1 == shard.l1),
+            "fixture precondition: the read was complete and the visit installed the shard, so \
+             the cut decision was reached; installed {:?}",
+            summary.installed
+        );
+        let set = read_shard_checkpoints(dir);
+        assert_eq!(
+            set.staged_byte_sum(),
+            4096,
+            "fixture precondition: the visit read the other instance's ledger file"
+        );
+        let cut = set
+            .get(&shard)
+            .and_then(|c| c.staged_fold_cut.get("peer-host:4242"))
+            .copied();
+        assert_eq!(
+            cut,
+            Some(7),
+            "THE DEAD OWNER'S CUT DID NOT ADVANCE OVER ITS CREDIT although its ledger file is \
+             absent from a shard directory that exists"
+        );
+        let retired = reap_foreign_pending(dir);
+        assert!(
+            !peer.exists(),
+            "THE DEAD OWNER'S .pending WAS KEPT although its cut covers its credit (reaper \
+             retired {retired})"
+        );
     }
 
     /// `path` with `suffix` appended to its file name.
@@ -15651,7 +16301,7 @@ mod tests {
     ///    the half of this rule that is easiest to lose.
     ///
     /// A repo-wide prohibition would be wrong rather than merely strict: `metadata_cache.rs`'s
-    /// `max_entries` and `ram_cache.rs`'s access-count fixtures use the same number for unrelated
+    /// `max_entries` and other access-count fixtures use the same number for unrelated
     /// reasons, and a guard that fails on those would be turned off rather than obeyed.
     ///
     /// # How to make this fail
@@ -16273,6 +16923,13 @@ mod tests {
                     installed(
                         &run_staged_fold_over_shards(&hook_dir, &hook_a, "host:1", &only_s2).await,
                     );
+                    // A scoped pass's GC reads its own shards' cuts only (W1034), so host:1's
+                    // records of S, which host:2's install covers, are dropped by a GC over the
+                    // whole set, as host:1's next periodic pass makes.
+                    PendingStore::new(hook_dir.clone())
+                        .gc("host:1", &read_shard_checkpoints(&hook_dir))
+                        .await
+                        .expect("host:1's GC over the whole set");
                 })
             }),
         );
@@ -16385,6 +17042,13 @@ mod tests {
                     installed(
                         &run_staged_fold_over_shards(&hook_dir, &hook_a, "host:1", &only_s2).await,
                     );
+                    // A scoped pass's GC reads its own shards' cuts only (W1034), so host:1's
+                    // records of S, which host:2's install covers, are dropped by a GC over the
+                    // whole set, as host:1's next periodic pass makes.
+                    PendingStore::new(hook_dir.clone())
+                        .gc("host:1", &read_shard_checkpoints(&hook_dir))
+                        .await
+                        .expect("host:1's GC over the whole set");
                 })
             }),
         );

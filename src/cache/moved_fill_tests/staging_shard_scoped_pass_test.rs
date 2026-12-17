@@ -35,8 +35,6 @@ async fn manager_with(cache_dir: &Path, budget: Duration, max_cache_size: u64) -
     }
     let m = CacheManager::new_with_shared_storage(
         cache_dir.to_path_buf(),
-        false,
-        0,
         max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -60,7 +58,6 @@ async fn manager_with(cache_dir: &Path, budget: Duration, max_cache_size: u64) -
         1_048_576,
         false,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     );
     let _ = m.create_configured_disk_cache_manager();

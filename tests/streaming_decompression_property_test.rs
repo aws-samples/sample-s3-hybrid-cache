@@ -53,11 +53,11 @@ fn prop_streaming_decompression_byte_identity() {
         rt.block_on(async {
             let temp_dir = tempfile::TempDir::new().unwrap();
             let cache_manager =
-                DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+                DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
             cache_manager.initialize().await.unwrap();
 
             // Compress the data with LZ4
-            let mut compression_handler = CompressionHandler::new(0, true);
+            let mut compression_handler = CompressionHandler::new(true);
             let compression_result = compression_handler
                 .compress_with_algorithm(&original_data, CompressionAlgorithm::Lz4)
                 .unwrap();

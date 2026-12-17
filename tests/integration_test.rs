@@ -42,10 +42,10 @@ fn test_basic_module_instantiation() {
 
     // Cache Manager
     let cache_dir = PathBuf::from("/tmp/test_cache");
-    let _cache_manager = CacheManager::new_with_defaults(cache_dir, false, 0);
+    let _cache_manager = CacheManager::new_with_defaults(cache_dir);
 
     // Compression Handler
-    let _compression_handler = CompressionHandler::new(1024, true);
+    let _compression_handler = CompressionHandler::new(true);
 
     // Connection Pool Manager
     let _pool_manager =

@@ -1751,7 +1751,6 @@ impl AdmissionProxy {
         // PUT admission checks Content-Length against this field, not the cache manager's, so
         // the 10 GiB default would refuse every PUT once usage nears it.
         config.cache.max_cache_size = max_cache_size;
-        config.cache.ram_cache_enabled = false;
         config.cache.read_cache_enabled = true;
         if args.fill_mode == FillMode::Staging {
             config.cache.write_cache_enabled = true;
@@ -2021,8 +2020,6 @@ async fn main() {
     // hardcode 10 GiB / 95 / 80 and expose none of the three).
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         args.cache_dir.clone(),
-        false, // ram_cache_enabled — irrelevant to disk eviction/admission cost
-        0,     // max_ram_cache_size
         max_cache_size,
         // TinyLFU, the only algorithm (R10.1 deleted LRU). Every eviction and admission
         // figure recorded from this harness before that deletion was taken under LRU, so
@@ -2056,7 +2053,6 @@ async fn main() {
         1_048_576,
         false,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     ));
 

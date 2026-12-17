@@ -47,11 +47,17 @@ pub struct S3Client {
     /// and shared (via `Arc`) with the `CustomHttpsConnector`. Held here so the
     /// IP-distribution rewrite can be skipped for matched targets (task 4.2).
     upstream_overrides: Arc<UpstreamOverrides>,
-    /// In-flight buffered-byte ledger, consulted before buffering a response
-    /// body when `allow_streaming == false` (Requirement: IMA 4.5). Defaults
-    /// to a disabled ledger when constructed via `S3Client::new` without an
-    /// explicit ledger (see `with_inflight_ledger`), matching pre-feature
-    /// behaviour.
+    /// In-flight buffered-byte ledger. A buffered fetch (`allow_streaming == false`) whose
+    /// caller holds a reservation covering the range it requests sets `body_reserved_by_caller`,
+    /// and the client reserves only what the body holds past that range, until the bytes are
+    /// dropped (`collect_buffered_body`). Every production buffered fetch but the hedge arm
+    /// (`hedged_fetch`) does: its caller
+    /// reserves before the request is sent and holds the reservation until the bytes have
+    /// been sent to the client. Any other buffered fetch reserves its declared
+    /// `Content-Length` while the body is collected, on the pinned and unpinned paths alike,
+    /// and releases it when the collection returns (Requirement: IMA 4.5). Defaults to a
+    /// disabled ledger when constructed via `S3Client::new` without an explicit ledger (see
+    /// `with_inflight_ledger`), matching pre-feature behaviour.
     inflight_ledger: Arc<crate::inflight_ledger::InflightLedger>,
     /// Connector clone used only by `probe_unhealthy_ips` to dial an excluded IP
     /// directly. The connector handed to hyper is moved into the `Client`, and
@@ -118,8 +124,14 @@ pub struct S3RequestContext {
     pub request_size: Option<u64>,
     pub operation_type: Option<String>,
     pub allow_streaming: bool, // If false, always buffer response
+    /// `Some(n)`: the caller holds `n` bytes of in-flight ledger reservation for this fetch,
+    /// taken before the request is sent, so `S3Client` reserves only what the buffered
+    /// response body holds past `n` or the length of the range this request's `Range` header
+    /// asks for, whichever is smaller, such as a `200` with the whole object
+    /// (`S3Client::collect_buffered_body`). `None`: the caller holds none. Read only when
+    /// `allow_streaming` is false.
+    pub body_reserved_by_caller: Option<u64>,
 }
-
 /// S3 response body - either buffered or streaming
 pub enum S3ResponseBody {
     /// Fully buffered response (for small responses, errors, metadata)
@@ -159,15 +171,26 @@ impl S3ResponseBody {
 /// between frames, as `TeeStream`'s watchdog is on the streamed paths, so the same upstream
 /// silence fails a buffered fetch and a streamed one alike, and a slow body that keeps moving
 /// is never cut. `forward_request`'s ladder retries the `TimeoutError` like any other timeout.
-pub(crate) async fn collect_body_within_idle<B>(
+pub(crate) async fn collect_body_within_idle<B>(body: B, idle_timeout: Duration) -> Result<Bytes>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    collect_body_admitting(body, idle_timeout, |_| Ok(())).await
+}
+/// [`collect_body_within_idle`], calling `admit` with the number of bytes collected so far
+/// after each data frame. An `Err` from `admit` ends the collection with that error.
+async fn collect_body_admitting<B>(
     mut body: B,
     idle_timeout: Duration,
+    mut admit: impl FnMut(u64) -> Result<()>,
 ) -> Result<Bytes>
 where
     B: hyper::body::Body<Data = Bytes> + Unpin,
     B::Error: std::fmt::Display,
 {
     let mut chunks: Vec<Bytes> = Vec::new();
+    let mut collected: u64 = 0;
     loop {
         let frame = match tokio::time::timeout(idle_timeout, body.frame()).await {
             Err(_) => {
@@ -187,7 +210,9 @@ where
         };
         if let Ok(data) = frame.into_data() {
             if !data.is_empty() {
+                collected = collected.saturating_add(data.len() as u64);
                 chunks.push(data);
+                admit(collected)?;
             }
         }
     }
@@ -204,6 +229,41 @@ where
     })
 }
 
+/// The length of the range a `Range` header asks for, `bytes=A-B` or `bytes=-N`; 0 for any
+/// other form, or none. A caller-reserved fetch is covered for at most this
+/// (`S3Client::collect_buffered_body`).
+fn requested_range_len(headers: &HashMap<String, String>) -> u64 {
+    let Some(spec) = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("range"))
+        .and_then(|(_, value)| value.trim().strip_prefix("bytes="))
+    else {
+        return 0;
+    };
+    let Some((first, last)) = spec.split_once('-') else {
+        return 0;
+    };
+    let (first, last) = (first.trim(), last.trim());
+    if first.is_empty() {
+        return last.parse().unwrap_or(0);
+    }
+    match (first.parse::<u64>(), last.parse::<u64>()) {
+        (Ok(start), Ok(end)) if end >= start => (end - start).saturating_add(1),
+        _ => 0,
+    }
+}
+/// Collected bytes and the in-flight reservation of what they hold past the caller's range
+/// (`S3Client::collect_buffered_body`). The reservation ends when the last `Bytes` sharing
+/// them is dropped.
+struct ReservedBytes {
+    bytes: Bytes,
+    _excess: crate::inflight_ledger::Reservation,
+}
+impl AsRef<[u8]> for ReservedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
 /// S3 response from forwarded request
 pub struct S3Response {
     pub status: StatusCode,
@@ -932,6 +992,8 @@ impl S3Client {
         );
 
         // Send request through Hyper client
+        #[cfg(test)]
+        note_send();
         let response = tokio::time::timeout(self.request_timeout, client.request(request))
             .await
             .map_err(|_| ProxyError::TimeoutError("Request timeout".to_string()))?
@@ -992,26 +1054,11 @@ impl S3Client {
         let response_body = if should_stream {
             Some(S3ResponseBody::Streaming(body))
         } else {
-            // Buffering_Site (allow_streaming == false): reserve against the
-            // in-flight ledger before collecting. A declared content_length is
-            // used as the reservation size; a body with no declared length (or
-            // a lying one) is still bounded because collection cannot exceed
-            // the actual bytes on the wire, but we reserve what we know up
-            // front so the Admission_Check happens before allocation.
+            // Buffering_Site (allow_streaming == false): see `collect_buffered_body`.
             // Requirements: IMA 1.2, 1.3, 2.1, 2.5, 4.5
-            let reserve_bytes = content_length.unwrap_or(0);
-            let _reservation = match self.inflight_ledger.try_reserve(reserve_bytes) {
-                Some(r) => r,
-                None => {
-                    return Err(ProxyError::InflightCeilingExceeded {
-                        ceiling_bytes: self.inflight_ledger.ceiling_bytes(),
-                        requested_bytes: reserve_bytes,
-                    });
-                }
-            };
-
-            let body_bytes = collect_body_within_idle(body, self.upstream_idle_timeout).await?;
-
+            let body_bytes = self
+                .collect_buffered_body(context, content_length, body)
+                .await?;
             if body_bytes.is_empty() {
                 None
             } else {
@@ -1036,6 +1083,86 @@ impl S3Client {
         );
 
         Ok(response)
+    }
+
+    /// The reservation of `content_length` bytes (0 when none) a buffered body
+    /// (`allow_streaming == false`) whose caller holds none takes while it is collected,
+    /// released when the collection returns. A refusal is `InflightCeilingExceeded`; it is
+    /// taken after the response head has arrived.
+    fn reserve_buffered_collection(
+        &self,
+        content_length: Option<u64>,
+    ) -> Result<crate::inflight_ledger::Reservation> {
+        let reserve_bytes = content_length.unwrap_or(0);
+        match self.inflight_ledger.try_reserve(reserve_bytes) {
+            Some(reservation) => Ok(reservation),
+            None => Err(ProxyError::InflightCeilingExceeded {
+                ceiling_bytes: self.inflight_ledger.ceiling_bytes(),
+                requested_bytes: reserve_bytes,
+            }),
+        }
+    }
+    /// Collect a buffered body (`allow_streaming == false`) under the in-flight ledger.
+    ///
+    /// A fetch whose caller holds no reservation reserves its declared `Content-Length` while
+    /// the body is collected (`reserve_buffered_collection`). One whose caller does
+    /// (`body_reserved_by_caller`) is covered for the length of the range it requests or the
+    /// caller's reservation, whichever is smaller, and only that: an answer holding more, such
+    /// as a `200` with the whole object, reserves the excess
+    /// here. The declared excess is reserved before the body is read, and a body with no
+    /// `Content-Length` reserves each byte past the range as it arrives. The excess reservation
+    /// rides on the returned bytes, so it is held until they have been sent. A refusal is
+    /// `InflightCeilingExceeded`, which the client receives as `503 SlowDown`.
+    async fn collect_buffered_body(
+        &self,
+        context: &S3RequestContext,
+        content_length: Option<u64>,
+        body: Incoming,
+    ) -> Result<Bytes> {
+        let Some(caller_reserved) = context.body_reserved_by_caller else {
+            let _reservation = self.reserve_buffered_collection(content_length)?;
+            return collect_body_within_idle(body, self.upstream_idle_timeout).await;
+        };
+        let ledger = &self.inflight_ledger;
+        if ledger.is_disabled() {
+            return collect_body_within_idle(body, self.upstream_idle_timeout).await;
+        }
+        let covered = requested_range_len(&context.headers).min(caller_reserved);
+        let mut excess = match content_length.map_or(0, |len| len.saturating_sub(covered)) {
+            0 => None,
+            declared => Some(self.reserve_buffered_collection(Some(declared))?),
+        };
+        let bytes = collect_body_admitting(body, self.upstream_idle_timeout, |collected| {
+            let needed = collected.saturating_sub(covered);
+            let held = excess.as_ref().map_or(0, |r| r.held_bytes());
+            if needed <= held {
+                return Ok(());
+            }
+            let admitted = match excess.as_mut() {
+                Some(reservation) => reservation.try_grow(needed - held),
+                None => {
+                    excess = ledger.try_reserve(needed);
+                    excess.is_some()
+                }
+            };
+            if admitted {
+                Ok(())
+            } else {
+                ledger.record_aborted_accumulation();
+                Err(ProxyError::InflightCeilingExceeded {
+                    ceiling_bytes: ledger.ceiling_bytes(),
+                    requested_bytes: needed,
+                })
+            }
+        })
+        .await?;
+        Ok(match excess {
+            Some(excess) if excess.held_bytes() > 0 => Bytes::from_owner(ReservedBytes {
+                bytes,
+                _excess: excess,
+            }),
+            _ => bytes,
+        })
     }
 
     /// Try to forward a single request to S3 using Hyper client
@@ -1185,6 +1312,8 @@ impl S3Client {
         }
 
         // Send request through Hyper client (handles connection pooling automatically)
+        #[cfg(test)]
+        note_send();
         let response = tokio::time::timeout(self.request_timeout, client.request(request))
             .await
             .map_err(|_| ProxyError::TimeoutError("Request timeout".to_string()))?
@@ -1263,8 +1392,10 @@ impl S3Client {
                 "Buffering response body (Content-Length: {:?} bytes)",
                 content_length
             );
-            let body_bytes = collect_body_within_idle(body, self.upstream_idle_timeout).await?;
-
+            // Buffering_Site, as on the pinned path: see `collect_buffered_body`.
+            let body_bytes = self
+                .collect_buffered_body(context, content_length, body)
+                .await?;
             if body_bytes.is_empty() {
                 None
             } else {
@@ -1857,6 +1988,7 @@ pub fn build_s3_request_context(
         request_size,
         operation_type: None,
         allow_streaming: true, // Stream by default — buffering delays time-to-first-byte
+        body_reserved_by_caller: None,
     }
 }
 
@@ -1904,6 +2036,7 @@ pub(crate) fn build_s3_request_context_with_operation(
         request_size,
         operation_type,
         allow_streaming: true, // Enable streaming for bypass operations
+        body_reserved_by_caller: None,
     }
 }
 
@@ -2919,6 +3052,24 @@ mod tests {
     }
 }
 
+// Test-only: run synchronously at each send, before the send's future is first polled.
+// `lost_connection_tests` installs one so a paused-clock test can hold the clock still
+// while a loopback connection is still in the kernel. Thread-local because each
+// `#[tokio::test]` runs its current-thread runtime on its own thread.
+#[cfg(test)]
+thread_local! {
+    static SEND_HOOK: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn note_send() {
+    let hook = SEND_HOOK.with(|h| h.borrow().clone());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 #[cfg(test)]
 mod lost_connection_tests {
     //! The lost-connection retry and the idle timeout, against a loopback "S3" that
@@ -2945,9 +3096,21 @@ mod lost_connection_tests {
         port: u16,
         accepts: Arc<AtomicUsize>,
         // Read only by the Linux-only tests below, so `dead_code` fires elsewhere.
-        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        #[cfg_attr(
+            not(target_os = "linux"),
+            allow(
+                dead_code,
+                reason = "read only by the Linux-only tests; no gate lints another target, so an expect there would go unchecked"
+            )
+        )]
         arrived_on: Arc<std::sync::Mutex<Vec<std::net::IpAddr>>>,
-        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        #[cfg_attr(
+            not(target_os = "linux"),
+            allow(
+                dead_code,
+                reason = "read only by the Linux-only tests; no gate lints another target, so an expect there would go unchecked"
+            )
+        )]
         dropped: Arc<AtomicUsize>,
     }
 
@@ -3084,6 +3247,7 @@ mod lost_connection_tests {
             request_size: None,
             operation_type: None,
             allow_streaming: false,
+            body_reserved_by_caller: None,
         }
     }
 
@@ -3172,10 +3336,88 @@ mod lost_connection_tests {
         );
     }
 
+    /// The longest a [`Handshake`] holds the clock for one step, in wall time. Only a broken
+    /// ladder or fixture reaches it (a send that never reaches the server); the clock then
+    /// moves on and the test's own assertions report what happened.
+    const HANDSHAKE_CAP: Duration = Duration::from_secs(60);
+
+    /// Holds a paused clock still while the kernel still has work for a loopback
+    /// connection. With `start_paused`, tokio advances the clock whenever every task is
+    /// idle, and a connect or a request still being delivered over loopback leaves every
+    /// task idle: under load the 30 s request timer could fire before the server saw the
+    /// connection at all (`accepts` 0). A blocking task inhibits that auto-advance until it
+    /// returns (tokio's `BlockingSchedule` on a current-thread runtime), so each step below
+    /// holds one until the server has seen what the client sent.
+    #[derive(Default)]
+    struct Handshake {
+        /// (sends the client started, request heads the server has read)
+        seen: std::sync::Mutex<(usize, usize)>,
+        changed: std::sync::Condvar,
+    }
+
+    impl Handshake {
+        /// Holds the clock until `done(sends, heads)`, or `HANDSHAKE_CAP` of wall time.
+        fn hold_until(self: &Arc<Self>, done: impl Fn(usize, usize) -> bool + Send + 'static) {
+            let me = Arc::clone(self);
+            drop(tokio::task::spawn_blocking(move || {
+                let seen = me.seen.lock().unwrap();
+                let _ = me
+                    .changed
+                    .wait_timeout_while(seen, HANDSHAKE_CAP, |(sends, heads)| {
+                        !done(*sends, *heads)
+                    });
+            }));
+        }
+
+        /// The client starts a send: hold the clock until the server has read its head.
+        fn on_send(self: &Arc<Self>) {
+            let sends = {
+                let mut seen = self.seen.lock().unwrap();
+                seen.0 += 1;
+                seen.0
+            };
+            self.changed.notify_all();
+            self.hold_until(move |_, heads| heads >= sends);
+        }
+
+        /// The server has read one request head.
+        fn on_head(&self) {
+            self.seen.lock().unwrap().1 += 1;
+            self.changed.notify_all();
+        }
+
+        /// The server is about to drop a connection: hold the clock until the client has
+        /// seen the loss and started its next send.
+        fn hold_until_next_send(self: &Arc<Self>) {
+            let sends = self.seen.lock().unwrap().0;
+            self.hold_until(move |now, _| now > sends);
+        }
+
+        /// Calls `on_send` at each of this thread's sends until the guard drops.
+        fn install(self: &Arc<Self>) -> SendHookGuard {
+            let me = Arc::clone(self);
+            super::SEND_HOOK
+                .with(|h| *h.borrow_mut() = Some(std::rc::Rc::new(move || me.on_send())));
+            SendHookGuard
+        }
+    }
+
+    struct SendHookGuard;
+
+    impl Drop for SendHookGuard {
+        fn drop(&mut self) {
+            super::SEND_HOOK.with(|h| *h.borrow_mut() = None);
+        }
+    }
+
     /// Loopback upstream that holds its first three connections silent after reading the
     /// request head, drops the fourth `drop_after` after reading it, and holds every later one
-    /// silent. Returns the port and the accept count.
-    async fn start_black_hole_then_a_late_drop(drop_after: Duration) -> (u16, Arc<AtomicUsize>) {
+    /// silent. Reports each head read, and each drop, to `handshake`. Returns the port and the
+    /// accept count.
+    async fn start_black_hole_then_a_late_drop(
+        drop_after: Duration,
+        handshake: Arc<Handshake>,
+    ) -> (u16, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let accepts = Arc::new(AtomicUsize::new(0));
@@ -3183,6 +3425,7 @@ mod lost_connection_tests {
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
                 let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                let handshake = Arc::clone(&handshake);
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 16 * 1024];
                     let mut got = 0usize;
@@ -3192,8 +3435,10 @@ mod lost_connection_tests {
                             Ok(read) => got += read,
                         }
                     }
+                    handshake.on_head();
                     if n == 4 {
                         tokio::time::sleep(drop_after).await;
+                        handshake.hold_until_next_send();
                         return;
                     }
                     std::future::pending::<()>().await;
@@ -3206,11 +3451,17 @@ mod lost_connection_tests {
     /// at the 30 s request timeout, a connection lost just before the fourth send's deadline
     /// gets one replay on a fresh connection, and that replay times out. That is 5 sends and
     /// about 4 x 30 s + 30 s + 0.7 s of waits, the figure `forward_range_with_coordination`'s
-    /// comment states. Time is paused, so the 150 s costs no wall time.
+    /// comment states. Time is paused, so the 150 s costs no wall time; a [`Handshake`]
+    /// keeps the paused clock from moving while a send or a drop is still in the kernel.
     #[tokio::test(start_paused = true)]
     async fn a_black_holed_origin_ends_a_get_within_the_ladders_bound() {
-        let (port, accepts) =
-            start_black_hole_then_a_late_drop(Duration::from_millis(29_900)).await;
+        let handshake = Arc::new(Handshake::default());
+        let _hook = handshake.install();
+        let (port, accepts) = start_black_hole_then_a_late_drop(
+            Duration::from_millis(29_900),
+            Arc::clone(&handshake),
+        )
+        .await;
         let client = client_for(port, Duration::from_secs(55));
         let start = tokio::time::Instant::now();
         let error = failure(
@@ -3491,6 +3742,7 @@ mod lost_connection_tests {
             request_size: None,
             operation_type: None,
             allow_streaming: false,
+            body_reserved_by_caller: None,
         };
         let first = tokio::time::timeout(Duration::from_secs(10), client.try_forward_request(&get))
             .await
@@ -3560,6 +3812,7 @@ mod lost_connection_tests {
             request_size: None,
             operation_type: None,
             allow_streaming: false,
+            body_reserved_by_caller: None,
         };
         // Round robin: one pooled connection on each address, which the upstream drops
         // when it is reused.
@@ -3640,6 +3893,7 @@ mod lost_connection_tests {
             request_size: None,
             operation_type: None,
             allow_streaming: false,
+            body_reserved_by_caller: None,
         };
         let _ = tokio::time::timeout(Duration::from_secs(2), client.forward_request(context)).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3771,6 +4025,7 @@ mod lost_connection_tests {
             request_size: None,
             operation_type: None,
             allow_streaming: false,
+            body_reserved_by_caller: None,
         };
         let _ = tokio::time::timeout(Duration::from_secs(2), client.forward_request(context)).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3881,6 +4136,7 @@ mod lost_connection_tests {
             request_size: None,
             operation_type: None,
             allow_streaming: false,
+            body_reserved_by_caller: None,
         };
         client
             .forward_request_pinned(get(), Some(ip))
@@ -3998,6 +4254,120 @@ mod lost_connection_tests {
         }
         for kind in [ConnectionRefused, TimedOut, NotFound, PermissionDenied] {
             assert!(!is_lost_connection_io_kind(kind), "{kind:?}");
+        }
+    }
+    /// A caller-reserved buffered fetch whose answer has no `Content-Length` reserves each
+    /// byte past the range it asked for as the body arrives. The upstream answers `bytes=0-99`
+    /// with a chunked `200` of 2 MiB. Under a 4 MiB ceiling the collected body is held under a
+    /// reservation of all but the caller's 100 bytes until it is dropped; under a 1 MiB ceiling
+    /// the collection is refused with `InflightCeilingExceeded`. Vacuity traps: the first case
+    /// compares the ledger's `reserved_bytes` with the bytes buffered, not the status, and
+    /// both run under a configured ceiling with the caller's flag set, on a body that really has
+    /// no `Content-Length`. Both hold again for `bytes=0-18446744073709551615`, a range far
+    /// longer than the caller's 100 bytes, which is covered for those 100 only. Mutations that
+    /// must break it: collect a caller-reserved body without reserving its excess, or count it
+    /// covered for its range's length alone.
+    #[tokio::test]
+    async fn a_caller_reserved_body_with_no_content_length_counts_its_excess() {
+        const BODY: usize = 2 * 1024 * 1024;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16 * 1024];
+                    let mut got = 0usize;
+                    loop {
+                        match sock.read(&mut buf[got..]).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => got += n,
+                        }
+                        if buf[..got].windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let mut resp =
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+                    let chunk = vec![b'x'; 64 * 1024];
+                    for _ in 0..BODY / chunk.len() {
+                        resp.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+                        resp.extend_from_slice(&chunk);
+                        resp.extend_from_slice(b"\r\n");
+                    }
+                    resp.extend_from_slice(b"0\r\n\r\n");
+                    let _ = sock.write_all(&resp).await;
+                });
+            }
+        });
+        let mut config = ConnectionPoolConfig::default();
+        config.upstream_overrides.insert(
+            format!("127.0.0.1:{port}"),
+            UpstreamOverrideConfig {
+                scheme: UpstreamScheme::Http,
+                validate_tls: false,
+            },
+        );
+        for range in ["bytes=0-99", "bytes=0-18446744073709551615"] {
+            let get = S3RequestContext {
+                method: Method::GET,
+                uri: format!("http://127.0.0.1:{port}/bucket/key")
+                    .parse()
+                    .unwrap(),
+                headers: HashMap::from([("Range".to_string(), range.to_string())]),
+                body: None,
+                host: format!("127.0.0.1:{port}"),
+                request_size: None,
+                operation_type: None,
+                allow_streaming: false,
+                body_reserved_by_caller: Some(100),
+            };
+            for (ceiling, fits) in [(4 * 1024 * 1024, true), (1024 * 1024, false)] {
+                let ledger = Arc::new(crate::inflight_ledger::InflightLedger::new(ceiling));
+                let client = S3Client::new(&config, None)
+                    .expect("client builds")
+                    .with_inflight_ledger(Arc::clone(&ledger));
+                let result =
+                    tokio::time::timeout(Duration::from_secs(10), client.try_forward_request(&get))
+                        .await
+                        .expect("one fetch is bounded");
+                if fits {
+                    let response = result.expect("a 2 MiB body fits a 4 MiB ceiling");
+                    assert!(
+                        response.headers.keys().all(|k| k != "content-length"),
+                        "fixture: the answer carried a Content-Length"
+                    );
+                    let buffered = response
+                        .body
+                        .as_ref()
+                        .and_then(|b| b.as_bytes())
+                        .map_or(0, |b| b.len());
+                    assert_eq!(buffered, BODY, "fixture: the buffered body");
+                    assert_eq!(
+                    ledger.reserved_bytes(),
+                    BODY as u64 - 100,
+                    "A {buffered}-BYTE BUFFERED BODY ANSWERING {range}, OF WHICH THE CALLER RESERVED 100, IS HELD UNDER THIS MANY reserved_bytes"
+                );
+                    drop(response);
+                    assert_eq!(ledger.reserved_bytes(), 0, "the excess ends with the bytes");
+                } else {
+                    let buffered = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|r| r.body.as_ref())
+                        .and_then(|b| b.as_bytes())
+                        .map_or(0, |b| b.len());
+                    assert!(
+                    matches!(result, Err(ProxyError::InflightCeilingExceeded { .. })),
+                    "UNDER A 1 MiB CEILING A {buffered}-BYTE BODY ANSWERING {range} WAS COLLECTED, reserved_bytes {}",
+                    ledger.reserved_bytes()
+                );
+                    assert_eq!(
+                        ledger.reserved_bytes(),
+                        0,
+                        "the refused collection holds nothing"
+                    );
+                }
+            }
         }
     }
 }

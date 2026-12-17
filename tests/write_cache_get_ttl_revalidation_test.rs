@@ -21,8 +21,6 @@ fn create_cache_manager(
 ) -> CacheManager {
     CacheManager::new_with_shared_storage(
         cache_dir.to_path_buf(),
-        false,
-        0,
         1024 * 1024 * 1024,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -43,7 +41,6 @@ fn create_cache_manager(
         1_048_576,
         false,
         Duration::from_secs(10),
-        64,                                // ram_cache_shard_count
         std::time::Duration::from_secs(5), // upstream_first_byte_timeout
     )
 }
@@ -93,7 +90,7 @@ async fn get_ttl_zero_first_get_triggers_revalidation() {
 
     // THE FIX: synchronous transition before freshness check
     let transitioned = cache_manager
-        .refresh_write_cache_ttl(cache_key)
+        .refresh_write_cache_ttl(cache_key, None)
         .await
         .unwrap();
     assert!(transitioned);
@@ -131,11 +128,11 @@ async fn second_transition_is_noop() {
     store_write_cached_object(&cache_manager, cache_key).await;
 
     assert!(cache_manager
-        .refresh_write_cache_ttl(cache_key)
+        .refresh_write_cache_ttl(cache_key, None)
         .await
         .unwrap());
     assert!(!cache_manager
-        .refresh_write_cache_ttl(cache_key)
+        .refresh_write_cache_ttl(cache_key, None)
         .await
         .unwrap());
 }
@@ -160,7 +157,7 @@ async fn nonzero_get_ttl_remains_fresh_after_transition() {
     store_write_cached_object(&cache_manager, cache_key).await;
 
     let transitioned = cache_manager
-        .refresh_write_cache_ttl(cache_key)
+        .refresh_write_cache_ttl(cache_key, None)
         .await
         .unwrap();
     assert!(transitioned);
@@ -188,13 +185,13 @@ async fn read_cached_object_unaffected() {
 
     // Transition once (now read-cached)
     cache_manager
-        .refresh_write_cache_ttl(cache_key)
+        .refresh_write_cache_ttl(cache_key, None)
         .await
         .unwrap();
 
     // Second call is no-op
     let result = cache_manager
-        .refresh_write_cache_ttl(cache_key)
+        .refresh_write_cache_ttl(cache_key, None)
         .await
         .unwrap();
     assert!(!result, "Already-transitioned object should be a no-op");

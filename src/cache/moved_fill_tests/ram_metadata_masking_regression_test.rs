@@ -208,7 +208,7 @@ struct Fixture {
 
 async fn disk_instance(cache_dir: &Path) -> DiskCacheManager {
     // Compression off so `.bin` size arithmetic never depends on a ratio.
-    let manager = DiskCacheManager::new(cache_dir.to_path_buf(), false, 1024, false, 1_048_576);
+    let manager = DiskCacheManager::new(cache_dir.to_path_buf(), false, false, 1_048_576);
     manager
         .initialize()
         .await
@@ -245,7 +245,7 @@ impl Fixture {
         // `new_with_defaults` resolves `get_ttl`/`head_ttl` to an hour each and takes
         // `MetadataCacheConfig::default()` (enabled, 5s `refresh_interval`). Both are
         // asserted rather than assumed — see `assert_apparatus`.
-        let reader = Arc::new(CacheManager::new_with_defaults(cache_dir.clone(), false, 0));
+        let reader = Arc::new(CacheManager::new_with_defaults(cache_dir.clone()));
         let reader_disk = Arc::new(RwLock::new(disk_instance(&cache_dir).await));
         let range_handler = RangeHandler::new(reader.clone(), reader_disk);
         let peer = disk_instance(&cache_dir).await;

@@ -64,6 +64,7 @@
 //! `OLD_FILL` and `NEW_FILL` differ so a stale serve is identifiable **by value**
 //! rather than by length. A length-only assertion passes on a stale serve.
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::collections::HashMap;

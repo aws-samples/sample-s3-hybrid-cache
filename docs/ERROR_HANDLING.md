@@ -105,14 +105,14 @@ Partial writes come from a crash, a full disk, an I/O error or the process being
 
 **What the proxy does**: the orphan reclamation rotation deletes the file. The rotation runs on every proxy. It deletes a file only when, under the object's metadata lock, no `.meta` lists it and no proxy's journal holds a pending write for it. Orphans are never added back to metadata. A pass is skipped, and counted in `orphan_reclaim.passes_gated`, while the rotation waits for proxies on an older release to leave the fleet or for traffic; see [During a rolling upgrade](UPGRADING.md#during-a-rolling-upgrade) and [Orphan recovery](SHARED_STORAGE.md#orphan-recovery).
 
-The rotation finds orphans on its own schedule, not on the next read of the object. Their bytes were never in `cache.total_cache_size`, so deleting one does not change it, and valid cache entries are unaffected.
+The rotation finds orphans on its own schedule, not on the next read of the object. A range fill counts its file in `cache.total_cache_size` when it writes it, so deleting an orphan lowers that figure by the file's size. Valid cache entries are unaffected.
 
 Typical causes are a crash during a metadata deletion, manual deletion of metadata files, and disk corruption that hit metadata but not range files. An invalidation or overwrite that removed metadata and left the range files leaves orphans too.
 
 To monitor it:
 
 - the `orphan_reclaim` section of `/metrics`: `found`, `reclaimed`, `bytes_reclaimed`, `skipped_unconfirmed` and the rotation-progress gauges (see [`orphan_reclaim`](METRICS_REFERENCE.md#orphan_reclaim));
-- while passes are skipped, disk usage against `cache.total_cache_size` (see [Error metrics](#error-metrics)): orphan bytes show as the gap between the two.
+- while passes are skipped, disk usage against `cache.total_cache_size` (see [Error metrics](#error-metrics)): after a full validation scan, which counts only the ranges a `.meta` lists, orphan bytes show as the gap between the two.
 
 ### 7. Stalled upstream responses (mid-stream idle watchdog)
 

@@ -378,7 +378,6 @@ impl TcpProxy {
     /// Establish TCP tunnel to target endpoint
     // Every argument is per-connection state handed over by the accept loop, which is the
     // only caller outside tests; a struct to carry them would be a type with one user.
-    #[allow(clippy::too_many_arguments)]
     async fn establish_tcp_tunnel(
         mut client_stream: TcpStream,
         client_addr: SocketAddr,

@@ -2,14 +2,14 @@
 //!
 //! Provides RAM-based caching for `NewCacheMetadata` objects to reduce disk I/O.
 //! Uses simple LRU eviction (all metadata entries are similar size ~1-2KB).
-//! Includes per-key locking to prevent concurrent disk reads and stale file handle recovery.
+//! Every operation takes one synchronous mutex for a constant number of steps and awaits
+//! nothing, so a cache hit never queues behind another task (see [`MetadataCache`]).
 
 use crate::cache_types::NewCacheMetadata;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, info};
 
 /// Configuration for the MetadataCache
@@ -33,36 +33,187 @@ impl Default for MetadataCacheConfig {
     }
 }
 
-/// A single entry in the metadata cache
-#[derive(Debug, Clone)]
-struct MetadataCacheEntry {
-    /// The cached metadata
-    pub metadata: NewCacheMetadata,
-    /// When this entry was loaded from disk
-    pub loaded_at: Instant,
-    /// When this entry was last accessed in RAM
-    pub last_accessed: Instant,
+/// Index value meaning "no node" in [`LruList`]'s links.
+const NIL: usize = usize::MAX;
+
+/// One resident entry and its links in the recency list.
+#[derive(Debug)]
+struct LruNode {
+    key: Arc<str>,
+    /// Shared, so a hit copies a pointer under the lock and clones the document after it.
+    metadata: Arc<NewCacheMetadata>,
+    /// When this entry was loaded from disk; compared with `refresh_interval`.
+    loaded_at: Instant,
+    /// The neighbour towards the least recently used end, or `NIL`.
+    prev: usize,
+    /// The neighbour towards the most recently used end, or `NIL`.
+    next: usize,
 }
 
-impl MetadataCacheEntry {
-    /// Create a new cache entry
-    pub fn new(metadata: NewCacheMetadata) -> Self {
-        let now = Instant::now();
+/// The resident entries in recency order: a key index into a slab of nodes, doubly linked
+/// from `head` (least recently used) to `tail` (most recently used). Every operation visits a
+/// constant number of nodes, whatever the number resident.
+#[derive(Debug)]
+struct LruList {
+    index: HashMap<Arc<str>, usize>,
+    nodes: Vec<Option<LruNode>>,
+    free: Vec<usize>,
+    head: usize,
+    tail: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Recency-list nodes visited by [`LruList`] operations on this thread.
+    static LRU_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count one recency-list node visit, for `lru_operations_visit_constant_nodes_at_100k_entries`.
+#[inline]
+fn lru_step() {
+    #[cfg(test)]
+    LRU_STEPS.with(|c| c.set(c.get() + 1));
+}
+
+impl LruList {
+    fn new() -> Self {
         Self {
-            metadata,
-            loaded_at: now,
-            last_accessed: now,
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: NIL,
+            tail: NIL,
         }
     }
 
-    /// Check if this entry is stale based on refresh interval
-    pub(crate) fn is_stale(&self, refresh_interval: Duration) -> bool {
-        self.loaded_at.elapsed() >= refresh_interval
+    fn len(&self) -> usize {
+        self.index.len()
     }
 
-    /// Update last accessed time
-    pub fn touch(&mut self) {
-        self.last_accessed = Instant::now();
+    fn slot(&self, key: &str) -> Option<usize> {
+        self.index.get(key).copied()
+    }
+
+    fn node(&self, i: usize) -> &LruNode {
+        self.nodes[i]
+            .as_ref()
+            .expect("every linked or indexed slot holds a node")
+    }
+
+    fn node_mut(&mut self, i: usize) -> &mut LruNode {
+        self.nodes[i]
+            .as_mut()
+            .expect("every linked or indexed slot holds a node")
+    }
+
+    /// Take node `i` out of the list, leaving it in its slot.
+    fn unlink(&mut self, i: usize) {
+        lru_step();
+        let (prev, next) = {
+            let node = self.node(i);
+            (node.prev, node.next)
+        };
+        if prev == NIL {
+            self.head = next;
+        } else {
+            lru_step();
+            self.node_mut(prev).next = next;
+        }
+        if next == NIL {
+            self.tail = prev;
+        } else {
+            lru_step();
+            self.node_mut(next).prev = prev;
+        }
+    }
+
+    /// Link node `i`, which is in no list, at the most recently used end.
+    fn push_back(&mut self, i: usize) {
+        lru_step();
+        let tail = self.tail;
+        {
+            let node = self.node_mut(i);
+            node.prev = tail;
+            node.next = NIL;
+        }
+        if tail == NIL {
+            self.head = i;
+        } else {
+            lru_step();
+            self.node_mut(tail).next = i;
+        }
+        self.tail = i;
+    }
+
+    /// Move node `i` to the most recently used end.
+    fn touch(&mut self, i: usize) {
+        if self.tail != i {
+            self.unlink(i);
+            self.push_back(i);
+        }
+    }
+
+    /// Make `metadata` the key's entry, loaded now and most recently used.
+    fn insert(&mut self, key: &str, metadata: NewCacheMetadata) {
+        let metadata = Arc::new(metadata);
+        let loaded_at = Instant::now();
+        if let Some(i) = self.slot(key) {
+            let node = self.node_mut(i);
+            node.metadata = metadata;
+            node.loaded_at = loaded_at;
+            self.touch(i);
+            return;
+        }
+        let key: Arc<str> = Arc::from(key);
+        let node = LruNode {
+            key: Arc::clone(&key),
+            metadata,
+            loaded_at,
+            prev: NIL,
+            next: NIL,
+        };
+        let i = match self.free.pop() {
+            Some(i) => {
+                self.nodes[i] = Some(node);
+                i
+            }
+            None => {
+                self.nodes.push(Some(node));
+                self.nodes.len() - 1
+            }
+        };
+        self.index.insert(key, i);
+        self.push_back(i);
+    }
+
+    fn remove_slot(&mut self, i: usize) -> LruNode {
+        self.unlink(i);
+        let node = self.nodes[i]
+            .take()
+            .expect("every linked or indexed slot holds a node");
+        self.index.remove(&*node.key);
+        self.free.push(i);
+        node
+    }
+
+    /// Remove the key's entry; `true` if it was resident.
+    fn remove(&mut self, key: &str) -> bool {
+        match self.slot(key) {
+            Some(i) => {
+                self.remove_slot(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Remove the least recently used entry and return its key.
+    fn pop_front(&mut self) -> Option<Arc<str>> {
+        if self.head == NIL {
+            return None;
+        }
+        let head = self.head;
+        Some(self.remove_slot(head).key)
     }
 }
 
@@ -143,8 +294,7 @@ impl MetadataCacheMetricsSnapshot {}
 ///
 /// The rule is therefore: refuse only when **neither** consumer may use the entry. It
 /// lives on this type so it exists once rather than being restated at each admission
-/// site — the same reasoning that moved the `get_ttl` check inside
-/// `CacheManager::get_range_from_ram_cache_hit`.
+/// site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetadataTtls {
     pub get_ttl: Duration,
@@ -220,17 +370,25 @@ pub(crate) fn ram_admission_permitted(metadata: &NewCacheMetadata) -> bool {
 /// RAM-based cache for NewCacheMetadata objects
 ///
 /// Features:
-/// - Simple LRU eviction (all entries similar size)
-/// - Per-key locking to prevent concurrent disk reads
+/// - LRU eviction (all entries similar size), a constant number of steps per operation
 /// - Staleness-based refresh
-/// - Stale file handle recovery with retry logic
+///
+/// # One synchronous mutex, and nothing here awaits
+///
+/// Every cache hit takes this cache's lock, so how the lock is granted bounds the hit rate.
+/// A `tokio::sync` lock released while tasks are queued on it is granted to the first of
+/// them at once, whether or not that task is running, and stays with it until the runtime
+/// next polls that task. Behind such a lock, each hit waits for tasks that are not running.
+/// The critical sections here do no I/O and visit a constant number of nodes, so one
+/// `std::sync::Mutex`, held only by a running thread for a lookup and a few link updates,
+/// guards the entries and their recency order together.
+///
+/// The guard is never held across an `.await`: `MutexGuard` is not `Send`, so a caller in a
+/// spawned task could not compile one that was. The methods stay `async` so that their
+/// callers are unchanged, and each completes on its first poll.
 pub struct MetadataCache {
-    /// Cache entries indexed by cache_key
-    entries: RwLock<HashMap<String, MetadataCacheEntry>>,
-    /// LRU order tracking (front = oldest/least recently used)
-    lru_order: RwLock<VecDeque<String>>,
-    /// Per-key locks for preventing concurrent disk reads
-    pending_reads: RwLock<HashMap<String, Arc<Mutex<()>>>>,
+    /// The resident entries and their recency order.
+    entries: Mutex<LruList>,
     /// Configuration
     config: MetadataCacheConfig,
     /// Metrics
@@ -245,12 +403,17 @@ impl MetadataCache {
             config.enabled, config.refresh_interval, config.max_entries
         );
         Self {
-            entries: RwLock::new(HashMap::new()),
-            lru_order: RwLock::new(VecDeque::new()),
-            pending_reads: RwLock::new(HashMap::new()),
+            entries: Mutex::new(LruList::new()),
             config,
             metrics: MetadataCacheMetrics::default(),
         }
+    }
+
+    /// The entries, for a section that does no I/O and awaits nothing. A poisoned lock is
+    /// taken as it is: the only panics inside a section are the `expect`s on the list's own
+    /// invariants, so a poisoned list is one those invariants already failed on.
+    fn lock(&self) -> MutexGuard<'_, LruList> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// Check if the cache is enabled
     pub(crate) fn is_enabled(&self) -> bool {
@@ -299,35 +462,39 @@ impl MetadataCache {
             return None;
         }
 
-        let mut entries = self.entries.write().await;
+        let found = {
+            let mut lru = self.lock();
+            lru.slot(cache_key).map(|i| {
+                let age = lru.node(i).loaded_at.elapsed();
+                if age >= self.config.refresh_interval {
+                    Err(age)
+                } else {
+                    lru.touch(i);
+                    Ok(Arc::clone(&lru.node(i).metadata))
+                }
+            })
+        };
 
-        if let Some(entry) = entries.get_mut(cache_key) {
-            if entry.is_stale(self.config.refresh_interval) {
+        match found {
+            Some(Ok(metadata)) => {
+                self.metrics.hits.fetch_add(1, Ordering::Relaxed);
+                Some(NewCacheMetadata::clone(&metadata))
+            }
+            Some(Err(age)) => {
                 // Entry is stale, return None to trigger disk read
                 self.metrics.stale_refreshes.fetch_add(1, Ordering::Relaxed);
                 debug!(
                     cache_key = %cache_key,
-                    age_ms = entry.loaded_at.elapsed().as_millis(),
+                    age_ms = age.as_millis(),
                     "MetadataCache entry is stale"
                 );
-                return None;
+                None
             }
-
-            // Entry is valid, update access tracking
-            entry.touch();
-            self.metrics.hits.fetch_add(1, Ordering::Relaxed);
-
-            // Update LRU order
-            drop(entries); // Release write lock before acquiring another
-            self.update_lru_order(cache_key).await;
-
-            // Re-acquire to return the metadata
-            let entries = self.entries.read().await;
-            return entries.get(cache_key).map(|e| e.metadata.clone());
+            None => {
+                self.metrics.misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
         }
-
-        self.metrics.misses.fetch_add(1, Ordering::Relaxed);
-        None
     }
 
     /// Store metadata in the cache.
@@ -374,9 +541,7 @@ impl MetadataCache {
     ///   sequence is the normal case;
     /// - it is per-instance, so proxy 1 refusing admission says nothing about proxy 2.
     ///
-    /// The control is the lookup-side gate. See
-    /// `CacheManager::get_range_from_ram_cache_hit`, which takes the resolved
-    /// `get_ttl` as a required parameter.
+    /// The control is the lookup-side gate.
     pub async fn put(&self, cache_key: &str, metadata: NewCacheMetadata, ttls: MetadataTtls) {
         if !self.config.enabled {
             return;
@@ -391,37 +556,30 @@ impl MetadataCache {
             return;
         }
 
-        let mut entries = self.entries.write().await;
-        let mut lru_order = self.lru_order.write().await;
-
-        // Check if we need to evict
-        while entries.len() >= self.config.max_entries {
-            if let Some(victim_key) = lru_order.pop_front() {
-                if entries.remove(&victim_key).is_some() {
-                    self.metrics.evictions.fetch_add(1, Ordering::Relaxed);
-                    debug!(
-                        evicted_key = %victim_key,
-                        "MetadataCache evicted entry (LRU)"
-                    );
+        // Evict while at capacity, as before a re-put of a resident key too, then insert.
+        let mut evicted = Vec::new();
+        let entries_count = {
+            let mut lru = self.lock();
+            while lru.len() >= self.config.max_entries {
+                match lru.pop_front() {
+                    Some(victim) => evicted.push(victim),
+                    None => break,
                 }
-            } else {
-                break;
             }
+            lru.insert(cache_key, metadata);
+            lru.len()
+        };
+
+        for victim in &evicted {
+            self.metrics.evictions.fetch_add(1, Ordering::Relaxed);
+            debug!(
+                evicted_key = %victim,
+                "MetadataCache evicted entry (LRU)"
+            );
         }
-
-        // Remove existing entry from LRU order if present
-        if entries.contains_key(cache_key) {
-            lru_order.retain(|k| k != cache_key);
-        }
-
-        // Insert new entry
-        let entry = MetadataCacheEntry::new(metadata);
-        entries.insert(cache_key.to_string(), entry);
-        lru_order.push_back(cache_key.to_string());
-
         debug!(
             cache_key = %cache_key,
-            entries_count = entries.len(),
+            entries_count = entries_count,
             "MetadataCache stored entry"
         );
     }
@@ -430,11 +588,8 @@ impl MetadataCache {
     ///
     /// Call this when metadata is written to disk to ensure consistency.
     pub async fn invalidate(&self, cache_key: &str) {
-        let mut entries = self.entries.write().await;
-        let mut lru_order = self.lru_order.write().await;
-
-        if entries.remove(cache_key).is_some() {
-            lru_order.retain(|k| k != cache_key);
+        let removed = self.lock().remove(cache_key);
+        if removed {
             debug!(
                 cache_key = %cache_key,
                 "MetadataCache invalidated entry"
@@ -442,75 +597,14 @@ impl MetadataCache {
         }
     }
 
-    /// Update LRU order for a cache key (move to back = most recently used)
-    async fn update_lru_order(&self, cache_key: &str) {
-        let mut lru_order = self.lru_order.write().await;
-        lru_order.retain(|k| k != cache_key);
-        lru_order.push_back(cache_key.to_string());
-    }
-
     /// Get the current number of entries in the cache
     pub async fn len(&self) -> usize {
-        self.entries.read().await.len()
+        self.lock().len()
     }
 
     /// Check if the cache is empty
     pub async fn is_empty(&self) -> bool {
-        self.entries.read().await.is_empty()
-    }
-
-    /// Clear all entries from the cache
-    pub async fn clear(&self) {
-        let mut entries = self.entries.write().await;
-        let mut lru_order = self.lru_order.write().await;
-        let mut pending = self.pending_reads.write().await;
-
-        let count = entries.len();
-        entries.clear();
-        lru_order.clear();
-        pending.clear();
-
-        info!(cleared_entries = count, "MetadataCache cleared");
-    }
-
-    /// Update range access without full reload
-    ///
-    /// This is an optimization for GET requests that just need to update
-    /// range access tracking without re-reading the entire metadata from disk.
-    pub async fn update_range_access(&self, cache_key: &str, range_start: u64, range_end: u64) {
-        let mut entries = self.entries.write().await;
-
-        if let Some(entry) = entries.get_mut(cache_key) {
-            // Find and update the matching range
-            for range in &mut entry.metadata.ranges {
-                if range.start == range_start && range.end == range_end {
-                    range.record_access();
-                    break;
-                }
-            }
-            entry.touch();
-
-            debug!(
-                cache_key = %cache_key,
-                range_start = range_start,
-                range_end = range_end,
-                "MetadataCache updated range access"
-            );
-        }
-    }
-
-    /// Get a reference to the cached metadata if present (without staleness check)
-    ///
-    /// This is useful for checking if an entry exists without triggering
-    /// staleness-based refresh logic.
-    pub async fn peek(&self, cache_key: &str) -> Option<NewCacheMetadata> {
-        let entries = self.entries.read().await;
-        entries.get(cache_key).map(|e| e.metadata.clone())
-    }
-
-    /// Check if an entry exists in the cache (regardless of staleness)
-    pub async fn contains(&self, cache_key: &str) -> bool {
-        self.entries.read().await.contains_key(cache_key)
+        self.lock().len() == 0
     }
 }
 
@@ -518,6 +612,12 @@ impl MetadataCache {
 mod tests {
     use super::*;
     use crate::cache_types::{CompressionInfo, ObjectMetadata};
+
+    /// Whether `key` is resident, read without moving it in the LRU order or checking its age,
+    /// so an LRU-order assertion does not disturb the order it asserts.
+    fn resident(cache: &MetadataCache, key: &str) -> bool {
+        cache.lock().slot(key).is_some()
+    }
 
     /// Helper to create test metadata
     /// Generous TTLs, so admission is never refused in tests whose subject is LRU,
@@ -568,11 +668,10 @@ mod tests {
 
         // Initially empty
         assert!(cache.get(key).await.is_none());
-        assert!(cache.is_empty().await);
+        assert_eq!(cache.len().await, 0);
 
         // Put and get
         cache.put(key, metadata.clone(), generous_ttls()).await;
-        assert!(!cache.is_empty().await);
         assert_eq!(cache.len().await, 1);
 
         let retrieved = cache.get(key).await;
@@ -587,7 +686,7 @@ mod tests {
         // Invalidate
         cache.invalidate(key).await;
         assert!(cache.get(key).await.is_none());
-        assert!(cache.is_empty().await);
+        assert_eq!(cache.len().await, 0);
     }
 
     /// Test LRU eviction at capacity
@@ -622,9 +721,9 @@ mod tests {
         // key-1 should be evicted
         assert!(cache.get("key-1").await.is_none());
         // Others should still exist
-        assert!(cache.peek("key-0").await.is_some());
-        assert!(cache.peek("key-2").await.is_some());
-        assert!(cache.peek("key-3").await.is_some());
+        assert!(resident(&cache, "key-0"));
+        assert!(resident(&cache, "key-2"));
+        assert!(resident(&cache, "key-3"));
 
         // Verify eviction metric
         let metrics = cache.metrics();
@@ -660,8 +759,7 @@ mod tests {
         assert!(metrics.stale_refreshes >= 1);
 
         // Entry should still exist (just stale)
-        assert!(cache.contains(key).await);
-        assert!(cache.peek(key).await.is_some());
+        assert!(resident(&cache, key));
     }
 
     /// Test disabled cache behavior
@@ -680,31 +778,10 @@ mod tests {
         cache
             .put(key, create_test_metadata(key), generous_ttls())
             .await;
-        assert!(cache.is_empty().await);
+        assert_eq!(cache.len().await, 0);
 
         // Get should return None when disabled
         assert!(cache.get(key).await.is_none());
-    }
-
-    /// Test clear operation
-    #[tokio::test]
-    async fn test_clear() {
-        let config = MetadataCacheConfig::default();
-        let cache = MetadataCache::new(config);
-
-        // Add some entries
-        for i in 0..5 {
-            let key = format!("key-{}", i);
-            cache
-                .put(&key, create_test_metadata(&key), generous_ttls())
-                .await;
-        }
-        assert_eq!(cache.len().await, 5);
-
-        // Clear
-        cache.clear().await;
-        assert!(cache.is_empty().await);
-        assert_eq!(cache.len().await, 0);
     }
 
     /// Admission is refused only when BOTH TTLs are zero.
@@ -779,7 +856,7 @@ mod tests {
                 )
                 .await;
             assert_eq!(
-                cache.peek(&key).await.is_some(),
+                resident(&cache, &key),
                 *expect_present,
                 "put admission for get_ttl={:?} head_ttl={:?}",
                 g,
@@ -825,5 +902,71 @@ mod tests {
              everything', and an over-broad reading costs the RAM tier the entries it exists \
              for"
         );
+    }
+
+    /// `get`, `put` and `invalidate` each visit a constant number of recency-list nodes with
+    /// 100,000 entries resident, so a hit costs the same at any cache size. Red side: the
+    /// earlier `VecDeque` recency order, whose `retain` visited every resident key on a hit, on
+    /// a re-put of a resident key and on an invalidate.
+    #[tokio::test]
+    async fn lru_operations_visit_constant_nodes_at_100k_entries() {
+        const N: usize = 100_000;
+        // An unlink visits at most 3 nodes and a push_back at most 2.
+        const BOUND: u64 = 8;
+        let cache = MetadataCache::new(MetadataCacheConfig {
+            enabled: true,
+            refresh_interval: Duration::from_secs(3600),
+            max_entries: N,
+        });
+        let key = |i: usize| format!("bkt/key-{i:06}");
+        for i in 0..N {
+            cache
+                .put(&key(i), create_test_metadata(&key(i)), generous_ttls())
+                .await;
+        }
+        assert_eq!(
+            cache.len().await,
+            N,
+            "fixture: the cache must hold {N} entries"
+        );
+        let steps = || LRU_STEPS.with(|c| c.replace(0));
+        steps();
+        // key 0 is the least recently used entry, at the far end from a push.
+        let hit = cache.get(&key(0)).await.is_some();
+        let get_steps = steps();
+        cache
+            .put(
+                &key(N / 2),
+                create_test_metadata(&key(N / 2)),
+                generous_ttls(),
+            )
+            .await;
+        let reput_steps = steps();
+        let reput_resident = resident(&cache, &key(N / 2));
+        cache
+            .put("bkt/new", create_test_metadata("bkt/new"), generous_ttls())
+            .await;
+        let new_steps = steps();
+        let new_resident = resident(&cache, "bkt/new");
+        cache.invalidate(&key(N / 4)).await;
+        let invalidate_steps = steps();
+        let invalidated = !resident(&cache, &key(N / 4));
+        assert!(
+            hit && reput_resident && new_resident && invalidated,
+            "fixture: every operation must take effect (hit {hit}, re-put resident \
+             {reput_resident}, new key resident {new_resident}, invalidated {invalidated})"
+        );
+        for (op, visited) in [
+            ("get (a hit on the least recently used entry)", get_steps),
+            ("put (a re-put of a resident key)", reput_steps),
+            ("put (a new key)", new_steps),
+            ("invalidate (a resident key)", invalidate_steps),
+        ] {
+            assert!(
+                visited <= BOUND,
+                "{op} visited {visited} recency-list nodes with {N} entries resident; a \
+                 constant-work list visits at most {BOUND}"
+            );
+        }
     }
 }

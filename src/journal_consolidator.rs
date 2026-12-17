@@ -31,6 +31,22 @@ const LATCHED_REPUBLISH_UNDER_LOCK: bool = false;
 
 /// Maximum concurrent cache keys processed in a single consolidation cycle
 const KEY_CONCURRENCY_LIMIT: usize = 32;
+/// Most of the consolidator's per-key cache-volume calls in flight at once, across the cycle's
+/// `KEY_CONCURRENCY_LIMIT` key futures: the slot-lock acquire and release, the validation pass's
+/// `exists()` probes, and the absent-`.meta` and load `exists()` checks. The rest wait for a
+/// permit; each call still runs on the blocking pool, off the cycle's task.
+///
+/// 1 because it is the only value measured. On EFS (NFSv4.1), 32 concurrent slot-lock `flock`s
+/// queued about 100 ms per LOCK call in the client. That slowed every request's slot lock and
+/// the GET-miss commit drain, and doubled cache-off hit latency during consolidation. One at a
+/// time put the queue back to about 1 ms and the drain back to its earlier rate, at about twice
+/// 3.0.8's consolidation rate. Values between 1 and 32 are unmeasured; a measurement changes
+/// this constant in a throwaway build.
+const KEY_VOLUME_CALLS_IN_FLIGHT: usize = 1;
+/// Red-side lever: the consolidator's per-key volume calls take no permit, so up to
+/// `KEY_CONCURRENCY_LIMIT` are in flight at once, as before the bound.
+#[cfg(test)]
+const KEY_VOLUME_CALLS_UNBOUNDED: bool = false;
 
 /// Consolidation intervals the in-loop read-tier trigger waits after a pass that authored
 /// nothing, in place of one.
@@ -1046,6 +1062,25 @@ fn objects_as_delta(n: u64) -> i64 {
 }
 
 /// `base + delta`, clamped at 0, for a projected size.
+/// `base + delta` in signed arithmetic: the figure to publish, clamped to `0..=u64::MAX`, and
+/// the part of a debit below zero that the clamp cut (`0` when nothing was cut).
+/// How many consecutive applies by one instance carry a cut before it is dropped.
+///
+/// A cut waits for a credit some instance has not flushed yet, and every instance flushes each
+/// consolidation cycle, so a real one is met within a cycle or two. A cut still there after
+/// this many applies has no credit coming (its instance stopped with the credit unflushed).
+/// Carried further, it would keep every cycle busy with its delta file, and would subtract
+/// from the figure the next validation scan re-grounds.
+const MAX_CARRIED_CUTS: u64 = 2;
+fn signed_apply(base: u64, delta: i64) -> (u64, u64) {
+    let raw = i128::from(base) + i128::from(delta);
+    let cut = if raw < 0 {
+        raw.unsigned_abs() as u64
+    } else {
+        0
+    };
+    (raw.clamp(0, i128::from(u64::MAX)) as u64, cut)
+}
 fn project(base: u64, delta: i64) -> u64 {
     (base as i128 + delta as i128).clamp(0, u64::MAX as i128) as u64
 }
@@ -1092,7 +1127,10 @@ pub struct SizeAccumulator {
     /// Test seam: run once inside the next flush, after the swap and before the write. `true`
     /// fails that flush's write, so it restores the delta as a real write error does.
     #[cfg(test)]
-    #[allow(clippy::type_complexity)]
+    #[expect(
+        clippy::type_complexity,
+        reason = "a test seam holding one boxed async hook; a named alias would be used once"
+    )]
     mid_flush: Mutex<
         Option<
             Box<
@@ -1111,10 +1149,10 @@ pub struct SizeAccumulator {
 /// admission figures for the comparison. Neither existed — design § 10 labels
 /// `cache.admission_bytes_per_sec` "(existing)" and it never has been.
 ///
-/// An admission is **one range's `compressed_size` entering the accounted total**, counted inside
-/// [`SizeAccumulator::add_range`] on the branch that actually credits. That is the single
-/// chokepoint for the population eviction debits: `add_range` is the only production credit path
-/// for `total_size`, reached from **four** sites — `CacheManager::credit_staged_range`,
+/// An admission is **one range's `compressed_size` entering the accounted total**, counted in the
+/// credit [`SizeAccumulator::add_range`] and [`SizeAccumulator::add_created_range`] share. That is
+/// the single chokepoint for the population eviction debits: those two are the only production
+/// credit paths for `total_size`, reached from **four** sites — `CacheManager::credit_staged_range`,
 /// `PreparedRangeFill::finish`, `DiskCacheManager::commit_incremental_range_shared`, and
 /// [`JournalConsolidator::write_multipart_journal_entries_witnessed`] — so instrumenting the callee counts
 /// all four and cannot drift from them.
@@ -1131,7 +1169,6 @@ pub struct SizeAccumulator {
 ///   second instance re-caching bytes already on shared storage is not an arrival.
 /// - **Write-tier credits.** [`SizeAccumulator::add_write_cache`] is a **sub-total** of the same
 ///   bytes, not a separate arrival; counting it would double every write-through PUT.
-/// - **RAM-tier promotions**, which do not touch the accounted disk total at all.
 /// - **Multipart parts staged under `mpus_in_progress/`**, which have no `.meta`, are not credited
 ///   here, and are published separately as `cache.in_progress_part_bytes`. § 3.7 keeps them out of
 ///   the accounted total deliberately; this figure inherits that boundary rather than re-deciding
@@ -1229,7 +1266,6 @@ impl SizeAccumulator {
 
     /// Test seam: arm [`Self::mid_flush`] for the next flush.
     #[cfg(test)]
-    #[allow(clippy::type_complexity)]
     pub(crate) fn arm_mid_flush(
         &self,
         hook: Box<
@@ -1251,25 +1287,7 @@ impl SizeAccumulator {
         let mut recent = self.recent_ranges.lock().unwrap();
         if recent.insert(range_id) {
             drop(recent); // release lock before atomic op
-            self.delta
-                .fetch_add(compressed_size as i64, Ordering::Relaxed);
-            // R12.3's admission numerators, on the branch that actually credits — so the rate
-            // counts the same arrivals the accounted total does, and the dedup `else` arm below
-            // (another writer already holds these bytes) contributes nothing.
-            // Spec: cache-eviction-at-scale § 8. Requirements: 12.3, 2.3.
-            ADMISSION_BYTES_TOTAL.fetch_add(compressed_size, Ordering::Relaxed);
-            ADMISSION_RANGES_TOTAL.fetch_add(1, Ordering::Relaxed);
-            // The same bytes, against the figure the two `max_cache_size` admission
-            // decisions read, until a consolidation cycle folds them into it. Counted on this
-            // branch and nowhere else, so the count and the delta this line sits beside carry
-            // the same bytes. See `crate::cache::UnconsolidatedAdmissions`.
-            if let Some(cache_dir) = self.size_tracking_dir.parent() {
-                crate::cache::note_accounted_admission(cache_dir, compressed_size);
-            }
-            debug!(
-                "SIZE_ACCUM add_range: +{} bytes, range={}-{}, instance={}",
-                compressed_size, start, end, self.instance_id
-            );
+            self.credit_admitted(start, end, compressed_size);
             true
         } else {
             debug!(
@@ -1278,6 +1296,54 @@ impl SizeAccumulator {
             );
             false
         }
+    }
+
+    /// Credit a range file this call's rename created: the target did not exist immediately
+    /// before the rename, read under the key's slot lock the caller holds. Credits whatever
+    /// `recent_ranges` holds, and records the range there for [`Self::add_range`]'s callers.
+    ///
+    /// The dedup cannot decide this case. A peer that removed the range debited it through its
+    /// own accumulator, which clears the peer's dedup entry and not this instance's, so the entry
+    /// left here by this instance's earlier fill would drop the re-creation's credit and leave
+    /// `total_size` short by the file. Two creations of one file cannot both find it absent
+    /// under the slot lock, so the existence check is the exactly-once guard.
+    pub(crate) fn add_created_range(
+        &self,
+        cache_key: &str,
+        start: u64,
+        end: u64,
+        compressed_size: u64,
+    ) {
+        let key_hash = blake3::hash(cache_key.as_bytes());
+        let key_u64 = u64::from_le_bytes(key_hash.as_bytes()[..8].try_into().unwrap());
+        self.recent_ranges
+            .lock()
+            .unwrap()
+            .insert((key_u64, start, end));
+        self.credit_admitted(start, end, compressed_size);
+    }
+
+    /// The credit itself, shared by [`Self::add_range`] and [`Self::add_created_range`].
+    fn credit_admitted(&self, start: u64, end: u64, compressed_size: u64) {
+        self.delta
+            .fetch_add(compressed_size as i64, Ordering::Relaxed);
+        // R12.3's admission numerators, on the branch that actually credits — so the rate
+        // counts the same arrivals the accounted total does, and `add_range`'s dedup `else` arm
+        // (another writer already holds these bytes) contributes nothing.
+        // Spec: cache-eviction-at-scale § 8. Requirements: 12.3, 2.3.
+        ADMISSION_BYTES_TOTAL.fetch_add(compressed_size, Ordering::Relaxed);
+        ADMISSION_RANGES_TOTAL.fetch_add(1, Ordering::Relaxed);
+        // The same bytes, against the figure the two `max_cache_size` admission
+        // decisions read, until a consolidation cycle folds them into it. Counted on this
+        // branch and nowhere else, so the count and the delta this line sits beside carry
+        // the same bytes. See `crate::cache::UnconsolidatedAdmissions`.
+        if let Some(cache_dir) = self.size_tracking_dir.parent() {
+            crate::cache::note_accounted_admission(cache_dir, compressed_size);
+        }
+        debug!(
+            "SIZE_ACCUM add_range: +{} bytes, range={}-{}, instance={}",
+            compressed_size, start, end, self.instance_id
+        );
     }
 
     /// Increment the write-cache size delta. Called for write-cached or MPU ranges.
@@ -1557,6 +1623,10 @@ pub struct JournalConsolidator {
     journal_manager: Arc<JournalManager>,
     lock_manager: Arc<MetadataLockManager>,
     config: ConsolidationConfig,
+    /// [`KEY_VOLUME_CALLS_IN_FLIGHT`] permits, one held by each per-key volume call inside its
+    /// blocking task, so a call outlives a key future that stops waiting for it only while it
+    /// still holds its permit.
+    key_volume_calls: Arc<tokio::sync::Semaphore>,
     /// Admission tail-delta records the keys of the current cycle produced, appended in ONE
     /// write by [`Self::flush_pending_tail_delta`] rather than one locked append per key.
     ///
@@ -1578,6 +1648,9 @@ pub struct JournalConsolidator {
     size_state_gate: Arc<tokio::sync::Mutex<()>>,
     /// In-memory size accumulator for this instance
     size_accumulator: Arc<SizeAccumulator>,
+    /// Consecutive delta applies by this instance whose signed figure went below zero. See
+    /// [`MAX_CARRIED_CUTS`].
+    carry_streak: AtomicU64,
     /// Last reading of `size_state.json` by any load or persist; see [`SizeStateFile::memo`].
     size_state_memo: SizeStateMemo,
     /// Guard to prevent concurrent eviction spawns
@@ -2440,11 +2513,19 @@ pub(crate) fn reap_dead_instance_pending_files(
             // Another host: its pid cannot be tested here. Every append to a `.pending`
             // holds that file's lock (`PendingStore::append`), so an empty file re-read empty
             // under the lock has no append in flight, and one untouched for a day belongs to
-            // no live writer that has credited anything since.
-            if meta.len() != 0 || !old_enough(&meta, foreign_grace) {
+            // no live writer that has credited anything since. A non-empty one untouched for a
+            // day goes only when, under the same lock, its own shards' cuts cover every credit
+            // in it: those credits are filtered by every reader already, and an appender
+            // waiting on the lock re-creates the file. A staged fold visit advances a dead
+            // owner's cut for a shard where it has no ledger file left
+            // (`staged_fold::advance_dead_owner_cuts`), which is what lets a file naming a
+            // deleted bucket go. It advances one only after a complete read of that shard's
+            // ledger and an `lstat` of the owner's ledger file there answering `NotFound`, so
+            // every cut read here was set by a ledger read or by a confirmed absence.
+            if !old_enough(&meta, foreign_grace) {
                 continue;
             }
-            reaper.retire(&path, true)
+            reaper.retire(&path, meta.len() == 0)
         };
         match retired {
             Ok(Some(n)) => {
@@ -3480,7 +3561,7 @@ fn entry_is_append_md5_fill(entry: &JournalEntry) -> bool {
 /// that carries the S3 response's `object_metadata` (and, by type, a range).
 ///
 /// Every production range fill journals an `Add` with `object_metadata` (the `JournalOnly`
-/// writes in `disk_cache.rs`). `Remove`, `TtlRefresh`, `AccessUpdate` and `Graduation`
+/// writes in `disk_cache.rs`). `Remove`, `AccessUpdate` and `Graduation`
 /// describe an object that already has a document, and an `Add` without `object_metadata`
 /// gives no ETag or headers to serve under, so none of them may create one.
 fn entry_can_create_document(entry: &JournalEntry) -> bool {
@@ -3497,6 +3578,19 @@ fn no_document_source_for_absent_meta(
     meta_exists: impl FnOnce() -> bool,
 ) -> bool {
     !entries.is_empty() && !entries.iter().any(entry_can_create_document) && !meta_exists()
+}
+
+/// `exists()` for each path; `None` reads as absent.
+fn probe_paths_exist(paths: &[Option<PathBuf>]) -> Vec<bool> {
+    #[cfg(test)]
+    let _counted = paths
+        .iter()
+        .flatten()
+        .find_map(|p| crate::metadata_lock_manager::slow_acquire_seam::count(&p.to_string_lossy()));
+    paths
+        .iter()
+        .map(|p| p.as_ref().is_some_and(|p| p.exists()))
+        .collect()
 }
 
 /// What `load_or_create_metadata_with_journal_entries` found for a key.
@@ -3672,7 +3766,10 @@ const READINESS_MEMO_MAX_AGE_SECS: u64 = crate::staged_fold::STAGED_FOLD_INTERVA
 ///    value until it expires.
 /// 3. **Activation re-reads.** Whatever rule 2 lets through never reaches the epoch:
 ///    `maintain_staged_authority` re-reads the volume, republishes, and re-evaluates the verdict
-///    before acting on a `Permitted` computed from cached evidence. Every readiness field except
+///    before acting on a `Permitted` computed from cached evidence, or from fold evidence the
+///    `st_size` aggregate supplied ([`ReadinessMemo::fold_from_aggregate`]). The aggregate has
+///    rule 2's blind spot for as long as it is fresh: a checkpoint created or made unreadable
+///    after it was written is not in it. Every readiness field except
 ///    `fold_incomplete_total` (a live process counter, never cached) is derived from shared
 ///    documents, so that fresh read is the same evaluation every instance's record makes.
 ///
@@ -3683,17 +3780,28 @@ struct ReadinessMemo {
     /// Stamped BEFORE the reads, so the elapsed time measured from it is never shorter than the
     /// time since the ages were computed.
     read_at_nanos: u64,
-    /// [`crate::staged_fold::rotation_evidence`].
+    /// [`crate::staged_fold::rotation_evidence`], or the aggregate's figure when
+    /// [`Self::fold_from_aggregate`].
     fold: Option<u64>,
+    /// Whether [`Self::fold`] came from the `st_size` aggregate rather than the checkpoint set.
+    fold_from_aggregate: bool,
     /// [`crate::ledger_repair::RepairReadinessEvidence`].
     repair: crate::ledger_repair::RepairReadinessEvidence,
 }
 
 impl ReadinessMemo {
-    /// Read the evidence from the volume. Synchronous `std::fs`: O(shards) document reads.
-    fn read(cache_dir: &Path) -> Self {
+    /// Read the evidence from the volume. Synchronous `std::fs`: O(shards) document reads, of
+    /// which the fold's are one aggregate read instead when `prefer_aggregate` and the last
+    /// `st_size` pass's aggregate is fresh
+    /// ([`crate::staged_fold::rotation_evidence_preferring_aggregate`]). The read before an
+    /// activation passes `false`.
+    fn read(cache_dir: &Path, prefer_aggregate: bool) -> Self {
         let read_at_nanos = nanos_since_epoch(SystemTime::now());
-        let fold = crate::staged_fold::rotation_evidence(cache_dir);
+        let (fold, fold_from_aggregate) = if prefer_aggregate {
+            crate::staged_fold::rotation_evidence_preferring_aggregate(cache_dir)
+        } else {
+            (crate::staged_fold::rotation_evidence(cache_dir), false)
+        };
         // One shard walk and one read of the repair documents, for both repair figures.
         let population = crate::ledger_repair::observed_shards_on_disk(cache_dir);
         let docs = crate::ledger_repair::read_repair_checkpoints(cache_dir);
@@ -3702,6 +3810,7 @@ impl ReadinessMemo {
         Self {
             read_at_nanos,
             fold,
+            fold_from_aggregate,
             repair,
         }
     }
@@ -4375,12 +4484,14 @@ impl JournalConsolidator {
             journal_manager,
             lock_manager,
             config,
+            key_volume_calls: Arc::new(tokio::sync::Semaphore::new(KEY_VOLUME_CALLS_IN_FLIGHT)),
             pending_tail_delta: std::sync::Mutex::new(Vec::new()),
             size_state_path,
             cache_manager: Mutex::new(None),
             consolidation_lock_file: Mutex::new(None),
             size_state_gate: Arc::new(tokio::sync::Mutex::new(())),
             size_accumulator,
+            carry_streak: AtomicU64::new(0),
             size_state_memo: Arc::new(Mutex::new(None)),
             eviction_in_progress: Arc::new(AtomicBool::new(false)),
             write_ledger,
@@ -5006,7 +5117,12 @@ impl JournalConsolidator {
     /// accounting was lost and the entry's bytes stay in `write_cache_size` until the
     /// next full Validation_Scan; the caller surfaces that (Requirement 1.7).
     ///
+    /// Since 3.1.0 no proxy path writes this entry: a graduation debits its staged bytes through
+    /// the graduating instance's accumulator under the key's slot lock. Kept as the fixture that
+    /// writes the entry 3.0.8 proxies still write, for the tests of the arm that applies it.
+    ///
     /// Spec: write-cache-accounting-and-eviction. Requirements: 1.1, 1.2, 1.3
+    #[cfg(test)]
     pub(crate) async fn write_graduation_journal_entry(
         &self,
         cache_key: &str,
@@ -6198,9 +6314,9 @@ impl JournalConsolidator {
                     }
                     state.last_updated_by = get_instance_id();
 
-                    // At staged-authority epoch 1 the staged figure is the fold's, and graduation does
-                    // not debit the event-maintained counter, so this scan's staged census is compared
-                    // with the fold's figure read with the baseline instead.
+                    // At staged-authority epoch 1 the staged figure is the fold's, the one staging
+                    // decisions read, so this scan's staged census is compared with the fold's
+                    // figure read with the baseline instead.
                     // The epoch the baseline saw, not the one found now: a flip between the two
                     // would otherwise read a figure never attempted as unknown.
                     let at_fold_epoch = sample_kind
@@ -6525,7 +6641,8 @@ impl JournalConsolidator {
                 && held_lock_generation.load(Ordering::SeqCst) == own_token
         };
 
-        self.with_size_state_locked("delta update", SIZE_STATE_LOCK_TIMEOUT, move |file| {
+        let (new_size, size_cut, write_cache_cut) = self
+            .with_size_state_locked("delta update", SIZE_STATE_LOCK_TIMEOUT, move |file| {
             // Read current state while holding lock
             let mut state = match file.load() {
                 Ok(s) => s,
@@ -6535,23 +6652,17 @@ impl JournalConsolidator {
                 }
             };
 
-            // Apply size deltas
+            // Apply the size deltas in signed arithmetic and clamp only what is published. A
+            // peer's debit can reach this document before the credit it cancels, which is still
+            // in the crediting instance's accumulator, so the signed figure can be below zero for
+            // a cycle. The part below zero is returned as a cut and carried into this instance's
+            // accumulator below, so it applies with the later deltas instead of being lost.
             let old_size = state.total_size;
-            if size_delta >= 0 {
-                state.total_size = state.total_size.saturating_add(size_delta as u64);
-            } else {
-                state.total_size = state.total_size.saturating_sub((-size_delta) as u64);
-            }
-
-            if write_cache_delta >= 0 {
-                state.write_cache_size = state
-                    .write_cache_size
-                    .saturating_add(write_cache_delta as u64);
-            } else {
-                state.write_cache_size = state
-                    .write_cache_size
-                    .saturating_sub((-write_cache_delta) as u64);
-            }
+            let (total_size, size_cut) = signed_apply(state.total_size, size_delta);
+            let (write_cache_size, write_cache_cut) =
+                signed_apply(state.write_cache_size, write_cache_delta);
+            state.total_size = total_size;
+            state.write_cache_size = write_cache_size;
 
             state.cached_objects = if cached_objects_delta >= 0 {
                 state
@@ -6587,9 +6698,31 @@ impl JournalConsolidator {
                 old_size, size_delta, write_cache_delta, state.total_size
             );
 
-            Ok(state.total_size)
+            Ok((state.total_size, size_cut, write_cache_cut))
         })
-        .await?
+        .await??;
+        // The cut is carried: this instance's next flush writes it to a delta file, so the figure
+        // reaches the signed sum once the credit it ran ahead of is applied, for at most
+        // `MAX_CARRIED_CUTS` consecutive cut applies. Only after the persist, so an apply that
+        // wrote nothing carries nothing.
+        if size_cut == 0 && write_cache_cut == 0 {
+            self.carry_streak.store(0, Ordering::Relaxed);
+        } else if self.carry_streak.fetch_add(1, Ordering::Relaxed) < MAX_CARRIED_CUTS {
+            if size_cut > 0 {
+                self.size_accumulator.subtract(size_cut);
+            }
+            if write_cache_cut > 0 {
+                self.size_accumulator.subtract_write_cache(write_cache_cut);
+            }
+        } else {
+            self.carry_streak.store(0, Ordering::Relaxed);
+            info!(
+                "Size delta apply: dropped a cut of {} bytes and {} write-cache bytes that no \
+                 credit met in {} applies",
+                size_cut, write_cache_cut, MAX_CARRIED_CUTS
+            );
+        }
+        Ok(new_size)
     }
 
     /// Atomically add bytes to size state with non-blocking try-lock
@@ -7260,12 +7393,14 @@ impl JournalConsolidator {
             .as_secs();
         if let Some(claim) = crate::orphan_reclaim::claim_pass(now_secs) {
             let cache_dir = passes.cache_dir.clone();
+            let accumulator = Arc::clone(&self.size_accumulator);
             tasks.push(tokio::spawn(async move {
                 let _claim = claim;
                 crate::orphan_reclaim::run_scheduled_pass(
                     &cache_dir,
                     &get_instance_id(),
                     crate::orphan_reclaim::PassBudget::production(),
+                    Some(&accumulator),
                 )
                 .await;
             }));
@@ -7385,7 +7520,9 @@ impl JournalConsolidator {
     /// Whether this instance's staged fold or ledger repair is running right now.
     ///
     /// The two passes whose outcome reaches this instance's `.ready` record (§ 16.6.6
-    /// preconditions 3a and 3b). The `st_size` fold is not one of them.
+    /// preconditions 3a and 3b). The `st_size` fold's aggregate can reach the record too, but a
+    /// `Permitted` verdict from it is re-read from the checkpoints before the epoch is activated,
+    /// so its pass is not waited for.
     fn readiness_pass_in_flight(&self) -> bool {
         self.staged_fold_in_progress.load(Ordering::SeqCst)
             || self.ledger_repair_in_progress.load(Ordering::SeqCst)
@@ -7396,7 +7533,9 @@ impl JournalConsolidator {
         invalidate_memo(&self.readiness_memo, &self.readiness_memo_generation);
     }
 
-    /// The readiness figures at `now`, and whether the volume was read by this call.
+    /// The readiness figures at `now`, and whether this call read all of them from the
+    /// checkpoints and repair documents: `false` when the held memo served them, or when the
+    /// fold's figure came from the `st_size` aggregate.
     ///
     /// Serves the held [`ReadinessMemo`] while it is younger than
     /// [`READINESS_MEMO_MAX_AGE_SECS`], re-evaluating its ages against `now`; otherwise reads the
@@ -7406,7 +7545,13 @@ impl JournalConsolidator {
     /// The read is O(shards) synchronous `std::fs` and runs on the blocking pool, as `fold_shard`
     /// does, so a multi-second read on EFS does not also hold an async worker. `None` if that
     /// task failed: the caller publishes nothing and does not activate, which is Phase L.
-    async fn current_readiness(&self) -> Option<((bool, bool, Option<u64>), bool)> {
+    ///
+    /// `prefer_aggregate` is [`ReadinessMemo::read`]'s: `false` for the re-read before an
+    /// activation, so the epoch never flips on the aggregate.
+    async fn current_readiness(
+        &self,
+        prefer_aggregate: bool,
+    ) -> Option<((bool, bool, Option<u64>), bool)> {
         let now_nanos = nanos_since_epoch(SystemTime::now());
         if let Ok(memo) = self.readiness_memo.lock() {
             if let Some(held) = memo.as_ref().filter(|m| m.is_current(now_nanos)) {
@@ -7417,7 +7562,10 @@ impl JournalConsolidator {
         // after the read started, so the read may predate the install and is not held.
         let generation = self.readiness_memo_generation.load(Ordering::SeqCst);
         let cache_dir = self.cache_dir.clone();
-        let fresh = match tokio::task::spawn_blocking(move || ReadinessMemo::read(&cache_dir)).await
+        let fresh = match tokio::task::spawn_blocking(move || {
+            ReadinessMemo::read(&cache_dir, prefer_aggregate)
+        })
+        .await
         {
             Ok(fresh) => fresh,
             Err(e) => {
@@ -7433,7 +7581,10 @@ impl JournalConsolidator {
                 *memo = Some(fresh);
             }
         }
-        Some((fresh.evaluate(nanos_since_epoch(SystemTime::now())), true))
+        Some((
+            fresh.evaluate(nanos_since_epoch(SystemTime::now())),
+            !fresh.fold_from_aggregate,
+        ))
     }
 
     /// The lightweight `.ready` publication: both rotation flags `false`, no repair age, the live
@@ -7682,7 +7833,7 @@ impl JournalConsolidator {
         // figures come from a `ReadinessMemo` — see its doc for why a cached value cannot
         // activate the epoch; `fold_incomplete_total` is a live process counter and is read
         // fresh every time.
-        let Some((readiness, read_this_call)) = self.current_readiness().await else {
+        let Some((readiness, fully_read_this_call)) = self.current_readiness(true).await else {
             return;
         };
         let mut current = self.publish_readiness(&instance_id, readiness).await;
@@ -7721,8 +7872,9 @@ impl JournalConsolidator {
         // a new one for this instance, and the cost of keeping it is only that activation — a
         // one-time event — waits for the pass to land. Publication above is not held back: a
         // peer reading this record gets what it always could. Phase L continues meanwhile,
-        // which is the incumbent's behaviour. The `st_size` fold is not checked: nothing it
-        // writes is an activation input.
+        // which is the incumbent's behaviour. The `st_size` fold is not checked: its aggregate
+        // can only hold activation back, because a `Permitted` verdict from it is re-read from
+        // the checkpoints below.
         if self.readiness_pass_in_flight() {
             debug!(
                 "Activation gate: this instance's staged fold or ledger repair is in flight, so \
@@ -7732,17 +7884,18 @@ impl JournalConsolidator {
         }
         // Both rotations are evaluated against `current`, this call's read, and against no other
         // record's flags (design § 16.6.6 B10.2); the re-read below is what makes that read
-        // current when it came from the memo.
+        // current when it came from the memo or the `st_size` aggregate.
         let mut assessment = self
             .activation_assessment_blocking(&ledger_instances, &current)
             .await;
-        if matches!(assessment.verdict, ActivationVerdict::Permitted) && !read_this_call {
-            // Never activate on cached evidence. Re-read the volume, republish this instance's
-            // record from the fresh read, and evaluate the verdict again: a shard that appeared,
-            // or a document that went unreadable, since the memo was read now blocks here
-            // exactly as it would have without the memo.
+        if matches!(assessment.verdict, ActivationVerdict::Permitted) && !fully_read_this_call {
+            // Never activate on cached evidence, or on fold evidence from the `st_size`
+            // aggregate. Re-read the volume, republish this instance's record from the fresh
+            // read, and evaluate the verdict again: a shard that appeared, or a document that
+            // went unreadable, since the memo or the aggregate was read now blocks here exactly
+            // as it would have without either.
             self.invalidate_readiness_memo();
-            let Some((fresh, _)) = self.current_readiness().await else {
+            let Some((fresh, _)) = self.current_readiness(false).await else {
                 return;
             };
             current = self.publish_readiness(&instance_id, fresh).await;
@@ -8914,7 +9067,8 @@ impl JournalConsolidator {
         // This replaces the journal-based size tracking with accumulator-based tracking
         let collected = self.collect_deltas().await;
 
-        // Apply accumulator deltas to size state (with clamping to 0), and delete the delta
+        // Apply accumulator deltas to size state (clamped at 0 on publication, the cut carried
+        // into this instance's accumulator), and delete the delta
         // files only once that has persisted. On an apply error the files stay, so the next
         // cycle re-applies them, and this cycle reports no delta because it applied none.
         // A sum of zero over non-empty files (+N and -N) has nothing to apply and is deleted.
@@ -9427,10 +9581,18 @@ impl JournalConsolidator {
 
         // Acquire lock BEFORE reading journal entries to prevent race conditions
         // where multiple instances read the same entries and then both try to consolidate.
-        // Uses try_acquire_lock (single attempt, no retries) instead of acquire_lock
-        // (exponential backoff with retries). If the lock is held, skip this key and
-        // retry next cycle — cheaper than waiting ~150ms in backoff per contended key.
-        let lock = match self.lock_manager.try_acquire_lock(cache_key).await {
+        // A single attempt, no retries, instead of acquire_lock (exponential backoff with
+        // retries). If the lock is held, skip this key and retry next cycle — cheaper than
+        // waiting ~150ms in backoff per contended key.
+        //
+        // The attempt's `open` and `try_lock`, and the `close` that releases the lock, run on
+        // the blocking pool. The cycle polls up to KEY_CONCURRENCY_LIMIT key futures inside
+        // one task, so a shared-storage round trip made on that task holds every other key.
+        //
+        // At most `KEY_VOLUME_CALLS_IN_FLIGHT` of the cycle's acquires, releases and `exists()`
+        // checks are in flight at once (`key_volume_call_permit`).
+        let acquired = self.try_acquire_key_lock(cache_key).await;
+        let lock = match acquired {
             Ok(lock) => lock,
             Err(e) => {
                 // Lock contention is expected when another instance is consolidating
@@ -9441,7 +9603,76 @@ impl JournalConsolidator {
                 return Ok(ConsolidationResult::success(cache_key.to_string(), 0, 0));
             }
         };
+        let result = self
+            .consolidate_object_locked(cache_key, key_lines, &lock)
+            .await;
+        let volume_call = self.key_volume_call_permit().await;
+        crate::metadata_lock_manager::release_off_worker_holding(lock, volume_call).await;
+        result
+    }
 
+    /// The key's slot lock: one attempt, off the runtime workers, under a per-key volume-call
+    /// permit that moves into the blocking task. If this future is dropped while the attempt
+    /// runs (the key's `per_key_budget` elapsed), the permit stays held until the attempt
+    /// returns, so the bound holds across a timeout.
+    async fn try_acquire_key_lock(
+        &self,
+        cache_key: &str,
+    ) -> Result<crate::metadata_lock_manager::MetadataLock> {
+        let volume_call = self.key_volume_call_permit().await;
+        self.lock_manager
+            .try_acquire_lock_off_worker(cache_key, volume_call)
+            .await
+    }
+    /// The journal manager this consolidator reads and the hybrid writer appends through.
+    /// Shutdown closes its grouped fill appends (`ShutdownCoordinator::initiate_shutdown`).
+    pub(crate) fn journal_manager(&self) -> &Arc<JournalManager> {
+        &self.journal_manager
+    }
+
+    /// One of [`KEY_VOLUME_CALLS_IN_FLIGHT`] permits, held for one per-key cache-volume call.
+    /// Each call waits for nothing while it holds one, so a key future holding its slot lock and
+    /// waiting here cannot block the holder. The caller moves it into the call's blocking task.
+    /// `None` only if the semaphore were closed, which nothing does.
+    async fn key_volume_call_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        #[cfg(test)]
+        if KEY_VOLUME_CALLS_UNBOUNDED {
+            return None;
+        }
+        Arc::clone(&self.key_volume_calls)
+            .acquire_owned()
+            .await
+            .ok()
+    }
+
+    /// `path.try_exists()` on the blocking pool under a per-key volume-call permit held inside
+    /// the blocking task, an error read as absent (as `Path::exists` reads one).
+    async fn key_path_exists(&self, path: PathBuf) -> bool {
+        let volume_call = self.key_volume_call_permit().await;
+        tokio::task::spawn_blocking(move || {
+            let exists = {
+                #[cfg(test)]
+                let _counted =
+                    crate::metadata_lock_manager::slow_acquire_seam::count(&path.to_string_lossy());
+                path.try_exists()
+            };
+            drop(volume_call);
+            exists
+        })
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or(false)
+    }
+
+    /// [`Self::consolidate_object_with_files`]'s work once it holds the key's slot lock,
+    /// which it releases after this returns.
+    async fn consolidate_object_locked(
+        &self,
+        cache_key: &str,
+        key_lines: Option<&KeyLines>,
+        lock: &crate::metadata_lock_manager::MetadataLock,
+    ) -> Result<ConsolidationResult> {
         // Now that we hold the lock, read journal entries.
         // Use the pre-built index when available (avoids re-scanning all journal files).
         let all_entries = match match key_lines {
@@ -9596,15 +9827,19 @@ impl JournalConsolidator {
         // Entries for a key with no `.meta` create one only through a range fill that
         // carries the object's metadata. Anything else describes an object that is already
         // gone: entry reclaim and byte eviction unlink the document and then journal a
-        // `Remove` per range, and a cache-hit `TtlRefresh` / `AccessUpdate` or a
+        // `Remove` per range, and a cache-hit `AccessUpdate` or a
         // `Graduation` validated against a `.meta` a peer has since deleted. Folding them
         // would create a default document (empty ETag, no ranges, zero TTL) for a deleted
         // key. Clean up the journal lines and write nothing.
-        if no_document_source_for_absent_meta(&valid_entries, || {
-            self.get_metadata_file_path(cache_key)
-                .map(|p| p.exists())
-                .unwrap_or(true)
-        }) {
+        //
+        // The first test takes the `.meta` as absent; only when no entry can create a document
+        // does the `exists()` run, on the blocking pool.
+        if no_document_source_for_absent_meta(&valid_entries, || false)
+            && !match self.get_metadata_file_path(cache_key) {
+                Ok(p) => self.key_path_exists(p).await,
+                Err(_) => true,
+            }
+        {
             debug!(
                 "No document-creating journal entry for absent .meta, no document written: cache_key={}, entries={}",
                 cache_key,
@@ -9753,7 +9988,7 @@ impl JournalConsolidator {
         );
 
         // Write updated metadata to disk
-        if let Err(e) = self.write_metadata_to_disk(&metadata, &lock).await {
+        if let Err(e) = self.write_metadata_to_disk(&metadata, lock).await {
             let error_msg = format!("Failed to write metadata: {}", e);
             warn!(
                 "Consolidation failed: cache_key={}, error={}",
@@ -9766,13 +10001,6 @@ impl JournalConsolidator {
         }
         if healed_from.is_some() {
             crate::disk_cache::note_metadata_heal_overwrite(cache_key);
-        }
-
-        // The key's `.meta` now exists, so this instance's fill-visibility entry for it (if any)
-        // is superseded. Lookups would drop it on sight anyway (disk wins); dropping it here
-        // keeps the entry from lingering until the next read.
-        if let Some(tracker) = self.fill_visibility_tracker.get() {
-            tracker.note_folded(cache_key);
         }
 
         // Every newly admitted range is appended to this instance's tail-delta, so selection can see it before its shard is next rebuilt.
@@ -9983,8 +10211,15 @@ impl JournalConsolidator {
         let mut stale_entries = Vec::new();
         let now = SystemTime::now();
         let stale_timeout = Duration::from_secs(self.config.stale_entry_timeout_secs);
+        let present = self.validation_probes_present(entries).await;
 
-        for entry in entries {
+        for (entry, present) in entries.iter().zip(present) {
+            // A 2.8 proxy's hit-statistics line: dropped unapplied, with the stale entries, so
+            // it leaves the journal. See `JournalOperation::TtlRefresh`.
+            if entry.operation == JournalOperation::TtlRefresh {
+                stale_entries.push(entry.clone());
+                continue;
+            }
             // Remove operations are ALWAYS valid - the file is intentionally deleted
             // This is critical for eviction journal entries to be processed for size tracking
             if matches!(entry.operation, JournalOperation::Remove) {
@@ -9996,9 +10231,9 @@ impl JournalConsolidator {
                 continue;
             }
 
-            // TtlRefresh, AccessUpdate and Graduation are object-level operations that
+            // AccessUpdate and Graduation are object-level operations that
             // don't target a specific range file. They update object metadata
-            // (expires_at, access_count, graduation_accounted). Validate by checking the
+            // (access_count, graduation_accounted). Validate by checking the
             // metadata file exists instead of a range file.
             //
             // Graduation was missing from this list, and the omission silently disabled
@@ -10014,18 +10249,9 @@ impl JournalConsolidator {
             // cycles. Do not remove Graduation from this list.
             if matches!(
                 entry.operation,
-                JournalOperation::TtlRefresh
-                    | JournalOperation::AccessUpdate
-                    | JournalOperation::Graduation
+                JournalOperation::AccessUpdate | JournalOperation::Graduation
             ) {
-                let metadata_base_dir = self.cache_dir.join("metadata");
-                let metadata_path = crate::disk_cache::get_sharded_path(
-                    &metadata_base_dir,
-                    &entry.cache_key,
-                    ".meta",
-                );
-                let metadata_exists = metadata_path.as_ref().is_ok_and(|p| p.exists());
-                if metadata_exists {
+                if present {
                     valid_entries.push(entry.clone());
                     debug!(
                         "Object-level journal entry validated (metadata exists): cache_key={}, op={:?}",
@@ -10065,7 +10291,7 @@ impl JournalConsolidator {
                 }
             };
 
-            if range_file_path.exists() {
+            if present {
                 // Range file exists - entry is valid
                 valid_entries.push(entry.clone());
                 debug!(
@@ -10117,6 +10343,50 @@ impl JournalConsolidator {
         );
 
         (valid_entries, stale_entries)
+    }
+
+    /// The `exists()` answers [`Self::validate_journal_entries_with_staleness`] reads, one per
+    /// entry, from one blocking-pool task: the `.meta` for an `AccessUpdate` or `Graduation`,
+    /// the range file for any other entry but a `Remove`, and `false` where there is no path.
+    /// The cycle's key futures share one task, so a `stat` on a slow shared volume made there
+    /// stalls every key. If the blocking task fails, the probes run here instead.
+    async fn validation_probes_present(&self, entries: &[JournalEntry]) -> Vec<bool> {
+        let metadata_base_dir = self.cache_dir.join("metadata");
+        let paths: Vec<Option<PathBuf>> = entries
+            .iter()
+            .map(|entry| match entry.operation {
+                JournalOperation::Remove | JournalOperation::TtlRefresh => None,
+                JournalOperation::AccessUpdate | JournalOperation::Graduation => {
+                    crate::disk_cache::get_sharded_path(
+                        &metadata_base_dir,
+                        &entry.cache_key,
+                        ".meta",
+                    )
+                    .ok()
+                }
+                _ => self
+                    .get_range_file_path(&entry.cache_key, &entry.range_spec)
+                    .ok(),
+            })
+            .collect();
+        let owned = paths.clone();
+        let volume_call = self.key_volume_call_permit().await;
+        match tokio::task::spawn_blocking(move || {
+            let present = probe_paths_exist(&owned);
+            drop(volume_call);
+            present
+        })
+        .await
+        {
+            Ok(present) => present,
+            Err(e) => {
+                warn!(
+                    "Journal validation probe task failed, probing on the consolidator task: {}",
+                    e
+                );
+                probe_paths_exist(&paths)
+            }
+        }
     }
 
     /// Whether the file at `listing`'s path is the file `listing` describes: its recorded
@@ -10419,7 +10689,7 @@ impl JournalConsolidator {
     /// Resolve conflicts between metadata and journal entries
     ///
     /// This only applies to Add and Remove operations, which carry full range data.
-    /// TtlRefresh and AccessUpdate operations are incremental updates that should not
+    /// AccessUpdate operations are incremental updates that should not
     /// replace existing range data - they only modify specific fields.
     pub(crate) async fn resolve_conflicts(
         &self,
@@ -10427,13 +10697,14 @@ impl JournalConsolidator {
         journal_entries: &[JournalEntry],
     ) -> Result<usize> {
         let mut conflicts_resolved = 0;
+        let object_is_write_cached = metadata.object_metadata.is_write_cached;
 
         // Group journal entries by range (start, end), but only for operations that
-        // carry full range data (Add, Remove). TtlRefresh, AccessUpdate and
+        // carry full range data (Add, Remove). AccessUpdate and
         // Graduation are object-level updates that should not replace existing ranges.
         let mut journal_ranges: HashMap<(u64, u64), &JournalEntry> = HashMap::new();
         for entry in journal_entries {
-            // Skip TtlRefresh, AccessUpdate and Graduation - they don't carry full range
+            // Skip AccessUpdate and Graduation - they don't carry full range
             // data and must not participate in conflict resolution.
             //
             // Graduation matters here specifically because its `RangeSpec` is a carrier
@@ -10444,9 +10715,7 @@ impl JournalConsolidator {
             // `file_path` and the true compressed size. Harmless before the validation
             // fix above only because graduation entries never reached this function.
             match entry.operation {
-                JournalOperation::TtlRefresh
-                | JournalOperation::AccessUpdate
-                | JournalOperation::Graduation => continue,
+                JournalOperation::AccessUpdate | JournalOperation::Graduation => continue,
                 _ => {}
             }
 
@@ -10493,8 +10762,21 @@ impl JournalConsolidator {
             {
                 // Compare timestamps to determine which is more recent
                 if journal_entry.timestamp > existing_range.created_at {
-                    // Journal entry is more recent, update metadata range
+                    // Journal entry is more recent, update metadata range. A range the `.meta`
+                    // holds graduated stays graduated: a completed upload's `Add` journalled
+                    // before its first GET graduated it carries `staged: Some(true)`, and copying
+                    // it back would list graduated bytes staged again, which the graduation has
+                    // already debited (finding 8) and the next removal would debit again
+                    // (finding 11). A staged object's `.meta` is write-cached, so this never
+                    // un-stages one.
+                    let listed_graduated = !object_is_write_cached
+                        && !crate::cache_types::is_staged_range_spec(existing_range, false);
                     *existing_range = journal_entry.range_spec.clone();
+                    existing_range.last_accessed =
+                        existing_range.last_accessed.min(SystemTime::now());
+                    if listed_graduated {
+                        existing_range.staged = Some(false);
+                    }
                     conflicts_resolved += 1;
                     debug!(
                         "Resolved conflict in favor of journal entry: cache_key={}, range={}-{}",
@@ -10754,7 +11036,7 @@ impl JournalConsolidator {
 
     /// Apply journal entries to metadata
     ///
-    /// This method applies Add, Update, Remove, TtlRefresh, and AccessUpdate operations
+    /// This method applies Add, Update, Remove, AccessUpdate and Graduation operations
     /// to the metadata. Size tracking is done by comparing metadata before/after,
     /// not by tracking individual entries.
     ///
@@ -10779,6 +11061,10 @@ impl JournalConsolidator {
         // see WHICH keys were retired as no-ops without turning on per-entry debug logging.
         // Spec: cache-eviction-at-scale § 16.6.8.
         let mut graduation_noop_entries: Vec<String> = Vec::new();
+        // This proxy's clock, read once for the batch. No `last_accessed` stored here is later
+        // than it, so a record stamped by a peer whose clock runs ahead (or a corrupt line)
+        // cannot rank a range hottest until real time catches up.
+        let batch_now = SystemTime::now();
 
         // Note: Object-level expires_at is set to ~100 years, so no need to extend it
         // Individual range TTLs are what matter for cache validity
@@ -10798,6 +11084,9 @@ impl JournalConsolidator {
                     // `retire_unservable_extents` unlists it once its file is unlinked.
                     if !range_exists {
                         metadata.ranges.push(entry.range_spec.clone());
+                        if let Some(added) = metadata.ranges.last_mut() {
+                            added.last_accessed = added.last_accessed.min(batch_now);
+                        }
                         entries_applied += 1;
                         // Only count size for Add entries that were actually applied
                         size_affecting_entries.push(entry.clone());
@@ -10892,29 +11181,6 @@ impl JournalConsolidator {
                         );
                     }
                 }
-                JournalOperation::TtlRefresh => {
-                    // Refresh TTL at the object level
-                    if let Some(new_ttl_secs) = entry.new_ttl_secs {
-                        let new_ttl = std::time::Duration::from_secs(new_ttl_secs);
-                        metadata.refresh_object_ttl(new_ttl);
-                        // Also update last_accessed on the specific range if found
-                        if let Some(existing_range) = metadata.ranges.iter_mut().find(|r| {
-                            r.start == entry.range_spec.start && r.end == entry.range_spec.end
-                        }) {
-                            existing_range.last_accessed = entry.timestamp;
-                        }
-                        entries_applied += 1;
-                        debug!(
-                            "Applied TTL_REFRESH journal entry (object-level): cache_key={}, range={}-{}, new_ttl={}s",
-                            entry.cache_key, entry.range_spec.start, entry.range_spec.end, new_ttl_secs
-                        );
-                    } else {
-                        debug!(
-                            "TTL_REFRESH skipped - no new_ttl_secs: cache_key={}, range={}-{}",
-                            entry.cache_key, entry.range_spec.start, entry.range_spec.end
-                        );
-                    }
-                }
                 JournalOperation::Graduation => {
                     // The entry left the write (staging) tier on its first read. The
                     // `.meta` transition (clearing `is_write_cached`, recomputing
@@ -11001,14 +11267,24 @@ impl JournalConsolidator {
                         );
                     }
                 }
+                // Validation drops a 2.8 proxy's `TtlRefresh` line before it reaches here, and it
+                // carries nothing this release applies.
+                JournalOperation::TtlRefresh => {}
                 JournalOperation::AccessUpdate => {
-                    // Update access count and last_accessed for an existing range
+                    // Update access count and last_accessed for an existing range.
+                    // `last_accessed` only moves forward: each proxy flushes its hit lines at
+                    // its own offset in the 30 s period, so an older line from one proxy can
+                    // be applied in a later cycle than a newer line from another. It never
+                    // moves past this proxy's clock either: a line from the future (a peer's
+                    // clock ahead, a corrupt line) is taken as now.
                     if let Some(access_increment) = entry.access_increment {
                         if let Some(existing_range) = metadata.ranges.iter_mut().find(|r| {
                             r.start == entry.range_spec.start && r.end == entry.range_spec.end
                         }) {
                             existing_range.access_count += access_increment;
-                            existing_range.last_accessed = entry.timestamp;
+                            existing_range.last_accessed = existing_range
+                                .last_accessed
+                                .max(entry.timestamp.min(batch_now));
                             entries_applied += 1;
                             // AccessUpdate doesn't change size
                             debug!(
@@ -11077,7 +11353,7 @@ impl JournalConsolidator {
     ) -> Result<LoadedMetadata> {
         let metadata_path = self.get_metadata_file_path(cache_key)?;
 
-        if metadata_path.exists() {
+        if self.key_path_exists(metadata_path.clone()).await {
             // Load existing metadata
             let content = tokio::fs::read_to_string(&metadata_path)
                 .await
@@ -11264,8 +11540,17 @@ impl JournalConsolidator {
         // shared producer bounds the name to NAME_MAX for long keys on long hostnames.
         let temp_path = crate::cache::instance_scoped_meta_tmp_path(&metadata_path);
 
-        // Write to temporary file
-        if let Err(e) = tokio::fs::write(&temp_path, &json_content).await {
+        // Write to temporary file, retried once if the size fold removed the directory after
+        // the `create_dir_all` above (`st_size_fold::remove_empty_shard_dirs`).
+        let mut written = tokio::fs::write(&temp_path, &json_content).await;
+        if let (Err(e), Some(parent)) = (&written, metadata_path.parent()) {
+            if e.kind() == std::io::ErrorKind::NotFound
+                && tokio::fs::create_dir_all(parent).await.is_ok()
+            {
+                written = tokio::fs::write(&temp_path, &json_content).await;
+            }
+        }
+        if let Err(e) = written {
             warn!(
                 "Failed to write metadata temp file: cache_key={}, temp_path={:?}, error={}",
                 metadata.cache_key, temp_path, e
@@ -11297,8 +11582,16 @@ impl JournalConsolidator {
             metadata.cache_key, metadata_path
         );
 
+        // The key's `.meta` now exists, so this instance's fill-visibility entry for it (if any)
+        // is superseded: dropped here as `Folded`, the fold being this function's only caller.
+        // Lookups would drop it on sight anyway (disk wins).
+        if let Some(tracker) = self.fill_visibility_tracker.get() {
+            tracker.note_folded(&metadata.cache_key);
+        }
         // The disk record changed, so this instance's RAM snapshot of it is stale. Local
-        // hygiene only: a peer's RAM copy stays bounded by its own refresh_interval.
+        // hygiene only: a peer's RAM copy stays bounded by its own refresh_interval. The RAM
+        // entry only: `invalidate_metadata_cache` would also drop the fill-visibility entry,
+        // as `Invalidated`, before the line above could count it.
         let cache_manager = self
             .cache_manager
             .lock()
@@ -11306,7 +11599,8 @@ impl JournalConsolidator {
             .and_then(|guard| guard.as_ref().and_then(|weak| weak.upgrade()));
         if let Some(cache_manager) = cache_manager {
             cache_manager
-                .invalidate_metadata_cache(&metadata.cache_key)
+                .get_metadata_cache()
+                .invalidate(&metadata.cache_key)
                 .await;
         }
 
@@ -11761,8 +12055,9 @@ impl JournalConsolidator {
                 continue;
             }
             // The age is read from an opened descriptor (fresh on NFS). Any error keeps the file.
-            match crate::disk_cache::open_final_file_metadata(&path) {
-                Ok(m) if crate::orphan_reclaim::old_enough(&m) => {}
+            // Its length is the debit if this call unlinks it.
+            let bytes = match crate::disk_cache::open_final_file_metadata(&path) {
+                Ok(m) if crate::orphan_reclaim::old_enough(&m) => m.len(),
                 Ok(_) => continue,
                 Err(e) => {
                     if e.kind() != std::io::ErrorKind::NotFound {
@@ -11779,9 +12074,21 @@ impl JournalConsolidator {
                     }
                     continue;
                 }
-            }
+            };
             match std::fs::remove_file(&path) {
-                Ok(()) => unlinked += 1,
+                // The fill's rename credited the file, so its unlink debits it, as every other
+                // removal does. Only the call whose unlink succeeds debits: a second remover of
+                // the path gets `NotFound`, and the file is listed in no `.meta` (checked
+                // above), so no listing-based removal debits it either.
+                Ok(()) => {
+                    unlinked += 1;
+                    self.size_accumulator.subtract_range(
+                        cache_key,
+                        entry.range_spec.start,
+                        entry.range_spec.end,
+                        bytes,
+                    );
+                }
                 Err(e) => debug!(
                     "Retired fill's range file not unlinked: cache_key={}, path={:?}, error={}",
                     cache_key, path, e
@@ -11973,6 +12280,177 @@ mod tests {
         assert_eq!(incomplete_upload_sweep_interval_secs(86_400), 3600);
     }
 
+    /// A consolidation cycle over 32 keys whose slot-lock `open` each takes 50 ms (the
+    /// `slow_acquire_seam`, a synchronous sleep inside `try_acquire_slot_lock`) never has more
+    /// than `KEY_VOLUME_CALLS_IN_FLIGHT` of its per-key acquires, releases and `exists()` probes
+    /// in flight at once, counted inside each blocking call, and a ticker task on the same
+    /// single-threaded runtime keeps running throughout. Red sides: the acquire made on the
+    /// cycle's task, which sleeps 32 x 50 ms in sequence and starves the ticker; and
+    /// `KEY_VOLUME_CALLS_UNBOUNDED`, which lets the 32 key futures' acquires overlap.
+    ///
+    /// Vacuity: every key must reach the seam and be applied (the slots are chosen distinct,
+    /// so no key is skipped as contended without waiting), the seam must count at least an
+    /// acquire and a release per key, and the ticker must run. The count is taken inside the
+    /// blocking call, not from the permits, so a call made without a permit is counted too.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cycle_waits_on_slow_slot_lock_opens_off_its_task() {
+        const KEYS: usize = 32;
+        const DELAY: Duration = Duration::from_millis(50);
+        const PREFIX: &str = "slow-slot-bucket/";
+        let temp_dir = TempDir::new().unwrap();
+        let consolidator = graduation_test_consolidator(&temp_dir);
+        consolidator.initialize().await.unwrap();
+        let writer = JournalManager::new(temp_dir.path().to_path_buf(), "slow-writer".to_string());
+        let mut slots = std::collections::HashSet::new();
+        let mut keys = Vec::new();
+        for i in 0.. {
+            if keys.len() == KEYS {
+                break;
+            }
+            let key = format!("{PREFIX}key-{i}");
+            if slots.insert(crate::metadata_lock_manager::slot_lock_path(
+                temp_dir.path(),
+                &key,
+            )) {
+                keys.push(key);
+            }
+        }
+        let now = SystemTime::now();
+        for key in &keys {
+            let metadata = NewCacheMetadata {
+                cache_key: key.clone(),
+                ranges: vec![create_test_range_spec(0, 1023)],
+                created_at: now,
+                expires_at: now + Duration::from_secs(3600),
+                ..Default::default()
+            };
+            seed_meta_on_disk(&consolidator, &metadata).await;
+            let entry = JournalEntry {
+                operation: JournalOperation::AccessUpdate,
+                access_increment: Some(1),
+                instance_id: "slow-writer".to_string(),
+                ..remove_entry_at(key, 0, 1023, now)
+            };
+            writer.append_range_entry(key, entry).await.unwrap();
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let ticker = {
+            let stop = Arc::clone(&stop);
+            tokio::spawn(async move {
+                let mut last = std::time::Instant::now();
+                let (mut ticks, mut max_gap) = (0u64, Duration::ZERO);
+                while !stop.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    let at = std::time::Instant::now();
+                    max_gap = max_gap.max(at - last);
+                    last = at;
+                    ticks += 1;
+                }
+                (ticks, max_gap)
+            })
+        };
+        tokio::task::yield_now().await;
+        let delayed_before =
+            crate::metadata_lock_manager::slow_acquire_seam::DELAYED.load(Ordering::Relaxed);
+        let seam = crate::metadata_lock_manager::slow_acquire_seam::set(PREFIX, DELAY);
+        let started = std::time::Instant::now();
+        let result = consolidator.run_consolidation_cycle().await.unwrap();
+        let elapsed = started.elapsed();
+        let peak = crate::metadata_lock_manager::slow_acquire_seam::PEAK.load(Ordering::Relaxed);
+        let counted =
+            crate::metadata_lock_manager::slow_acquire_seam::COUNTED.load(Ordering::Relaxed);
+        drop(seam);
+        let delayed = crate::metadata_lock_manager::slow_acquire_seam::DELAYED
+            .load(Ordering::Relaxed)
+            - delayed_before;
+        stop.store(true, Ordering::Relaxed);
+        let (ticks, max_gap) = ticker.await.unwrap();
+        println!(
+            "cycle over {KEYS} keys with {DELAY:?} slot opens: {elapsed:?}; seam delays {delayed}; \
+             entries consolidated {}; volume calls counted {counted}, peak in flight {peak}; \
+             ticker {ticks} ticks, longest gap {max_gap:?}",
+            result.entries_consolidated
+        );
+        assert!(
+            delayed >= KEYS as u64 && result.entries_consolidated == KEYS,
+            "fixture precondition: every key reaches the slow open and is applied (delays \
+             {delayed}, consolidated {})",
+            result.entries_consolidated
+        );
+        assert!(
+            counted >= 2 * KEYS as u64,
+            "fixture precondition: the seam counts an acquire and a release per key (counted \
+             {counted})"
+        );
+        assert!(
+            peak as usize <= KEY_VOLUME_CALLS_IN_FLIGHT,
+            "THE CONSOLIDATOR HAD {peak} PER-KEY VOLUME CALLS IN FLIGHT AT ONCE, ABOVE ITS BOUND \
+             OF {KEY_VOLUME_CALLS_IN_FLIGHT} ({counted} calls over {KEYS} keys)"
+        );
+        assert!(
+            ticks > 0 && max_gap < DELAY * 4,
+            "ANOTHER TASK ON THE RUNTIME STALLED FOR {max_gap:?} ({ticks} ticks) during the cycle"
+        );
+    }
+
+    /// A key future that stops waiting while its slot-lock acquire runs (its per-key budget
+    /// elapsed) does not give up its volume-call permit: the permit is held inside the blocking
+    /// task, so the next per-key call waits for it, and no more than
+    /// `KEY_VOLUME_CALLS_IN_FLIGHT` calls are in flight at once.
+    ///
+    /// RED SIDE: the acquire's permit held on the key future instead (the acquire passed `()`,
+    /// the permit kept beside its await): the abandoned acquire releases it, and an `exists()`
+    /// probe runs beside the acquire still sleeping in its `open`. Vacuity: the acquire must
+    /// reach the slow open and be abandoned while it sleeps, and the seam must count both calls
+    /// inside their blocking tasks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_abandoned_slot_lock_acquire_keeps_its_volume_call_permit_until_it_returns() {
+        const DELAY: Duration = Duration::from_millis(400);
+        const PREFIX: &str = "abandoned-acquire-bucket/";
+        let temp_dir = TempDir::new().unwrap();
+        let consolidator = graduation_test_consolidator(&temp_dir);
+        let delayed_before =
+            crate::metadata_lock_manager::slow_acquire_seam::DELAYED.load(Ordering::Relaxed);
+        let seam = crate::metadata_lock_manager::slow_acquire_seam::set(PREFIX, DELAY);
+        let key = format!("{PREFIX}key");
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(50),
+            consolidator.try_acquire_key_lock(&key),
+        )
+        .await;
+        let probe = temp_dir.path().join(PREFIX).join("probe");
+        let started = std::time::Instant::now();
+        consolidator.key_path_exists(probe).await;
+        let probe_wait = started.elapsed();
+        let peak = crate::metadata_lock_manager::slow_acquire_seam::PEAK.load(Ordering::Relaxed);
+        let counted =
+            crate::metadata_lock_manager::slow_acquire_seam::COUNTED.load(Ordering::Relaxed);
+        drop(seam);
+        let delayed = crate::metadata_lock_manager::slow_acquire_seam::DELAYED
+            .load(Ordering::Relaxed)
+            - delayed_before;
+        println!(
+            "abandoned acquire timed out {}; seam delays {delayed}; calls counted {counted}, peak \
+             in flight {peak}; the probe waited {probe_wait:?}",
+            abandoned.is_err()
+        );
+        assert!(
+            abandoned.is_err() && delayed >= 1,
+            "fixture precondition: the acquire reached the slow open and was abandoned while it \
+             slept (timed out {}, delays {delayed})",
+            abandoned.is_err()
+        );
+        assert!(
+            counted >= 2,
+            "fixture precondition: the seam counted the acquire and the probe (counted {counted})"
+        );
+        assert!(
+            peak as usize <= KEY_VOLUME_CALLS_IN_FLIGHT,
+            "AN ABANDONED SLOT-LOCK ACQUIRE GAVE UP ITS VOLUME-CALL PERMIT: {peak} PER-KEY VOLUME \
+             CALLS IN FLIGHT AT ONCE, ABOVE THE BOUND OF {KEY_VOLUME_CALLS_IN_FLIGHT} (the probe \
+             waited {probe_wait:?})"
+        );
+    }
     /// Build a consolidator over a temp dir, for the graduation-accounting tests below.
     pub(super) fn graduation_test_consolidator(temp_dir: &TempDir) -> JournalConsolidator {
         JournalConsolidator::new(
@@ -12130,12 +12608,6 @@ mod tests {
                 false,
             ),
             (
-                "ttl-refresh",
-                vec![JournalOperation::TtlRefresh],
-                None,
-                false,
-            ),
-            (
                 "graduation",
                 vec![JournalOperation::Graduation],
                 None,
@@ -12178,8 +12650,8 @@ mod tests {
                     ..remove_entry_at(&key, 0, 4095, now)
                 };
                 match op {
-                    JournalOperation::TtlRefresh => entry.new_ttl_secs = Some(600),
                     JournalOperation::AccessUpdate => entry.access_increment = Some(1),
+                    JournalOperation::TtlRefresh => {}
                     JournalOperation::Graduation => {
                         entry = graduation_entry(&key, 4096, "test-instance");
                     }
@@ -12271,8 +12743,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let dir = temp_dir.path().to_path_buf();
         std::fs::create_dir_all(dir.join("metadata").join("_journals")).unwrap();
-        let mut dc =
-            crate::disk_cache::DiskCacheManager::new(dir.clone(), true, 1024, false, 1_048_576);
+        let mut dc = crate::disk_cache::DiskCacheManager::new(dir.clone(), true, false, 1_048_576);
         let writer = crate::hybrid_metadata_writer::HybridMetadataWriter::new(Arc::new(
             JournalManager::new(dir.clone(), "scn3-instance".to_string()),
         ));
@@ -12410,8 +12881,8 @@ mod tests {
     /// A stub the earlier path wrote WAS counted in `cached_objects`. The fold
     /// reported `is_new_object = had_no_ranges_before && entries_consolidated > 0` (before
     /// Made it "the fold created the document"; a stub is a created document), a default
-    /// document has no ranges, and the `Remove` arm counts itself applied unconditionally
-    /// (as does `TtlRefresh` with a TTL). Only an AccessUpdate-only stub went uncounted. The
+    /// document has no ranges, and the `Remove` arm counts itself applied unconditionally.
+    /// Only an AccessUpdate-only stub went uncounted. The
     /// stub reaper therefore decrements `cached_objects` once per stub it removes.
     #[tokio::test]
     async fn a_stub_from_the_old_default_document_path_counted_as_a_new_object() {
@@ -12431,14 +12902,6 @@ mod tests {
         assert!(
             applied(base.clone()) > 0,
             "a Remove-only stub reported is_new_object"
-        );
-        assert!(
-            applied(JournalEntry {
-                operation: JournalOperation::TtlRefresh,
-                new_ttl_secs: Some(600),
-                ..base.clone()
-            }) > 0,
-            "a TtlRefresh-only stub reported is_new_object"
         );
         assert_eq!(
             applied(JournalEntry {
@@ -12913,6 +13376,69 @@ mod tests {
         assert_eq!(unlinked, 1);
     }
 
+    /// D40: unlinking a retired identity-less fill's file debits the bytes it removed, once.
+    ///
+    /// RED SIDE: the unlink without the debit. The accumulator does not move.
+    #[test]
+    fn a_retired_fill_file_unlinked_is_debited_once() {
+        let temp_dir = TempDir::new().unwrap();
+        let consolidator = graduation_test_consolidator(&temp_dir);
+        let key = "test-bucket/retired-debit";
+        let ranges_dir = temp_dir.path().join("ranges");
+        let old =
+            filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_secs(7200));
+        let mut entry = remove_entry_at(key, 0, 4095, SystemTime::now());
+        entry.operation = JournalOperation::Add;
+        let path = consolidator
+            .get_range_file_path(key, &entry.range_spec)
+            .unwrap();
+        let rel = path.strip_prefix(&ranges_dir).unwrap().to_string_lossy();
+        entry.range_spec.file_path = rel.to_string();
+        entry.range_file_path = rel.to_string();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, vec![1u8; 1000]).unwrap();
+        filetime::set_file_mtime(&path, old).unwrap();
+        let entries = vec![entry];
+        let before = consolidator.size_accumulator.current_delta();
+        assert_eq!(
+            consolidator.unlink_retired_fill_files(key, &entries, &entries),
+            1,
+            "fixture precondition: the retired fill's file is unlinked"
+        );
+        assert_eq!(
+            consolidator.size_accumulator.current_delta(),
+            before - 1000,
+            "THE UNLINKED RETIRED FILL WAS NOT DEBITED its 1000 bytes"
+        );
+        assert_eq!(
+            consolidator.unlink_retired_fill_files(key, &entries, &entries),
+            0
+        );
+        assert_eq!(
+            consolidator.size_accumulator.current_delta(),
+            before - 1000,
+            "a second retirement of the same fill debited again"
+        );
+    }
+    /// A 2.8 proxy's `TtlRefresh` line parses during a rolling upgrade and is dropped
+    /// unapplied: it lands in the stale set (removed from the journal) and not the valid one.
+    ///
+    /// RED SIDE: without the variant the line does not parse.
+    #[tokio::test]
+    async fn a_2_8_ttl_refresh_line_parses_and_is_dropped_unapplied() {
+        let temp_dir = TempDir::new().unwrap();
+        let consolidator = graduation_test_consolidator(&temp_dir);
+        let entry: JournalEntry = serde_json::from_str(LINE_2_8_TTL_REFRESH)
+            .expect("A 2.8 TtlRefresh JOURNAL LINE DID NOT PARSE");
+        assert_eq!(entry.operation, JournalOperation::TtlRefresh);
+        let (valid, stale) = consolidator
+            .validate_journal_entries_with_staleness(std::slice::from_ref(&entry))
+            .await;
+        assert!(valid.is_empty(), "a TtlRefresh line was kept for applying");
+        assert_eq!(stale.len(), 1, "a TtlRefresh line was not dropped");
+    }
+    /// A `TtlRefresh` line as a 2.8 proxy's cache-hit buffer writes it.
+    const LINE_2_8_TTL_REFRESH: &str = r#"{"timestamp":{"secs_since_epoch":1764000000,"nanos_since_epoch":0},"instance_id":"proxy-2-8:4242","cache_key":"test-bucket/scn1/object","range_spec":{"start":0,"end":99,"file_path":"","compression_algorithm":"Lz4","compressed_size":0,"uncompressed_size":0,"created_at":{"secs_since_epoch":1764000000,"nanos_since_epoch":0},"last_accessed":{"secs_since_epoch":1764000000,"nanos_since_epoch":0},"access_count":0,"staged":null},"operation":"TtlRefresh","range_file_path":"","metadata_version":0,"new_ttl_secs":7200}"#;
     /// A `Remove` entry for `(start, end)` stamped `timestamp`, as
     /// `write_eviction_journal_entries` builds it.
     pub(super) fn remove_entry_at(
@@ -13040,6 +13566,195 @@ mod tests {
         tokio::fs::write(&path, serde_json::to_string(metadata).unwrap())
             .await
             .unwrap();
+    }
+
+    /// Two proxies' hit lines for one range, the newer applied in an earlier cycle than the
+    /// older: proxy B's line (20 s after the fill) reaches the journal and is applied in cycle
+    /// 1, then proxy A's (5 s after the fill), flushed later at A's offset, in cycle 2.
+    /// `last_accessed` stays at B's time and both increments count. Each line is applied in its
+    /// own cycle, so the journal reader's timestamp sort cannot order them. Red side: the
+    /// `AccessUpdate` arm assigning the entry's timestamp (`last_accessed` reads A's time).
+    #[tokio::test]
+    async fn an_older_hit_line_applied_in_a_later_cycle_does_not_move_last_accessed_back() {
+        let temp_dir = TempDir::new().unwrap();
+        let consolidator = graduation_test_consolidator(&temp_dir);
+        consolidator.initialize().await.unwrap();
+        let key = "phase-bucket/last-accessed";
+        let filled = SystemTime::now() - Duration::from_secs(120);
+        let (newer, older) = (
+            filled + Duration::from_secs(20),
+            filled + Duration::from_secs(5),
+        );
+        let mut range = create_test_range_spec(0, 1023);
+        range.created_at = filled;
+        range.last_accessed = filled;
+        let metadata = NewCacheMetadata {
+            cache_key: key.to_string(),
+            ranges: vec![range],
+            created_at: filled,
+            expires_at: SystemTime::now() + Duration::from_secs(3600),
+            ..Default::default()
+        };
+        seed_meta_on_disk(&consolidator, &metadata).await;
+        let meta_path = consolidator.get_metadata_file_path(key).unwrap();
+        let read_range = || {
+            let doc: NewCacheMetadata =
+                serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+            (doc.ranges[0].last_accessed, doc.ranges[0].access_count)
+        };
+        for (cycle, (proxy, at)) in [("proxy-b", newer), ("proxy-a", older)]
+            .into_iter()
+            .enumerate()
+        {
+            let writer = JournalManager::new(temp_dir.path().to_path_buf(), proxy.to_string());
+            let entry = JournalEntry {
+                operation: JournalOperation::AccessUpdate,
+                access_increment: Some(1),
+                instance_id: proxy.to_string(),
+                ..remove_entry_at(key, 0, 1023, at)
+            };
+            writer.append_range_entry(key, entry).await.unwrap();
+            let result = consolidator.run_consolidation_cycle().await.unwrap();
+            assert_eq!(
+                result.entries_consolidated,
+                1,
+                "fixture precondition: cycle {} applies {proxy}'s one line",
+                cycle + 1
+            );
+            if cycle == 0 {
+                assert_eq!(
+                    read_range(),
+                    (newer, 2),
+                    "fixture precondition: cycle 1 applies the newer line"
+                );
+            }
+        }
+        let (last_accessed, access_count) = read_range();
+        assert_eq!(
+            access_count, 3,
+            "fixture precondition: the older line reached the AccessUpdate arm"
+        );
+        assert_eq!(
+            last_accessed, newer,
+            "LAST_ACCESSED MOVED BACK: the older hit line, applied in the later cycle, set it to \
+             {last_accessed:?} (newer {newer:?}, older {older:?})"
+        );
+    }
+    /// A hit line stamped a day ahead of the clock (a peer whose clock runs ahead, or a corrupt
+    /// line) leaves `last_accessed` at most the consolidating proxy's now, and an ordinary line
+    /// applied in a later cycle then moves it forward. Red side: the `AccessUpdate` arm using
+    /// the entry's timestamp unclamped (`last_accessed` reads a day ahead).
+    #[test]
+    fn a_future_dated_hit_line_cannot_pin_last_accessed_ahead_of_the_clock() {
+        let temp_dir = TempDir::new().unwrap();
+        let consolidator = graduation_test_consolidator(&temp_dir);
+        let key = "phase-bucket/future-hit";
+        let filled = SystemTime::now() - Duration::from_secs(120);
+        let mut range = create_test_range_spec(0, 1023);
+        range.created_at = filled;
+        range.last_accessed = filled;
+        let mut metadata = NewCacheMetadata {
+            cache_key: key.to_string(),
+            ranges: vec![range],
+            created_at: filled,
+            expires_at: SystemTime::now() + Duration::from_secs(3600),
+            ..Default::default()
+        };
+        let hit = |at: SystemTime| JournalEntry {
+            operation: JournalOperation::AccessUpdate,
+            access_increment: Some(1),
+            ..remove_entry_at(key, 0, 1023, at)
+        };
+        let before = SystemTime::now();
+        let future = before + Duration::from_secs(86_400);
+        let (applied, _, _) = consolidator.apply_journal_entries(&mut metadata, &[hit(future)]);
+        let after = SystemTime::now();
+        assert_eq!(
+            applied, 1,
+            "fixture precondition: the future line reached the arm"
+        );
+        assert_eq!(
+            metadata.ranges[0].access_count, 2,
+            "fixture precondition: the increment counted"
+        );
+        let stored = metadata.ranges[0].last_accessed;
+        assert!(
+            stored <= after,
+            "LAST_ACCESSED FROM THE FUTURE: a hit line a day ahead left it at {stored:?} (now {after:?})"
+        );
+        assert!(
+            stored >= before,
+            "the clamped line must still count as a hit at now: {stored:?} (before {before:?})"
+        );
+        let later = SystemTime::now();
+        let (applied, _, _) = consolidator.apply_journal_entries(&mut metadata, &[hit(later)]);
+        assert_eq!(applied, 1);
+        assert_eq!(
+            metadata.ranges[0].last_accessed, later,
+            "an ordinary line applied in a later cycle must move last_accessed forward"
+        );
+    }
+
+    /// An `Add` whose `RangeSpec` carries a `last_accessed` a day ahead (a filling peer's clock)
+    /// is stored no later than the consolidating proxy's now. Red side: the `Add` arm storing
+    /// the spec as journalled.
+    #[test]
+    fn a_future_dated_add_cannot_store_last_accessed_ahead_of_the_clock() {
+        let temp_dir = TempDir::new().unwrap();
+        let consolidator = graduation_test_consolidator(&temp_dir);
+        let key = "phase-bucket/future-add";
+        let mut metadata = NewCacheMetadata {
+            cache_key: key.to_string(),
+            ..Default::default()
+        };
+        let mut add = remove_entry_at(key, 0, 1023, SystemTime::now());
+        add.operation = JournalOperation::Add;
+        add.range_spec.last_accessed = SystemTime::now() + Duration::from_secs(86_400);
+        let (applied, _, _) = consolidator.apply_journal_entries(&mut metadata, &[add]);
+        let after = SystemTime::now();
+        assert_eq!(applied, 1, "fixture precondition: the Add was applied");
+        assert_eq!(metadata.ranges.len(), 1);
+        let stored = metadata.ranges[0].last_accessed;
+        assert!(
+            stored <= after,
+            "LAST_ACCESSED FROM THE FUTURE: an Add a day ahead stored {stored:?} (now {after:?})"
+        );
+    }
+
+    /// A conflict resolved in favour of a journalled `Add` whose `RangeSpec` carries a
+    /// `last_accessed` a day ahead (a filling peer's clock) stores it no later than the
+    /// consolidating proxy's now. Red side: `resolve_conflicts` keeping the copied value.
+    #[tokio::test]
+    async fn a_future_dated_add_replacing_a_range_cannot_store_last_accessed_ahead_of_the_clock() {
+        let temp_dir = TempDir::new().unwrap();
+        let consolidator = graduation_test_consolidator(&temp_dir);
+        let key = "phase-bucket/future-replacement";
+        let mut add = remove_entry_at(key, 0, 1023, SystemTime::now());
+        add.operation = JournalOperation::Add;
+        add.range_spec.last_accessed = SystemTime::now() + Duration::from_secs(86_400);
+        let mut old_range = add.range_spec.clone();
+        old_range.created_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        old_range.last_accessed = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let mut metadata = NewCacheMetadata {
+            cache_key: key.to_string(),
+            ranges: vec![old_range],
+            ..Default::default()
+        };
+        let resolved = consolidator
+            .resolve_conflicts(&mut metadata, std::slice::from_ref(&add))
+            .await
+            .unwrap();
+        let after = SystemTime::now();
+        assert_eq!(
+            resolved, 1,
+            "fixture precondition: the journal entry replaced the range"
+        );
+        assert_eq!(metadata.ranges.len(), 1);
+        let stored = metadata.ranges[0].last_accessed;
+        assert!(
+            stored <= after,
+            "LAST_ACCESSED FROM THE FUTURE: a replacement a day ahead stored {stored:?} (now {after:?})"
+        );
     }
 
     /// **The red side for the defect that disabled graduation accounting entirely.**
@@ -13474,12 +14189,8 @@ mod tests {
     /// in timestamp order (oldest first), ensuring the final state reflects the most recent operation.
     /// **Validates: Requirements 4.4**
     #[quickcheck]
-    fn prop_consolidation_timestamp_ordering(num_entries: u8, base_ttl: u16) -> TestResult {
-        // Filter invalid inputs
+    fn prop_consolidation_timestamp_ordering(num_entries: u8) -> TestResult {
         let num_entries = (num_entries % 10) + 2; // 2-11 entries
-        if base_ttl == 0 {
-            return TestResult::discard();
-        }
 
         let rt = tokio::runtime::Runtime::new().unwrap();
 
@@ -13536,19 +14247,17 @@ mod tests {
             for i in 0..num_entries {
                 // Create entries with timestamps in reverse order (newest first)
                 let timestamp = now + Duration::from_secs((num_entries - i) as u64 * 10);
-                let new_ttl = base_ttl as u64 + (i as u64 * 100);
-
                 entries.push(JournalEntry {
                     timestamp,
                     instance_id: "test-instance".to_string(),
                     cache_key: cache_key.to_string(),
                     range_spec: range_spec.clone(),
-                    operation: JournalOperation::TtlRefresh,
+                    operation: JournalOperation::AccessUpdate,
                     range_file_path: "test_range.bin".to_string(),
                     metadata_version: 1,
-                    new_ttl_secs: Some(new_ttl),
+                    new_ttl_secs: None,
                     object_ttl_secs: None,
-                    access_increment: None,
+                    access_increment: Some(1),
                     object_metadata: None,
                     fill_witness: None,
                 });
@@ -13569,37 +14278,27 @@ mod tests {
                 ));
             }
 
-            // Property 2: Final TTL should reflect the entry with the LATEST timestamp
-            // Since entries are in reverse order, the first entry has the latest timestamp
-            // and the last entry has the earliest timestamp.
-            // After sorting by timestamp (oldest first), the last applied entry is the newest.
-            let _expected_final_ttl = base_ttl as u64; // First entry (latest timestamp) has base_ttl
-
-            // The range's expires_at should have been refreshed with the latest TTL
-            // Since we apply in timestamp order (oldest first), the final state is from the newest entry
-            if metadata.ranges.is_empty() {
-                return TestResult::error("Metadata ranges should not be empty");
+            // Property 2: every entry raised the range's access_count by its increment. The
+            // order is the caller's: apply_journal_entries applies entries as given, and the
+            // journal readers hand it a key's entries sorted oldest first.
+            if metadata.ranges[0].access_count != 1 + num_entries as u64 {
+                return TestResult::error(format!(
+                    "access_count {} after {} AccessUpdate entries from 1",
+                    metadata.ranges[0].access_count, num_entries
+                ));
             }
-
-            // Verify the range was updated (access_count or expires_at changed)
-            // The exact TTL value depends on the order of application
-            // Key property: entries are processed, and the final state is deterministic
-
             TestResult::passed()
         })
     }
 
     /// **Feature: journal-based-metadata-updates, Property 5: Consolidation Applies All Entry Types**
-    /// *For any* set of journal entries (Add, Update, Remove, TtlRefresh, AccessUpdate),
+    /// *For any* set of journal entries (Add, Remove, AccessUpdate),
     /// consolidation shall correctly apply each entry type.
     /// **Validates: Requirements 1.5, 4.2, 4.3**
     #[quickcheck]
-    fn prop_consolidation_applies_all_entry_types(
-        ttl_secs: u16,
-        access_increment: u8,
-    ) -> TestResult {
+    fn prop_consolidation_applies_all_entry_types(access_increment: u8) -> TestResult {
         // Filter invalid inputs
-        if ttl_secs == 0 || access_increment == 0 {
+        if access_increment == 0 {
             return TestResult::discard();
         }
 
@@ -13674,7 +14373,7 @@ mod tests {
                 file_identity: None,
             };
 
-            // Create metadata with range2 (for TTL refresh and access update tests)
+            // Create metadata with range2 (for the access update test)
             let mut metadata = NewCacheMetadata {
                 cache_key: cache_key.to_string(),
                 object_metadata: ObjectMetadata::default(),
@@ -13700,21 +14399,6 @@ mod tests {
                     metadata_version: 1,
                     new_ttl_secs: None,
                     object_ttl_secs: Some(3600),
-                    access_increment: None,
-                    object_metadata: None,
-                    fill_witness: None,
-                },
-                // TtlRefresh operation - refresh TTL for range2
-                JournalEntry {
-                    timestamp: now + Duration::from_secs(2),
-                    instance_id: "test-instance".to_string(),
-                    cache_key: cache_key.to_string(),
-                    range_spec: range2.clone(),
-                    operation: JournalOperation::TtlRefresh,
-                    range_file_path: "range2.bin".to_string(),
-                    metadata_version: 1,
-                    new_ttl_secs: Some(ttl_secs as u64),
-                    object_ttl_secs: None,
                     access_increment: None,
                     object_metadata: None,
                     fill_witness: None,
@@ -13755,10 +14439,10 @@ mod tests {
             let (entries_applied, _applied_entries, _graduated_bytes) =
                 consolidator.apply_journal_entries(&mut metadata, &entries);
 
-            // Property 1: All 4 entries should be applied
-            if entries_applied != 4 {
+            // Property 1: All 3 entries should be applied
+            if entries_applied != 3 {
                 return TestResult::error(format!(
-                    "Expected 4 entries applied, got {}",
+                    "Expected 3 entries applied, got {}",
                     entries_applied
                 ));
             }
@@ -16568,8 +17252,6 @@ mod tests {
         ));
         let cache_manager = Arc::new(crate::cache::CacheManager::new_with_shared_storage(
             cache_dir,
-            false,
-            0,
             10_000,
             crate::cache::CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -16590,7 +17272,6 @@ mod tests {
             1_048_576,
             false,
             Duration::from_secs(10),
-            64,
             Duration::from_secs(5),
         ));
         consolidator.set_cache_manager(Arc::downgrade(&cache_manager));
@@ -18849,6 +19530,86 @@ mod tests {
         );
     }
 
+    /// A debit applied before the credit it cancels is carried, not cut at zero (finding 1). The
+    /// published figure clamps at 0, and the part below zero reaches the figure with the next
+    /// deltas, so once the credit is applied the projection reads the signed sum.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_debit_applied_before_its_credit_is_carried_not_saturated() {
+        let tmp = TempDir::new().unwrap();
+        let consolidator = graduation_test_consolidator(&tmp);
+        consolidator
+            .seed_size_state_for_tests(&SizeState::default())
+            .await
+            .unwrap();
+        // A peer's debit, applied while the credit it cancels is still unflushed.
+        assert_eq!(
+            consolidator
+                .atomic_update_size_delta(-100, -40)
+                .await
+                .unwrap(),
+            0,
+            "the published figure clamps at 0"
+        );
+        // The credit, applied by a later cycle.
+        consolidator
+            .atomic_update_size_delta(100, 40)
+            .await
+            .unwrap();
+        consolidator.size_accumulator().flush().await.unwrap();
+        assert_eq!(
+            consolidator.get_projected_size().await,
+            Some(0),
+            "total_size must reach the signed sum of -100 and +100, not keep the credit"
+        );
+        assert_eq!(
+            consolidator.get_projected_write_cache_size().await,
+            Some(0),
+            "write_cache_size must reach the signed sum of -40 and +40, not keep the credit"
+        );
+    }
+
+    /// A cut still unmet after `MAX_CARRIED_CUTS` consecutive cut applies is dropped, not carried
+    /// again. The third consecutive cut is lost, as 3.0.8 lost every cut, so the figure reads
+    /// high by it: over-count, the direction that evicts early.
+    ///
+    /// # RED SIDE
+    ///
+    /// With the bound off by one (`<= MAX_CARRIED_CUTS`), the third cut is carried too, the
+    /// accumulator holds -180 and the projection reads the signed sum, 0, instead of 30.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_third_consecutive_cut_is_dropped_not_carried() {
+        let tmp = TempDir::new().unwrap();
+        let consolidator = graduation_test_consolidator(&tmp);
+        consolidator
+            .seed_size_state_for_tests(&SizeState::default())
+            .await
+            .unwrap();
+        // Three consecutive applies whose signed figure goes below zero.
+        for debit in [-100i64, -50, -30] {
+            assert_eq!(
+                consolidator
+                    .atomic_update_size_delta(debit, 0)
+                    .await
+                    .unwrap(),
+                0,
+                "the published figure clamps at 0"
+            );
+        }
+        assert_eq!(
+            consolidator.size_accumulator().current_delta(),
+            -150,
+            "the first two cuts are carried into the accumulator and the third is not"
+        );
+        // The credits, applied by a later cycle.
+        consolidator.atomic_update_size_delta(180, 0).await.unwrap();
+        consolidator.size_accumulator().flush().await.unwrap();
+        assert_eq!(
+            consolidator.get_projected_size().await,
+            Some(30),
+            "total_size must keep the dropped third cut of 30 above the signed sum of 0"
+        );
+    }
+
     /// Waits until no `with_size_state_locked` call in this process holds or waits for the
     /// size-state gate, i.e. any orphaned blocking thread has taken the flock and released it.
     async fn wait_for_size_state_gate(consolidator: &JournalConsolidator) {
@@ -19689,6 +20450,7 @@ mod tests {
         let read_at_nanos = 1_000 * 1_000_000_000;
         let memo = ReadinessMemo {
             read_at_nanos,
+            fold_from_aggregate: false,
             fold: Some(MAX_AUTHORITY_AGE_SECS - 10),
             repair: RepairReadinessEvidence::StalestAge(MAX_REPAIR_AGE_SECS - 10),
         };
@@ -19716,12 +20478,14 @@ mod tests {
         // vacuously complete with age 0, matching the uncached derivations.
         let unavailable = ReadinessMemo {
             read_at_nanos,
+            fold_from_aggregate: false,
             fold: None,
             repair: RepairReadinessEvidence::Unavailable,
         };
         assert_eq!(unavailable.evaluate(at(100)), (false, false, None));
         let empty = ReadinessMemo {
             read_at_nanos,
+            fold_from_aggregate: false,
             fold: None,
             repair: RepairReadinessEvidence::EmptyPopulation,
         };
@@ -19744,6 +20508,7 @@ mod tests {
         if let Ok(mut memo) = consolidator.readiness_memo.lock() {
             *memo = Some(ReadinessMemo {
                 read_at_nanos: nanos_since_epoch(SystemTime::now()),
+                fold_from_aggregate: false,
                 fold: Some(0),
                 repair: crate::ledger_repair::RepairReadinessEvidence::StalestAge(0),
             });
@@ -19821,6 +20586,95 @@ mod tests {
         .unwrap();
     }
 
+    /// Activation never acts on fold evidence the `st_size` aggregate supplied: a `Permitted`
+    /// verdict computed from it triggers a full read of the checkpoint set, and a checkpoint
+    /// created after the aggregate was written (unfolded, as `install_fold_fields` creates one
+    /// for a new shard) blocks activation there.
+    ///
+    /// # Not vacuous
+    ///
+    /// The fixture asserts that the aggregate reports the rotation complete and a full read does
+    /// not, so the two reads differ in exactly the figure the activation branch reads. The
+    /// positive half removes the unfolded checkpoint, and the same volume with the same aggregate
+    /// activates, so the first half reached a `Permitted` verdict and was not blocked by
+    /// something else. `fold_incomplete_total` is process-global, as in
+    /// `activation_waits_for_this_instances_in_flight_fold_or_repair`; a non-zero value blocks
+    /// both halves, and the positive half is then not asserted.
+    ///
+    /// # RED SIDE
+    ///
+    /// Have `current_readiness` report a fresh read whose fold figure came from the aggregate as
+    /// a full read: the first half activates the epoch.
+    #[tokio::test]
+    async fn activation_rereads_rather_than_acting_on_aggregate_readiness() {
+        use crate::staged_authority::{read_epoch, EPOCH_FOLD, EPOCH_LEGACY};
+        use crate::staged_fold::{
+            rotation_complete_given, rotation_evidence, rotation_evidence_preferring_aggregate,
+        };
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let consolidator = graduation_test_consolidator(&tmp);
+        seed_activation_ready_volume(dir);
+        crate::st_size_fold::publish_st_size_aggregate(dir, 3600, "host:aggregate")
+            .expect("fixture: the aggregate is written");
+        // After the aggregate: a new shard's checkpoint, unfolded.
+        crate::staged_fold::seed_unfolded_checkpoint_for_tests(dir, "test-bucket", "0b");
+        let (evidence, from_aggregate) = rotation_evidence_preferring_aggregate(dir);
+        assert!(
+            from_aggregate && rotation_complete_given(evidence, 0),
+            "FIXTURE: the aggregate must report the rotation complete: {evidence:?}, from the \
+             aggregate: {from_aggregate}"
+        );
+        assert!(
+            !rotation_complete_given(rotation_evidence(dir), 0),
+            "FIXTURE: a full read must see the unfolded checkpoint: {:?}",
+            rotation_evidence(dir)
+        );
+        assert!(consolidator
+            .try_acquire_global_consolidation_lock()
+            .unwrap());
+        consolidator.maintain_staged_authority().await;
+        consolidator.release_global_consolidation_lock();
+        assert_eq!(
+            read_epoch(dir),
+            EPOCH_LEGACY,
+            "THE EPOCH WAS ACTIVATED ON THE AGGREGATE'S READINESS: a checkpoint created after \
+             the aggregate was written was never read"
+        );
+        // Positive half: without the unfolded checkpoint the same volume activates.
+        std::fs::remove_file(
+            dir.join("metadata")
+                .join("_shard_state")
+                .join("checkpoints")
+                .join("test-bucket")
+                .join("0b.json"),
+        )
+        .expect("fixture: the unfolded checkpoint is removed");
+        assert!(
+            rotation_complete_given(rotation_evidence(dir), 0),
+            "FIXTURE: with the unfolded checkpoint removed a full read sees a complete rotation"
+        );
+        consolidator.invalidate_readiness_memo();
+        assert!(consolidator
+            .try_acquire_global_consolidation_lock()
+            .unwrap());
+        consolidator.maintain_staged_authority().await;
+        consolidator.release_global_consolidation_lock();
+        if crate::staged_fold::fold_incomplete_total() == 0 {
+            assert_eq!(
+                read_epoch(dir),
+                EPOCH_FOLD,
+                "without the unfolded checkpoint the same volume must activate, or the first \
+                 half asserted a volume that could never activate"
+            );
+        } else {
+            eprintln!(
+                "activation_rereads_rather_than_acting_on_aggregate_readiness: \
+                 fold_incomplete_total is non-zero in this process, so the positive half is \
+                 not asserted"
+            );
+        }
+    }
     /// This instance never activates the epoch while its own staged fold or ledger repair is in
     /// flight, and does once neither is — the ordering guard added when the passes left the
     /// consolidation cycle.

@@ -25,13 +25,13 @@
 //!
 //! # These figures are non-zero on a running proxy, which is the other half of the point
 //!
-//! `updates_recorded_total` moves on any cache-hit traffic:
-//! `DiskCacheManager::refresh_object_ttl` (three `http_proxy` call sites, on the post-`304` TTL
-//! refresh) and `record_range_access`/`update_range_access` (one `range_handler` and one
-//! `http_proxy` call site, on range cache hits) are the producers, and each routes into the buffer
-//! whenever one is configured. `main.rs` spawns a 5 s flush task unconditionally when the cache
-//! manager has a buffer, so `entries_flushed_total` follows within one interval. This file drives
-//! both producers rather than reaching past them.
+//! `updates_recorded_total` moves on every cached GET body serve:
+//! `DiskCacheManager::record_range_access` (three `http_proxy` call sites and one `range_handler`
+//! call site) is the producer, and it routes into the buffer whenever one is configured. `main.rs` spawns a flush task, unconditionally when
+//! the cache manager has a buffer. Each proxy flushes every 30 s at its own offset, chosen when it
+//! starts (the offset comes from `instance_id`, which changes at restart), so
+//! `entries_flushed_total` follows within one interval. This file drives
+//! the buffer's recording entry point rather than reaching past it.
 use s3_proxy::cache::{CacheEvictionAlgorithm, CacheManager};
 use s3_proxy::config::{MetadataCacheConfig, SharedStorageConfig};
 use s3_proxy::metrics::{CacheHitBufferMetrics, MetricsManager};
@@ -45,8 +45,6 @@ const KEY: &str = "test-bucket/cache-hit-buffer-object";
 async fn make_cache_manager(dir: &std::path::Path) -> Arc<CacheManager> {
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         dir.to_path_buf(),
-        false,              // ram_cache_enabled — irrelevant here
-        0,                  // max_ram_cache_size
         1024 * 1024 * 1024, // max_cache_size
         CacheEvictionAlgorithm::TinyLFU,
         1024,                             // compression_threshold
@@ -67,7 +65,6 @@ async fn make_cache_manager(dir: &std::path::Path) -> Arc<CacheManager> {
         1_048_576,               // compression_batch_size
         false,                   // evaluate_conditions_from_cache
         Duration::from_secs(10), // ram_cache_flush_interval
-        64,                      // ram_cache_shard_count
         Duration::from_secs(5),  // upstream_first_byte_timeout
     ));
     // Building the disk cache manager is what constructs and publishes the journal components,
@@ -96,12 +93,6 @@ async fn published_section(manager: &MetricsManager, label: &str) -> CacheHitBuf
 
 /// The five published figures move with real cache-hit traffic, in the directions they claim.
 ///
-/// # Both producers, not one
-///
-/// `record_ttl_refresh` and `record_access_update` are separate entry points with separate
-/// production callers, and each builds a different `JournalOperation`. Driving only one would leave
-/// the other's contribution to `updates_recorded_total` unasserted.
-///
 /// # The invariant, not just the counters
 ///
 /// `updates_recorded_total` and `entries_flushed_total` count updates; `pending_updates` counts
@@ -110,8 +101,8 @@ async fn published_section(manager: &MetricsManager, label: &str) -> CacheHitBuf
 /// `pending_updates + entries_flushed_total <= updates_recorded_total` while no flush has failed
 /// (and a flush in progress holds updates in neither term), with equality exactly when no two
 /// recorded updates have coalesced. No figure counts the coalesced-away updates. This test
-/// records one TTL refresh and one access update, which are different kinds and never fold, so it
-/// asserts the equality. Asserting the identity as well as the three figures is worth the line: a
+/// records one access update on each of two stored ranges, which never fold, so it asserts the
+/// equality. Asserting the identity as well as the three figures is worth the line: a
 /// collector that filled all five fields from one figure would satisfy any single counter
 /// assertion and cannot satisfy this one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -137,13 +128,13 @@ async fn the_published_figures_move_with_real_cache_hit_traffic() {
     );
 
     buffer
-        .record_ttl_refresh(KEY, Duration::from_secs(3600))
+        .record_access_update(KEY, 1024, 2047, 1)
         .await
-        .expect("record a TTL refresh, as the post-304 path does");
+        .expect("record a range access, as a range cache hit does");
     buffer
         .record_access_update(KEY, 0, 1023, 1)
         .await
-        .expect("record a range access, as a range cache hit does");
+        .expect("record a range access on another stored range");
 
     let buffered = published_section(&metrics_manager, "after two recorded updates").await;
     assert_eq!(
@@ -155,10 +146,8 @@ async fn the_published_figures_move_with_real_cache_hit_traffic() {
     assert_eq!(
         buffered.pending_updates, 2,
         "`pending_updates` reports {} for a buffer holding two unflushed entries. This is the \
-         `pending_disk_updates` queue depth. PRECONDITION, stated because it is the only timing \
-         assumption here: the buffer's default flush interval is 5 s and `record_*` flushes early \
-         only once that has elapsed, so a nonzero-but-smaller reading means this process stalled \
-         for five seconds between the two statements above rather than that the gauge is wrong.",
+         `pending_disk_updates` queue depth. No recording call flushes, and this test runs no \
+         flush task, so a smaller reading means the gauge is wrong.",
         buffered.pending_updates
     );
     assert_eq!(

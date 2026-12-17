@@ -27,6 +27,7 @@
 //! and a fleet test exercises hedging (and therefore pinning) end to end. See
 //! the pre-push checklist step 8.
 
+#[path = "common/common.rs"]
 mod common;
 
 use common::{StubResponse, StubS3Client};
@@ -46,6 +47,7 @@ fn make_context(host: &str, path: &str) -> S3RequestContext {
         request_size: None,
         operation_type: None,
         allow_streaming: false,
+        body_reserved_by_caller: None,
     }
 }
 
@@ -135,6 +137,7 @@ async fn default_impl_preserves_host_header() {
         request_size: None,
         operation_type: None,
         allow_streaming: false,
+        body_reserved_by_caller: None,
     };
 
     let ip: IpAddr = "192.168.1.1".parse().unwrap();

@@ -1,7 +1,8 @@
 //! Hybrid Metadata Writer Module
 //!
 //! Journals each range fill as an `Add` entry; the journal consolidator folds it into the
-//! key's `.meta`.
+//! key's `.meta`. The append is a grouped one (`JournalManager::append_fill_entry_grouped`), so
+//! concurrent fills share one journal lock and one write.
 use crate::cache_types::{NewCacheMetadata, RangeSpec};
 use crate::journal_manager::{JournalEntry, JournalManager, JournalOperation};
 use crate::{ProxyError, Result};
@@ -77,7 +78,9 @@ pub enum WriteMode {
     /// Journal the range fill as an `Add`, for the consolidator to fold
     JournalOnly,
 }
-/// Journals range fills for the consolidator
+/// Journals range fills for the consolidator. A clone shares the journal manager, so a caller
+/// holding the writer behind a mutex clones it and appends with the mutex released.
+#[derive(Clone)]
 pub struct HybridMetadataWriter {
     journal_manager: Arc<JournalManager>,
 }
@@ -90,7 +93,7 @@ impl HybridMetadataWriter {
     /// A journal-only `Add` records it, and the consolidator folds the `Add` only while
     /// the key's write-order marker still holds it. `None` journals no witness, as before.
     pub async fn write_range_metadata_witnessed(
-        &mut self,
+        &self,
         cache_key: &str,
         range_spec: RangeSpec,
         write_mode: WriteMode,
@@ -119,7 +122,7 @@ impl HybridMetadataWriter {
     /// * `object_metadata` - Optional object metadata from S3 response (needed when .meta file
     ///   doesn't exist yet, to preserve response_headers for serving cached responses)
     async fn write_journal_only(
-        &mut self,
+        &self,
         cache_key: &str,
         range_spec: RangeSpec,
         object_metadata: Option<crate::cache_types::ObjectMetadata>,
@@ -143,7 +146,7 @@ impl HybridMetadataWriter {
 
         match self
             .journal_manager
-            .append_range_entry(cache_key, journal_entry)
+            .append_fill_entry_grouped(cache_key, journal_entry)
             .await
         {
             Ok(()) => {

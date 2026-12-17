@@ -35,8 +35,6 @@ cache:
   # deployments name these volumes differently (docs/AWS_DEPLOYMENT.md).
   cache_dir: "/mnt/cache"
   max_cache_size: 107374182400      # 100 GiB; keep at or below 90% of the volume
-  ram_cache_enabled: true
-  max_ram_cache_size: 1073741824    # 1 GiB
   eviction_algorithm: "tinylfu"
 
   shared_storage:

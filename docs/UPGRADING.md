@@ -10,11 +10,11 @@ see different memory use, connection counts, network exposure, or on-disk layout
 binary swap. The tables below list the releases that do one of those things, so you can
 read only the ones between your current version and your target.
 
-For 3.0.0 to 3.0.8, each release's section below, from [Upgrading to 3.0.8](#upgrading-to-308) to [Upgrading to 3.0.0](#upgrading-to-300), and the guides it links carry the detail, and
+For 3.0.0 to 3.1.0, each release's section below, from [Upgrading to 3.1.0](#upgrading-to-310) to [Upgrading to 3.0.0](#upgrading-to-300), and the guides it links carry the detail, and
 the [changelog](../CHANGELOG.md) summarizes each release. For every release up to 2.8.4,
 the detail is in the [pre-3.0.0 changelog](../changelog-pre-v3.md).
 
-3.0.0 upgrades in place from any 2.8 release, and 3.0.1 to 3.0.8 from 3.0.0 or any 2.8 release; a fleet on an older release first upgrades to a 2.8 release. Where objects are overwritten in place, read [During a rolling upgrade](#during-a-rolling-upgrade), [Upgrading a fleet to 3.0.1](#upgrading-a-fleet-to-301) and [During a rolling upgrade to 3.0.7](#during-a-rolling-upgrade-to-307) before upgrading a fleet one proxy at a time.
+3.0.0 upgrades in place from any 2.8 release, and 3.0.1 to 3.1.0 from 3.0.0 or any 2.8 release; a fleet on an older release first upgrades to a 2.8 release. Where objects are overwritten in place, read [During a rolling upgrade](#during-a-rolling-upgrade), [Upgrading a fleet to 3.0.1](#upgrading-a-fleet-to-301) and [During a rolling upgrade to 3.0.7](#during-a-rolling-upgrade-to-307) before upgrading a fleet one proxy at a time.
 After 3.0.0, restart a fleet one proxy at a time. Clients that fail over, such as CRT-based ones, retry on another proxy while one restarts, and the cache volume survives restarts.
 Releases from before 1.0.0 are not covered. Upgrading from a pre-1.0.0 build is not a
 supported path; start from a fresh cache directory and a config derived from the
@@ -27,6 +27,7 @@ cannot be read.
 
 | Version | Action |
 |---|---|
+| 3.1.0 | Fleets whose clients use a Multi-Region Access Point (MRAP) have a step to take. Deployments that serve MRAP traffic, set `cache.ram_cache_enabled`, `server.max_inflight_buffer_bytes` or `endpoint_overrides`, use `page_widening` rules, size memory from `server.max_concurrent_requests`, or graph `cache.ram_cache_*` or `cache_hit_buffer` metrics see changed behavior; see [Upgrading to 3.1.0](#upgrading-to-310). |
 | 3.0.8 | Deployments that set `connection_pool.dns_servers`, and those whose clients hold more than 10,000 connections to one proxy or more than 2,500 from one address, have a step to take; see [Upgrading to 3.0.8](#upgrading-to-308). |
 | 3.0.7 | Deployments with AWS SDK for Java 2.x clients, and fleets where objects are overwritten in place, have a step to take; see [Upgrading to 3.0.7](#upgrading-to-307). |
 | 3.0.5 | Deployments whose DNS64 resolver uses the local-use NAT64 range `64:ff9b:1::/48`, clients that reach a proxy's own addresses through the HTTPS passthrough or `CONNECT`, and fleets that set `connection_pool.ip_failure_threshold` against the old count have a step to take; see [Upgrading to 3.0.5](#upgrading-to-305). |
@@ -90,6 +91,38 @@ corrupted.
 Releases not listed above require no action and change no defaults: internal fixes,
 performance work, additive opt-in features that stay disabled until configured, and
 dependency bumps.
+
+## Upgrading to 3.1.0
+
+3.1.0 upgrades in place from 3.0.8. When upgrading from 3.0.7 or earlier, take those releases' steps as well. It caches Multi-Region Access Point (MRAP) requests like requests to any other S3 hostname. It removes the RAM range cache, so hot object data is read from the cache volume and kept in memory by the operating system's page cache. No configuration change is needed. Fleets whose clients use a Multi-Region Access Point upgrade every proxy in one pass ([During a rolling upgrade to 3.1.0](#during-a-rolling-upgrade-to-310)).
+
+### What you will see after upgrading to 3.1.0
+
+- Requests to `<id>.mrap.accesspoint.s3-global.amazonaws.com` are cached under `<id>.mrap`, so a deployment with a non-zero `get_ttl` starts caching them with no config change. `uncacheable_aws_host_bypasses_total` no longer counts them ([MRAP alias usage](GETTING_STARTED.md#mrap-alias-usage)).
+- A proxy that had `cache.ram_cache_enabled: true` uses less memory. HEAD answers and object metadata still come from the [RAM metadata cache](CACHE_INTERNALS.md#ram-metadata-cache). On such a proxy, `cache.metadata_cache_hits`, `metadata_cache_misses` and `metadata_cache_stale_refreshes` count one lookup fewer for each HEAD answered from the cache.
+- A config that sets `cache.ram_cache_enabled`, `max_ram_cache_size`, `ram_cache_shard_count` or `ram_cache_verification_interval`, `RAM_CACHE_ENABLED`, `--ram-cache-enabled`, or a cache rule's `ram_cache_eligible` still loads, with one warning for each. Delete them to silence the warnings ([Configuration methods](CONFIGURATION.md#configuration-methods)).
+- `total_cache_size` and, at `staged_authority_epoch` `0`, `write_cache_size` read closer to the bytes on disk. The proxy subtracts the range files an invalidation or the orphan rotation removes and a staged object at its first read, and counts a range again when it re-caches one another proxy removed. Rebaseline alerts on these figures and on `cache_size.accounting_drift` ([`cache_size`](METRICS_REFERENCE.md#cache_size)).
+- A completed multipart upload that has been read stays in the read cache. Earlier releases could list it as staged again, so a staging pass removed it and counted it in `write_cache.staging_evictions_total`; 3.1.0 leaves it to read-cache eviction, counted in `cache.evictions`.
+- Each proxy writes cache-hit statistics to its journal every 30 seconds instead of every 5, at its own offset, chosen when it starts ([Cache-hit statistics and the journal](CACHE_INTERNALS.md#cache-hit-statistics-and-the-journal)). A hot range costs one journal line per 30 seconds per proxy, `cache_hit_buffer.pending_updates` holds up to 30 seconds of distinct ranges, and `entries_flushed_total` rises every 30 seconds; rebaseline alerts on them. Disk eviction sees a hit up to about 35 seconds after it is served instead of about 10, and a proxy that crashes loses up to 30 seconds of hit counts.
+- A GET miss streamed from S3, whole-object or ranged, releases its `server.max_concurrent_requests` slot when its response ends, and its cache write holds a GET-miss commit backlog slot instead. The backlog has 600 slots, or `server.max_concurrent_requests` if lower; while all are held, further streamed misses are served from S3 uncached and counted in `cache.get_miss_commit_backlog_full_total`. Include that many cache writes when sizing memory ([Sizing memory](AWS_DEPLOYMENT.md#sizing-memory)).
+- The cache writes of a partly cached range's missing parts, a widened suffix and a re-fetched range file take slots of the same backlog. While all are held, such a range is served uncached and counted in `cache.buffered_fill_backlog_full_total`, so on a slow cache volume its next GET fetches it from S3 again.
+- With `server.max_inflight_buffer_bytes` set, a partly cached range counts against it at the requested length and a `page_widening` read at the bucket rule's `page_size`, each until its last byte is sent. A partly cached range that would pass the ceiling is answered `503 SlowDown` with `Retry-After`, and a `page_widening` read whose Page would pass it is served without widening, counted in `inflight_memory.page_widening_served_unwidened_total`. Check `inflight_memory.peak_reserved_bytes` and `rejected_total` after upgrading, and raise the ceiling if they show new sheds ([In-flight memory ceiling](CONFIGURATION.md#in-flight-memory-ceiling)).
+- A widened suffix counts the whole `page_size` against the ceiling even for a smaller object, and a widened read of an object of known size counts its largest Page, cut short at the object's end. With the ceiling below a rule's `page_size`, its reads are widened only if the object's size is known and the Pages fit, as for a small object or a larger object's last Page. Set the ceiling to at least the largest `page_size` your rules use; a warning names each rule over it when the rules load, and again when the set of such rules changes.
+- A `page_widening` read, a partly cached range, and a GET with no `Range` or a `partNumber` GET answered from the cache hold their `server.max_concurrent_requests` slot until the last byte is sent, whatever `server.max_inflight_buffer_bytes` is. 3.0.8 freed it as the response began. Slow readers of these reads raise `request_metrics.permits_held` and can reach the limit's `503 SlowDown` sooner ([Max concurrent requests](CONFIGURATION.md#max-concurrent-requests)).
+- Large ranged downloads from an NFS cache volume cache more of their ranges on the first read. Each proxy grants a contended metadata lock to its own waiters in arrival order ([Metadata lock timing](CONFIGURATION.md#metadata-lock-timing)).
+- A request whose `Host` differs from an `endpoint_overrides` key only in letter case or a trailing dot goes to that entry's addresses instead of through DNS, and its connection-pool metrics use the lower-case key. A suffix key of dots alone, such as `*.`, is ignored with a startup warning ([`endpoint_overrides`](CONFIGURATION.md#endpoint_overrides)).
+- `/metrics`, OTLP and the dashboard no longer report `cache.ram_cache_hits`, `ram_cache_misses`, `ram_cache_hit_rate_percent`, `ram_cache_size`, `ram_cache_max_size`, `ram_cache_evictions`, `ram_cache_entries` or `ram_cache_eligibility_skips_total`, `cache_hit_buffer.ram_records_dropped_total`, `inflight_memory.ram_cache_max_bytes`, or `page_cache.ram_page_promotions` and `ram_page_promotion_skipped`. A dashboard graphing them stops receiving data.
+
+### During a rolling upgrade to 3.1.0
+
+3.0.8 and 3.1.0 proxies can share a cache volume, so a fleet can be upgraded one proxy at a time. Where clients use a Multi-Region Access Point (MRAP), upgrade every proxy on the volume in one pass instead.
+
+- A 3.0.8 proxy forwards MRAP requests to S3 uncached, and an MRAP write through it does not remove a 3.1.0 proxy's cached copy of the object. The 3.1.0 proxy can then serve the previous version for up to `get_ttl` (default `1d`).
+- Until it is upgraded, a 3.0.8 proxy with a `page_widening` rule can answer a widened read of a newly cached object without its `ETag` and other object headers.
+
+## Rolling back from 3.1.0
+
+Rolling back to 3.0.8 needs no step on the cache volume and no change to `config.yaml`. A 3.0.8 proxy starts on a volume that 3.1.0 has written and serves what 3.1.0 cached, and while it runs it behaves as [During a rolling upgrade to 3.1.0](#during-a-rolling-upgrade-to-310) describes. It runs the RAM range cache only where its configuration turns it on, as `cache.ram_cache_enabled: true` does. Where clients use a Multi-Region Access Point, remove the data cached under each `<id>.mrap` before upgrading again, as [Removing one bucket's cached data](CACHING.md#removing-one-buckets-cached-data) describes, because 3.0.8 forwards MRAP writes without removing 3.1.0's cached copies.
 
 ## Upgrading to 3.0.8
 

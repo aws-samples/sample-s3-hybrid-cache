@@ -19,6 +19,7 @@
 //! origin, so it must NOT re-anchor. Re-anchoring there would let one Mode B hit extend
 //! unvalidated serving for another full `get_ttl`.
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::collections::HashMap;
@@ -117,7 +118,6 @@ async fn range_second_get_after_304_is_served_without_upstream() {
     // and its own `304` arm are what run.
     let mut config = s3_proxy::config::Config::default();
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.full_object_check_threshold = OBJECT_SIZE / 8;
     config.cache.get_ttl = GET_TTL;
     let fixture = Fixture::new(std::sync::Arc::new(config)).await;

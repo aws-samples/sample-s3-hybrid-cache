@@ -195,7 +195,7 @@ see [Environment variable reference](CONFIGURATION.md#environment-variable-refer
 | `LOG_LEVEL` | `logging.log_level` |
 | `HTTP_PORT` / `HTTPS_PORT` | `server.http_port` / `server.https_port` |
 | `MAX_CONCURRENT_REQUESTS` | `server.max_concurrent_requests` |
-| `RAM_CACHE_ENABLED` / `WRITE_CACHE_ENABLED` / `COMPRESSION_ENABLED` | The matching booleans |
+| `WRITE_CACHE_ENABLED` / `COMPRESSION_ENABLED` | The matching booleans |
 | `DASHBOARD_ENABLED` / `DASHBOARD_PORT` / `DASHBOARD_BIND_ADDRESS` | Dashboard settings |
 | `OTLP_ENDPOINT` / `OTLP_EXPORT_INTERVAL` | OTLP metrics export (setting the endpoint also enables it) |
 
@@ -243,7 +243,7 @@ privileges, and the proxy container sees the new ownership:
 ```bash
 for v in s3-proxy-cache s3-proxy-logs s3-proxy-state; do
   docker volume create "$v"
-  docker run --rm -v "$v":/mnt alpine chown -R 65532:65532 /mnt
+  docker run --rm -v "$v":/mnt alpine:3.25.1 chown -R 65532:65532 /mnt
 done
 ```
 
@@ -256,7 +256,7 @@ file-sharing layer between host and VM maps UIDs itself. The proxy then fails to
 for example to inspect cache contents from the host, check the ownership the container sees:
 
 ```bash
-docker run --rm -v /host/cache:/mnt/cache alpine ls -la /mnt/cache
+docker run --rm -v /host/cache:/mnt/cache alpine:3.25.1 ls -la /mnt/cache
 ```
 
 The proxy sets `umask(0o077)` at startup, so the files it creates are readable only by the UID
@@ -357,8 +357,8 @@ services:
     restart: unless-stopped
     ports:
       - "3129:3129"             # TLS proxy listener: the client path
-      - "8080:8080"             # health (config.yaml below opens it to 0.0.0.0)
-      - "9090:9090"             # metrics (config.yaml below opens it to 0.0.0.0)
+      - "127.0.0.1:8080:8080"   # health: host loopback only (config.yaml below binds 0.0.0.0 in the container)
+      - "127.0.0.1:9090:9090"   # metrics: host loopback only (config.yaml below binds 0.0.0.0 in the container)
       - "127.0.0.1:8081:8081"   # dashboard: host loopback only; see Bind addresses
     volumes:
       - ./config.yaml:/etc/s3-proxy/config.yaml:ro
@@ -380,6 +380,10 @@ volumes:
 
 Change the ownership of all three volumes to UID 65532 first, as in
 [Cache persistence](#cache-persistence).
+
+The health and metrics ports publish on the host's loopback address only. A load balancer health
+check or a metrics scraper on another host needs the port published on the host's private
+address, with a security group or host firewall that admits only that host.
 
 The matching `config.yaml`:
 

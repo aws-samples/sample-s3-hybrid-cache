@@ -99,7 +99,7 @@ fn range_files(cache_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 async fn ranges_after_second_store(first_etag: &str, second_etag: &str) -> usize {
     let temp = TempDir::new().unwrap();
     let cache_dir = temp.path().to_path_buf();
-    let mut disk = DiskCacheManager::new(cache_dir.clone(), true, 1024, false, 1_048_576);
+    let mut disk = DiskCacheManager::new(cache_dir.clone(), true, false, 1_048_576);
     let key = "/test-bucket/multipart-object.bin";
     let ttl = std::time::Duration::from_secs(315_360_000);
 

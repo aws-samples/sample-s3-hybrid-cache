@@ -21,6 +21,7 @@
 //! the fixture has to get right is on that path, and a defect in any of them
 //! produces a missing or wrong candidate rather than a silent pass.
 
+#[path = "common/common.rs"]
 mod common;
 
 use common::graded_fixture::{

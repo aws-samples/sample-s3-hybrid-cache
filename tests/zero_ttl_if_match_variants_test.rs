@@ -7,6 +7,7 @@
 //! list that contains the cached ETag. Every other shape reaches S3 as the client sent it. In every shape the client's own `If-Match` must be on each upstream
 //! request, so S3 judges the client's precondition and permission.
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::time::Duration;

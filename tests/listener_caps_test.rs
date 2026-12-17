@@ -65,7 +65,6 @@ async fn start(edit: impl FnOnce(&mut Config)) -> Proxy {
     let mut config = Config::default();
     config.cache.cache_dir = dir.path().join("cache");
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.server.tls = Some(TlsConfig {
         enabled: true,
         tls_proxy_port: 0,

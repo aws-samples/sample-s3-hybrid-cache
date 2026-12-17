@@ -176,7 +176,10 @@ fn read_and_parse(path: &Path) -> (u64, bool, bool) {
 /// rather than estimated.
 ///
 /// Returns `(paths, l1_readdir_latencies, l2_readdir_latencies, l2_dirs_seen)`.
-#[allow(clippy::type_complexity)]
+#[expect(
+    clippy::type_complexity,
+    reason = "the four sample vectors are returned once and destructured at the one call site"
+)]
 fn enumerate_bounded(
     metadata_dir: &Path,
     max_l1: usize,

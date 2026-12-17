@@ -4,8 +4,8 @@
 //! - PUT storage creates correct metadata and range files
 //! - upload_state is set to Complete
 //! - PUT_TTL is used for expiration
-//! - PUT-cached objects are not in RAM cache
 
+#[path = "common/common.rs"]
 mod common;
 
 use s3_proxy::cache::{CacheEvictionAlgorithm, CacheManager};
@@ -26,8 +26,6 @@ async fn test_put_storage_creates_correct_metadata_and_range_files() {
     let put_ttl = Duration::from_secs(300); // 5 minutes
     let cache_manager = CacheManager::new_with_shared_storage(
         cache_dir.clone(),
-        false, // RAM cache disabled
-        0,
         1024 * 1024 * 1024, // 1GB max cache size
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -48,7 +46,6 @@ async fn test_put_storage_creates_correct_metadata_and_range_files() {
         1_048_576,                          // compression_batch_size
         false,                              // evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     );
 
@@ -127,8 +124,6 @@ async fn test_upload_state_is_complete() {
 
     let cache_manager = CacheManager::new_with_shared_storage(
         cache_dir.clone(),
-        false,
-        0,
         1024 * 1024 * 1024, // 1GB max cache size
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -149,7 +144,6 @@ async fn test_upload_state_is_complete() {
         1_048_576,                          // compression_batch_size
         false,                              // evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     );
 
@@ -206,8 +200,6 @@ async fn test_put_ttl_is_used_for_expiration() {
 
     let cache_manager = CacheManager::new_with_shared_storage(
         cache_dir.clone(),
-        false,
-        0,
         1024 * 1024 * 1024, // 1GB max cache size
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -228,7 +220,6 @@ async fn test_put_ttl_is_used_for_expiration() {
         1_048_576,                          // compression_batch_size
         false,                              // evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     );
 
@@ -304,90 +295,6 @@ async fn test_put_ttl_is_used_for_expiration() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn test_put_cached_objects_not_in_ram_cache() {
-    // Requirement 1.6: Test that PUT-cached objects are NOT stored in RAM cache
-
-    let temp_dir = TempDir::new().unwrap();
-    let cache_dir = temp_dir.path().to_path_buf();
-
-    // Create cache manager with RAM cache ENABLED
-    let cache_manager = CacheManager::new_with_shared_storage(
-        cache_dir.clone(),
-        true,               // RAM cache ENABLED
-        10 * 1024 * 1024,   // 10MB RAM cache
-        1024 * 1024 * 1024, // 1GB max cache size
-        CacheEvictionAlgorithm::TinyLFU,
-        1024,
-        true,
-        Duration::from_secs(3600),
-        Duration::from_secs(300),
-        Duration::from_secs(300),
-        false,
-        SharedStorageConfig::default(),
-        10.0,
-        true,                       // write_cache_enabled: true - required for write cache tests
-        Duration::from_secs(86400), // 1 day incomplete_upload_ttl
-        s3_proxy::config::MetadataCacheConfig::default(),
-        95,                                 // eviction_trigger_percent
-        80,                                 // eviction_target_percent
-        true,                               // read_cache_enabled
-        std::time::Duration::from_secs(60), // bucket_settings_staleness_threshold
-        1_048_576,                          // compression_batch_size
-        false,                              // evaluate_conditions_from_cache,
-        std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
-        std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
-    );
-
-    let cache_key = "/test-bucket/no-ram-cache.txt";
-    let test_data = b"Test data that should NOT be in RAM cache";
-
-    let metadata = CacheMetadata {
-        etag: "no-ram-etag".to_string(),
-        last_modified: "Mon, 01 Jan 2024 00:00:00 GMT".to_string(),
-        content_length: test_data.len() as u64,
-        part_number: None,
-        cache_control: None,
-        access_count: 0,
-        last_accessed: SystemTime::now(),
-    };
-
-    // Store as write cache entry
-    common::put_through_write_cache(
-        &cache_manager,
-        cache_key,
-        test_data,
-        HashMap::new(),
-        metadata,
-        HashMap::new(),
-    )
-    .await
-    .unwrap();
-
-    // Verify object is in disk cache
-    let disk_metadata = cache_manager
-        .get_metadata_from_disk(cache_key)
-        .await
-        .unwrap();
-    assert!(disk_metadata.is_some(), "Object should be in disk cache");
-
-    // Verify object is NOT in RAM cache by checking entry count
-    // RAM cache should be empty (0 entries) since PUT-cached objects should not be stored there
-    let ram_stats = cache_manager.ram_cache_stats().await;
-    assert!(
-        ram_stats.is_some(),
-        "RAM cache should be enabled for this test"
-    );
-    let stats = ram_stats.unwrap();
-    assert_eq!(
-        stats.entries_count, 0,
-        "PUT-cached object should NOT be in RAM cache (entries_count should be 0)"
-    );
-
-    println!("✓ PUT-cached objects are not in RAM cache (disk only)");
-}
-
 #[tokio::test]
 async fn test_put_storage_with_headers() {
     // Additional test: Verify headers are preserved in metadata
@@ -397,8 +304,6 @@ async fn test_put_storage_with_headers() {
 
     let cache_manager = CacheManager::new_with_shared_storage(
         cache_dir.clone(),
-        false,
-        0,
         1024 * 1024 * 1024, // 1GB max cache size
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -419,7 +324,6 @@ async fn test_put_storage_with_headers() {
         1_048_576,                          // compression_batch_size
         false,                              // evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     );
 
@@ -477,8 +381,6 @@ async fn test_multiple_put_operations_same_key() {
 
     let cache_manager = CacheManager::new_with_shared_storage(
         cache_dir.clone(),
-        false,
-        0,
         1024 * 1024 * 1024, // 1GB max cache size
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -499,7 +401,6 @@ async fn test_multiple_put_operations_same_key() {
         1_048_576,                          // compression_batch_size
         false,                              // evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     );
 

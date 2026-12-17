@@ -21,7 +21,7 @@ const OVERSIZE_CAP: u64 = 500;
 
 /// Helper: create a DiskCacheManager with metadata_io configured
 fn make_disk_cache(dir: &Path) -> DiskCacheManager {
-    let mut dcm = DiskCacheManager::new(dir.to_path_buf(), true, 1024, false, 1_048_576);
+    let mut dcm = DiskCacheManager::new(dir.to_path_buf(), true, false, 1_048_576);
     // Use 4 MiB cap (default)
     dcm.set_metadata_config(META_CAP, 32);
     dcm
@@ -261,8 +261,7 @@ async fn test_second_get_after_heal_is_clean() {
 #[tokio::test]
 async fn test_oversized_meta_healed_by_store_range() {
     let temp_dir = TempDir::new().unwrap();
-    let mut dcm =
-        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+    let mut dcm = DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
     // Set a low cap (500 bytes) to trigger oversize classification
     dcm.set_metadata_config(OVERSIZE_CAP, 32);
     dcm.initialize().await.unwrap();

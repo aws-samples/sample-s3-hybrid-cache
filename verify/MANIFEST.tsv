@@ -1,0 +1,79 @@
+# Written by split.py when the suite was split out of its single-script form.
+# From the cutover this tree is the source: edit the group files here and keep this file in step
+# (one row per group file; suite-package.sh refuses a tree that disagrees with it). The loader in
+# run.sh reads it and prints one APPARATUS line for a listed group file that is missing.
+# destructive: the group's kinds, comma-separated, or - for none. run.sh runs a
+# group with kinds only when every kind is in opt_in.destructive and the run has --allow-destructive; otherwise it prints
+# the group's DV_LINES lines as NOT-RUN naming the missing half.
+# group	ids	order	placement	DV_LINES	file	monolith first	monolith last	destructive
+T1	T1	0010	core	2	groups/0010-T1-get-cache-miss-hit.sh	1340	1363	-
+T2	T2	0020	core	3	groups/0020-T2-head.sh	1364	1372	-
+T3	T3	0030	core	2	groups/0030-T3-range-request.sh	1373	1384	-
+T4	T4	0040	core	1	groups/0040-T4-if-none-match-304.sh	1385	1396	-
+T5	T5	0050	core	1	groups/0050-T5-if-match-200-matching.sh	1397	1406	-
+T6	T6	0060	core	1	groups/0060-T6-if-match-412-wrong-etag.sh	1407	1416	-
+T7	T7	0070	core	1	groups/0070-T7-if-match-with-comma-separated-etag.sh	1417	1426	-
+T8	T8	0080	core	1	groups/0080-T8-if-none-match-comma-separated-list.sh	1427	1436	-
+T9	T9	0090	core	1	groups/0090-T9-put-get-round-trip-small.sh	1437	1445	-
+T10	T10	0100	core	1	groups/0100-T10-large-single-part-put-256-mib.sh	1446	1458	-
+T11	T11	0110	core	14	groups/0110-T11-multipart-upload.sh	1459	1790	-
+T12	T12	0120	core	1	groups/0120-T12-delete-invalidates-cache.sh	1791	1810	-
+T13	T13	0130	core	2	groups/0130-T13-presigned-url.sh	1811	1822	-
+T14	T14	0140	core	3	groups/0140-T14-sse-c-bypass-over-a-tls.sh	1823	2047	-
+T15	T15	0150	core	3	groups/0150-T15-virtual-hosted-addressing.sh	2048	2142	-
+T16	T16	0160	core	2	groups/0160-T16-content-type-preserved-from-s3-response.sh	2143	2161	-
+T17	T17	0170	core	1	groups/0170-T17-concurrent-gets-for-same-key-download.sh	2162	2185	-
+T18	T18	0180	core	1	groups/0180-T18-partial-cache-range-merge.sh	2186	2205	-
+T19	T19	0190	core	1	groups/0190-T19-a-just-written-object-reads-back.sh	2206	2218	-
+T20	T20	0200	core	3	groups/0200-T20-version-and-startup-health.sh	2219	2231	-
+T21	T21	0210	core-destructive	10	groups/0210-T21-cache-rules-json-glob-matching-changes.sh	2232	2449	cache_rules
+T22	T22	0220	core	2	groups/0220-T22-s3-over-http-plaintext-upstream-override.sh	2450	2524	-
+T23	T23	0230	core	2	groups/0230-T23-self-signed-https-upstream-override.sh	2525	2558	-
+T24	T24	0240	core	1	groups/0240-T24-plaintext-s3-compatible-upstream-override-backs.sh	2559	2576	-
+T25	T25	0250	core	2	groups/0250-T25-large-object-streaming-bounded-memory.sh	2577	2617	-
+T26	T26	0260	core-destructive	2	groups/0260-T26-oversize-meta-runtime-isolation.sh	2618	2739	cache_volume
+T27	T27	0270	core-destructive	3	groups/0270-T27-corrupt-meta-self-heal.sh	2740	2829	cache_volume
+T28	T28	0280	core-destructive	2	groups/0280-T28-legacy-inline-body-meta-heal.sh	2830	2924	cache_volume
+T29	T29	0290	core	2	groups/0290-T29-upstream-idle-timeout-config-validation.sh	2925	2962	-
+T30	T30	0300	core	4	groups/0300-T30-crt-conditional-ranged-get-populates-the.sh	2963	3090	-
+T31	T31	0310	core-destructive	2	groups/0310-T31-mode-b-if-match-cache-hit.sh	3091	3207	cache_rules
+T32	T32	0320	core	3	groups/0320-T32-per-bucket-traffic-metrics-per-bucket.sh	3208	3275	-
+T33	T33	0330	core	3	groups/0330-T33-download-bandwidth-qos-observability.sh	3276	3333	-
+T34	T34	0340	core	3	groups/0340-T34-global-cache-statistics-populated-global.sh	3334	3419	-
+T35	T35	0350	core-destructive	10	groups/0350-T35-content-aware-compression-denylist.sh	3420	3767	cache_rules
+T36	T36	0360	core-destructive	19	groups/0360-T36-page-aligned-range-caching-page-aligned.sh	3768	4176	cache_rules
+T37	T37	0370	core	6	groups/0370-T37-tls-proxy-listener-encrypted-client-hop.sh	4177	4318	-
+T45	T45	0400	core-destructive	6	groups/0400-T45-gap-repair-under-in-flight-memory.sh	5541	5945	cache_volume
+T41	T41	0410	core	3	groups/0410-T41-head-refresh-remains-cacheable-after-its.sh	5946	5985	-
+T42	T42	0420	core	6	groups/0420-T42-presigned-put-and-post-object-upload.sh	5986	6155	-
+T43	T43	0430	core	2	groups/0430-T43-upload-memory-is-independent-of-body.sh	6156	6405	-
+T44	T44	0440	core	7	groups/0440-T44-mountpoint-for-amazon-s3-mount-ls.sh	6406	6649	-
+T39	T39	0450	core	5	groups/0450-T39-cold-start-signed-write-unregistered.sh	6650	6844	-
+T48	T48	0470	core	5	groups/0470-T48-part-scoped-get-partnumber-n-on.sh	7187	7331	-
+T49	T49	0480	core	2	groups/0480-T49-t10-t25-cache-presence-assertions-write.sh	7332	7378	-
+T50	T50	0490	core	3	groups/0490-T50-staging-bound-assertion-write-cache.sh	7379	7496	-
+T87	T87	0505	core	1	groups/0505-T87-a-write-cached-object-s-first-get.sh	-	-	-
+T52	T52	0510	core	5	groups/0510-T52-overwriting-a-cached-object-must-not.sh	9647	9829	-
+T54	T54	0530	core-destructive	6	groups/0530-T54-an-expired-but-present-entry-is.sh	10472	10740	cache_rules
+T55	T55	0540	core-destructive	8	groups/0540-T55-get-ttl-0s-forbids-the-mode.sh	10741	11272	cache_rules
+T56	T56	0550	core-destructive	8	groups/0550-T56-a-write-cached-object-must-not.sh	11273	11592	cache_volume
+T59	T59	0580	core	5	groups/0580-T59-the-design-premise-a-very-large.sh	12853	13196	-
+T60	T60	0590	core	3	groups/0590-T60-write-cache-setup-abandonment-is.sh	13197	13320	-
+T62	T62,T63	0600	core	9	groups/0600-T62-T63-connection-pool-connections-created-is.sh	13321	13590	-
+T65	T65	0620	core-destructive	3	groups/0620-T65-a-signed-open-ended-suffix-ranged.sh	14514	14609	cache_rules
+T68	T68	0630	core	10	groups/0630-T68-a-versioned-read-must-not-fill.sh	14748	15045	-
+T69	T69	0640	core-destructive	5	groups/0640-T69-one-client-s-uncovered-host-header.sh	15046	15426	proxy_state
+T70	T70	0650	core	7	groups/0650-T70-write-ordering-across-proxies-and-one.sh	15427	16262	-
+T71	T71	0660	core	12	groups/0660-T71-a-cached-range-hit-reports-the.sh	16263	16538	-
+T72	T72	0670	core	9	groups/0670-T72-a-malformed-host-header-is-refused.sh	16539	16681	-
+T73	T73	0680	core	10	groups/0680-T73-a-streamed-write-to-an-origin.sh	16682	16865	-
+T74	T74	0690	core	3	groups/0690-T74-selectobjectcontent-is-refused-with-501.sh	16866	16941	-
+T80	T80	0750	core-destructive	5	groups/0750-T80-a-fill-that-meets-another-version.sh	18766	18924	cache_rules
+T81	T81	0760	core-destructive	2	groups/0760-T81-requests-answered-while-a-proxy-shuts.sh	18925	19078	restart
+T82	T82	0770	core	8	groups/0770-T82-after-an-overwrite-outside-the-fleet.sh	19079	19242	-
+T84	T84	0790	core	2	groups/0790-T84-a-copyobject-that-s3-holds-past.sh	19662	19741	-
+T86	T86	0800	core-destructive	2	groups/0800-T86-a-mainline-revalidation-s-outcome-is.sh	19742	19867	cache_rules
+T85	T85	0810	core-destructive	5	groups/0810-T85-the-listener-connection-cap-the-header.sh	19868	20118	restart
+T58	T58	0815	core-destructive	7	groups/0815-T58-a-ram-warm-proxy-must-not.sh	12360	12852	restart
+T88	T88	0820	core-destructive	7	groups/0820-T88-a-multi-region-access-point-request-is.sh	-	-	cache_rules
+T46	T46	9990	core-destructive	5	groups/9990-T46-access-log-retention-is-a-property.sh	20119	20257	restart

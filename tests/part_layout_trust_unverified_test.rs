@@ -3,6 +3,7 @@
 //! 0, and no setting serves it. Its own `[[test]]` target, because the override is
 //! process-global.
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::time::Duration;

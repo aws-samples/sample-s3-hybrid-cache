@@ -22,6 +22,7 @@
 //! - 10.4: the ledger total returns to zero after a response completes.
 //! - 10.7: a config omitting the ceiling parses and yields Ledger_Disabled.
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::net::SocketAddr;
@@ -62,7 +63,6 @@ fn ledger_test_config(cache_dir: std::path::PathBuf) -> Arc<Config> {
     let mut config = Config::default();
     config.cache.cache_dir = cache_dir;
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.bucket_settings_staleness_threshold = Duration::ZERO;
     config.cache.max_cache_size = 64 * 1024 * 1024;
     config.cache.read_cache_enabled = true;
@@ -81,8 +81,6 @@ async fn make_cache_infra(
 ) {
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         config.cache.cache_dir.clone(),
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -103,7 +101,6 @@ async fn make_cache_infra(
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     ));
 
@@ -554,14 +551,11 @@ fn large_object_stub() -> StubS3Client {
 
 /// Same shape as `ledger_test_config`, with the disk-streaming threshold
 /// raised above the large object so its full-object range still takes
-/// `serve_range_from_cache_buffered`. RAM cache stays disabled — the RAM-hit
-/// serve path attaches no reservation, so a RAM hit would bypass the site
-/// under test.
+/// `serve_range_from_cache_buffered`.
 fn large_ledger_test_config(cache_dir: std::path::PathBuf) -> Arc<Config> {
     let mut config = Config::default();
     config.cache.cache_dir = cache_dir;
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.bucket_settings_staleness_threshold = Duration::ZERO;
     config.cache.max_cache_size = 256 * 1024 * 1024;
     config.cache.read_cache_enabled = true;

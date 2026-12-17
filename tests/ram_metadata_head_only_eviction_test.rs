@@ -55,15 +55,16 @@
 //! - `metrics().evictions` rising by exactly one across the over-capacity `put` — the counter
 //!   `put` increments inside the `entries.remove(&victim_key).is_some()` arm, so it
 //!   distinguishes "an entry was removed" from "the loop ran".
-//! - `peek(victim).is_none()` — **which** entry went. `evictions` alone cannot say that, and an
+//! - `get(victim).is_none()` — **which** entry went. `evictions` alone cannot say that, and an
 //!   eviction loop that removed the wrong entry would satisfy it.
-//! - `peek(touched).is_some()` where `touched` was inserted **first** — the LRU bookkeeping
+//! - `get(touched).is_some()` where `touched` was inserted **first** — the LRU bookkeeping
 //!   applies to empty-`ranges` entries. `MetadataCache::get`'s `update_lru_order` is a second
 //!   place a content-dependent path could skip them, and a victim-by-insertion-order assertion
 //!   would pass while it was broken.
 //!
-//! `peek` rather than `get` for every survivor check: `get` reorders the LRU, which is the thing
-//! under observation.
+//! `get` reorders the LRU, which is the thing under observation, so every residency check comes
+//! after the `put` it judges: a survivor check reorders nothing a later assertion reads, and a
+//! victim check on an evicted entry is a miss, which reorders nothing.
 //!
 //! # Red side
 //!
@@ -249,7 +250,7 @@ async fn a_tier_full_of_head_only_entries_evicts_the_lru_entry() {
     );
 
     assert!(
-        cache.peek(&victim).await.is_none(),
+        cache.get(&victim).await.is_none(),
         "EVICTION (ram-tier-effectiveness:R3.10c): the LRU HEAD_Only_Entry ({}) is still \
          resident after an over-capacity put. The eviction counter and the length can both be \
          satisfied by removing the WRONG entry, which is why this assertion names the victim",
@@ -257,7 +258,7 @@ async fn a_tier_full_of_head_only_entries_evicts_the_lru_entry() {
     );
 
     assert!(
-        cache.peek(&touched).await.is_some(),
+        cache.get(&touched).await.is_some(),
         "LRU BOOKKEEPING (ram-tier-effectiveness:R1.8): {} was inserted FIRST but touched most \
          recently, and it was evicted anyway. MetadataCache::get's update_lru_order is a second \
          place a content-dependent path could skip empty-ranges entries, and a \
@@ -268,7 +269,7 @@ async fn a_tier_full_of_head_only_entries_evicts_the_lru_entry() {
     for index in 2..MAX_ENTRIES {
         let survivor = key(index);
         assert!(
-            cache.peek(&survivor).await.is_some(),
+            cache.get(&survivor).await.is_some(),
             "EVICTION (ram-tier-effectiveness:R3.10c): {} was evicted, but only the single LRU \
              entry should have been. More than one eviction per over-capacity put means the \
              loop's exit condition is wrong for this population",
@@ -276,7 +277,7 @@ async fn a_tier_full_of_head_only_entries_evicts_the_lru_entry() {
         );
     }
     assert!(
-        cache.peek(&overflow).await.is_some(),
+        cache.get(&overflow).await.is_some(),
         "EVICTION (ram-tier-effectiveness:R3.10c): the HEAD_Only_Entry whose put triggered the \
          eviction was not itself stored"
     );
@@ -321,7 +322,7 @@ async fn head_only_eviction_continues_past_the_first_over_capacity_put() {
             extra + 1
         );
         assert!(
-            cache.peek(&victim).await.is_none(),
+            cache.get(&victim).await.is_none(),
             "EVICTION (ram-tier-effectiveness:R3.10c): {} is still resident. Nothing is touched \
              in this test, so the victims must come out in insertion order",
             victim

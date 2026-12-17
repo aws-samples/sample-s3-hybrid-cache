@@ -33,8 +33,6 @@ fn create_cache_manager(
 ) -> CacheManager {
     CacheManager::new_with_shared_storage(
         cache_dir.to_path_buf(),
-        false,
-        0,
         1024 * 1024 * 1024,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -55,7 +53,6 @@ fn create_cache_manager(
         1_048_576,
         false,
         Duration::from_secs(10),
-        64,                                // ram_cache_shard_count
         std::time::Duration::from_secs(5), // upstream_first_byte_timeout
     )
 }
@@ -270,7 +267,7 @@ fn prop_read_cached_fresh_returns_fresh(input: ReadCachedFreshInput) -> TestResu
 
         // refresh_write_cache_ttl is a no-op for read-cached objects
         let transition_result = cache_manager
-            .refresh_write_cache_ttl(&cache_key)
+            .refresh_write_cache_ttl(&cache_key, None)
             .await
             .unwrap();
         assert!(
@@ -319,7 +316,7 @@ fn prop_read_cached_expired_returns_expired(input: ReadCachedExpiredInput) -> Te
 
         // refresh_write_cache_ttl is a no-op for read-cached objects
         let transition_result = cache_manager
-            .refresh_write_cache_ttl(&cache_key)
+            .refresh_write_cache_ttl(&cache_key, None)
             .await
             .unwrap();
         assert!(
@@ -371,7 +368,7 @@ fn prop_write_cached_nonzero_get_ttl_fresh_after_transition(
 
         // Perform the synchronous transition (sets expires_at = now + get_ttl)
         let transition_result = cache_manager
-            .refresh_write_cache_ttl(&cache_key)
+            .refresh_write_cache_ttl(&cache_key, None)
             .await
             .unwrap();
         assert!(

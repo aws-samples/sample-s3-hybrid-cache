@@ -355,21 +355,6 @@ mod range_fit_predicate_tests {
     }
 }
 
-/// Result of evaluating client conditional headers against cached metadata
-/// in Mode B (`evaluate_conditions_from_cache = true`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConditionalEvalResult {
-    /// All preconditions passed; caller should serve from cache.
-    Fresh,
-    /// 304 Not Modified — caller should return 304 with appropriate headers.
-    NotModified,
-    /// 412 Precondition Failed — caller should return 412.
-    PreconditionFailed,
-    /// Cache data insufficient to decide (missing ETag or Last-Modified, unparseable
-    /// date, etc.). Caller should fall back to Mode A (forward to S3).
-    FallbackToForward,
-}
-
 /// Render a STORED ETag as an `ETag` response-header value.
 ///
 /// Until CompleteMultipartUpload was fixed to store the quoted form, every multipart
@@ -410,6 +395,21 @@ pub(crate) fn cached_header_value<'a>(key: &str, value: &'a str) -> std::borrow:
     }
 }
 
+/// One Page as `HttpProxy::fill_page` returns it to the page-widening serve.
+struct PageFill {
+    /// The Page's bytes.
+    data: Bytes,
+    /// The ETag of the version `data` is, empty when unknown.
+    etag: String,
+    /// The object length the Page was found or fetched under, 0 when unknown.
+    object_size: u64,
+    /// The head of the document or response `data` came with, so of the version `data` is:
+    /// the `.meta` whose extents were loaded, the journal `Add` of the version the extents
+    /// were labelled with, or the S3 response the fetched bytes arrived in. `None` when none
+    /// is known.
+    head: Option<crate::cache_types::ObjectMetadata>,
+}
+
 /// Whether a stored header describes the request that wrote the entry rather than the
 /// object, and so is never replayed on a cached read. `Content-MD5` is the one: a PUT may send
 /// it and the write-through store keeps it as a checksum fallback, but S3 returns it on no GET
@@ -437,8 +437,8 @@ pub(crate) fn strip_etag_quotes(s: &str) -> &str {
 enum ETagEntry {
     /// A strong ETag: `"opaque-tag"` (no W/ prefix, properly quoted).
     Strong(String),
-    /// A weak ETag: `W/"opaque-tag"`.
-    Weak(String),
+    /// A weak ETag: `W/"opaque-tag"`. Only strong comparison is made, so the tag is not kept.
+    Weak,
     /// A malformed entry that could not be classified. Skipped during matching.
     Invalid,
 }
@@ -457,21 +457,7 @@ impl ETagEntry {
                 let target_opaque = strip_etag_quotes(target_trim);
                 opaque.as_str() == target_opaque
             }
-            ETagEntry::Weak(_) | ETagEntry::Invalid => false,
-        }
-    }
-
-    /// Weak comparison per RFC 7232 §2.3.2: strip W/ prefix from both, compare
-    /// opaque-tags byte-equal. Tolerates unquoted targets (AWS CLI compatibility).
-    pub(crate) fn weak_matches(&self, target: &str) -> bool {
-        match self {
-            ETagEntry::Strong(opaque) | ETagEntry::Weak(opaque) => {
-                let target_trim = target.trim();
-                let target_stripped = target_trim.strip_prefix("W/").unwrap_or(target_trim);
-                let target_opaque = strip_etag_quotes(target_stripped);
-                opaque.as_str() == target_opaque
-            }
-            ETagEntry::Invalid => false,
+            ETagEntry::Weak | ETagEntry::Invalid => false,
         }
     }
 }
@@ -517,10 +503,10 @@ fn parse_etag_list(header_value: &str) -> Vec<ETagEntry> {
 
 /// Classify a single trimmed ETag entry as Strong, Weak, or Invalid.
 ///
-/// - `W/"opaque"` → Weak(opaque)
+/// - `W/"opaque"` → Weak
 /// - `"opaque"` → Strong(opaque)
 /// - Unquoted value (AWS CLI tolerance) → Strong(value) if no W/ prefix
-/// - `W/unquoted` → Weak(unquoted) (AWS CLI tolerance)
+/// - `W/unquoted` → Weak (AWS CLI tolerance)
 /// - Malformed (unclosed quote, empty) → Invalid
 fn classify_etag_entry(entry: &str) -> ETagEntry {
     if entry.is_empty() {
@@ -529,15 +515,11 @@ fn classify_etag_entry(entry: &str) -> ETagEntry {
 
     // Check for weak prefix
     if let Some(rest) = entry.strip_prefix("W/") {
-        if rest.len() >= 2 && rest.starts_with('"') && rest.ends_with('"') {
-            // W/"opaque" — properly quoted weak ETag
-            let opaque = &rest[1..rest.len() - 1];
-            ETagEntry::Weak(opaque.to_string())
-        } else if rest.is_empty() {
+        if rest.is_empty() {
             ETagEntry::Invalid
         } else {
-            // W/opaque — unquoted weak ETag (AWS CLI tolerance)
-            ETagEntry::Weak(rest.to_string())
+            // W/"opaque", or W/opaque unquoted (AWS CLI tolerance)
+            ETagEntry::Weak
         }
     } else if entry.len() >= 2 && entry.starts_with('"') && entry.ends_with('"') {
         // "opaque" — properly quoted strong ETag
@@ -598,24 +580,6 @@ pub(crate) fn if_range_strong_match(if_range_value: &str, cached_etag: &str) -> 
     parse_etag_list(value)
         .iter()
         .any(|entry| entry.strong_matches(cached_etag))
-}
-
-/// List-aware weak ETag match per RFC 7232.
-///
-/// Returns true if the header value is `*`, or if ANY parsed entry from the
-/// comma-separated list weak-matches the target ETag.
-///
-/// Weak match strips the W/ prefix from both sides and compares opaque-tags
-/// byte-equal.
-///
-/// Requirements: 6.1, 6.2, 6.4, 6.5, 6.6
-pub(crate) fn etag_list_weak_match(header_value: &str, target: &str) -> bool {
-    if header_value.trim() == "*" {
-        return true;
-    }
-    parse_etag_list(header_value)
-        .iter()
-        .any(|entry| entry.weak_matches(target))
 }
 
 /// Conditionally add a Referer header for proxy identification in S3 Server Access
@@ -706,104 +670,6 @@ pub(crate) fn add_revalidation_referer(
     } else {
         add_proxy_referer(outgoing, proxy_referer);
     }
-}
-
-/// Result of detecting a path-style AP/MRAP alias in the request URL.
-///
-/// When AWS CLI uses `--endpoint-url` with a base AP/MRAP domain, the alias
-/// appears as the first path segment. This struct holds the rewritten host,
-/// stripped path, and cache key prefix needed to handle such requests.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PathStyleAlias {
-    /// Reconstructed upstream host (e.g., `{alias}.s3-accesspoint.{region}.amazonaws.com`)
-    pub upstream_host: String,
-    /// Path with the alias segment stripped (e.g., `/{remaining}`)
-    pub forwarded_path: String,
-    /// Cache key prefix — the alias with its reserved suffix intact
-    pub cache_key_prefix: String,
-}
-
-/// Detect path-style AP/MRAP alias requests and return rewriting info.
-///
-/// When the Host is a base AP or MRAP domain and the first path segment
-/// contains an alias with a reserved suffix (`-s3alias` or `.mrap`), this
-/// function returns the reconstructed upstream host, the stripped path, and
-/// the cache key prefix.
-///
-/// Returns `None` if the first path segment does not end with a reserved suffix,
-/// guarding against false positive alias detection.
-///
-/// # AP alias
-/// - Host: `s3-accesspoint.{region}.amazonaws.com`
-/// - Path: `/{alias-ending-in-s3alias}/{key}`
-/// - Result: host `{alias}.s3-accesspoint.{region}.amazonaws.com`,
-///   path `/{key}`, cache key prefix `{alias}`
-///
-/// # MRAP alias
-/// - Host: `accesspoint.s3-global.amazonaws.com`
-/// - Path: `/{alias}.mrap/{key}`
-/// - Result: host `{alias_without_mrap}.accesspoint.s3-global.amazonaws.com`,
-///   path `/{key}`, cache key prefix `{alias}.mrap`
-pub fn detect_path_style_alias(host: &str, path: &str) -> Option<PathStyleAlias> {
-    // Extract the first path segment (after leading '/')
-    let trimmed = path.strip_prefix('/')?;
-    let (first_segment, remaining) = match trimmed.find('/') {
-        Some(pos) => (&trimmed[..pos], &trimmed[pos..]),
-        None => (trimmed, ""),
-    };
-
-    if first_segment.is_empty() {
-        return None;
-    }
-
-    // Check for AP alias: host is base s3-accesspoint.{region}.amazonaws.com
-    if host.starts_with("s3-accesspoint.") && host.ends_with(".amazonaws.com") {
-        if first_segment.ends_with("-s3alias") {
-            let region = host
-                .strip_prefix("s3-accesspoint.")
-                .and_then(|s| s.strip_suffix(".amazonaws.com"))?;
-            if region.is_empty() {
-                return None;
-            }
-            let forwarded_path = if remaining.is_empty() {
-                "/".to_string()
-            } else {
-                remaining.to_string()
-            };
-            return Some(PathStyleAlias {
-                upstream_host: format!("{}.s3-accesspoint.{}.amazonaws.com", first_segment, region),
-                forwarded_path,
-                cache_key_prefix: first_segment.to_string(),
-            });
-        }
-        return None;
-    }
-
-    // Check for MRAP alias: host is exactly accesspoint.s3-global.amazonaws.com
-    if host == "accesspoint.s3-global.amazonaws.com" {
-        if first_segment.ends_with(".mrap") {
-            let alias_without_mrap = first_segment.strip_suffix(".mrap")?;
-            if alias_without_mrap.is_empty() {
-                return None;
-            }
-            let forwarded_path = if remaining.is_empty() {
-                "/".to_string()
-            } else {
-                remaining.to_string()
-            };
-            return Some(PathStyleAlias {
-                upstream_host: format!(
-                    "{}.accesspoint.s3-global.amazonaws.com",
-                    alias_without_mrap
-                ),
-                forwarded_path,
-                cache_key_prefix: first_segment.to_string(),
-            });
-        }
-        return None;
-    }
-
-    None
 }
 
 /// Wrap the output of a `TeeStream` with download bandwidth throttling.
@@ -1193,6 +1059,15 @@ pub(crate) mod head_listing_seam {
 pub fn buffered_serve_full_object_total() -> u64 {
     BUFFERED_SERVE_FULL_OBJECT.load(Ordering::Relaxed)
 }
+/// `page_widening` reads the in-flight ceiling refused to widen, each served as the client sent
+/// it by the un-widened range path. Per-instance, since process start. Only a set
+/// `server.max_inflight_buffer_bytes` refuses, so this stays 0 while the ceiling is 0.
+static PAGE_WIDENING_SERVED_UNWIDENED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// Read `inflight_memory.page_widening_served_unwidened_total`.
+pub fn page_widening_served_unwidened_total() -> u64 {
+    PAGE_WIDENING_SERVED_UNWIDENED.load(Ordering::Relaxed)
+}
 /// Read the R6.1 buckets as `[le_64kib, le_1mib, le_8mib, gt_8mib]`.
 pub fn buffered_serve_size_buckets() -> [u64; 4] {
     [
@@ -1321,9 +1196,6 @@ where
 #[doc(hidden)]
 pub const STREAMED_HIT_CHUNK_SIZE: usize = 512 * 1024;
 
-/// What a streamed hit runs once its disk stream has ended clean (the exact arm's RAM promotion).
-pub(crate) type StreamedHitCompletion = Box<dyn FnOnce() + Send>;
-
 /// The response body of a cache hit streamed from disk. It wraps the disk stream directly, so
 /// the disk reader's channel is the only queue between disk and hyper.
 ///
@@ -1333,23 +1205,21 @@ pub(crate) type StreamedHitCompletion = Box<dyn FnOnce() + Send>;
 /// - Once the stream has yielded `expected` bytes, the adapter holds that last chunk and polls
 ///   the disk stream once more before handing it over. hyper drops a body whose
 ///   `Content-Length` is met without polling it for its end, so the end must be seen first. A
-///   clean end runs `on_complete` and then yields the chunk. An error there, or bytes past
-///   `expected` (a further chunk, or a chunk longer than the bytes remaining, which is never
-///   held), drops the bytes without running `on_complete`, so the body ends short of its
-///   `Content-Length` and hyper closes the connection: a response is never completed from a
-///   stream that failed (R15.3). A stream that ends clean short of `expected` ends the body
-///   the same way, without running `on_complete`.
+///   clean end yields the chunk. An error there, or bytes past `expected` (a further chunk,
+///   or a chunk longer than the bytes remaining, which is never held), drops the bytes, so
+///   the body ends short of its `Content-Length` and hyper closes the connection: a response
+///   is never completed from a stream that failed (R15.3). A stream that ends clean short of
+///   `expected` ends the body the same way.
 /// - Dropping the adapter (hyper drops the body when the client goes) drops the disk stream,
-///   so the blocking reader's next send fails and the read stops; `on_complete` never runs.
+///   so the blocking reader's next send fails and the read stops.
 ///
-/// The two fields that are not `Sync` sit in a `std::sync::Mutex` so the body is `Sync` for
-/// `BoxBody`. `poll_next` reaches them through `Mutex::get_mut`, which takes no lock. The
+/// The disk stream is not `Sync`, so it sits in a `std::sync::Mutex` and the body is `Sync` for
+/// `BoxBody`. `poll_next` reaches it through `Mutex::get_mut`, which takes no lock. The
 /// adapter is `Unpin`, so `PermitBody` takes it without a `Box::pin`.
 pub(crate) struct StreamedHitFrames {
     inner: std::sync::Mutex<
         std::pin::Pin<Box<dyn futures::Stream<Item = crate::Result<Bytes>> + Send>>,
     >,
-    on_complete: std::sync::Mutex<Option<StreamedHitCompletion>>,
     remaining: u64,
     held: Option<Bytes>,
     done: bool,
@@ -1359,18 +1229,12 @@ pub(crate) struct StreamedHitFrames {
 impl StreamedHitFrames {
     /// `expected` is the body's `Content-Length`; `label` follows "Mid-stream disk read
     /// error" in the log line an error writes.
-    pub(crate) fn new<S>(
-        inner: S,
-        expected: u64,
-        label: &'static str,
-        on_complete: Option<StreamedHitCompletion>,
-    ) -> Self
+    pub(crate) fn new<S>(inner: S, expected: u64, label: &'static str) -> Self
     where
         S: futures::Stream<Item = crate::Result<Bytes>> + Send + 'static,
     {
         Self {
             inner: std::sync::Mutex::new(Box::pin(inner)),
-            on_complete: std::sync::Mutex::new(on_complete),
             remaining: expected,
             held: None,
             done: false,
@@ -1380,13 +1244,6 @@ impl StreamedHitFrames {
 
     fn complete(&mut self) {
         self.done = true;
-        let slot = self
-            .on_complete
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(on_complete) = slot.take() {
-            on_complete();
-        }
     }
 
     fn fail(&mut self, e: &crate::ProxyError) {
@@ -1395,10 +1252,6 @@ impl StreamedHitFrames {
             self.label, e
         );
         self.done = true;
-        *self
-            .on_complete
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 
@@ -1552,33 +1405,16 @@ pub fn permits_held_peak() -> u64 {
 
 /// Why a request was shed, used only to shape the rate-limited log line.
 ///
-/// Only `ConcurrencyLimit` reaches this in production. `MemoryCeiling` exists so a
-/// test can assert the two rejections are response-shape-identical (see the
-/// `allow(dead_code)` note below), which means the `LEDGER_*` counter and log window
-/// in `HttpProxy::shed_request` are exercised by tests only. The operator-facing
-/// distinction between the two causes is still there, just from two different
-/// emitters: concurrency sheds log here, ledger sheds log from
-/// `InflightLedger::log_rejection_rate_limited`. On the metrics side,
-/// `inflight_memory.rejected_total` is the ledger's share of
-/// `request_metrics.rejected_requests`.
-#[allow(dead_code)] // MemoryCeiling is constructed only by tests
-                    // (test_shed_reasons_produce_identical_client_response), to lock in that a
-                    // ledger rejection and a permit rejection are response-shape-identical to a
-                    // client. Production ledger rejections go through the separate
-                    // ProxyError::InflightCeilingExceeded -> proxy_error_to_response path (Phase
-                    // D), which builds the byte-identical response directly rather than
-                    // through shed_request, since most ledger call sites don't have
-                    // metrics_manager/start_time in scope at the point of rejection.
+/// Only the concurrency limit sheds through `HttpProxy::shed_request`. A rejection by the
+/// in-flight byte ledger builds the same response in `proxy_error_to_response`
+/// (`ProxyError::InflightCeilingExceeded`), because most ledger call sites have no
+/// `metrics_manager` or `start_time` in scope. It logs from
+/// `InflightLedger::log_rejection_rate_limited`, and `inflight_memory.rejected_total` is the
+/// ledger's share of `request_metrics.rejected_requests`.
 enum ShedReason {
     /// `server.max_concurrent_requests` had no permit available.
     ConcurrencyLimit { max_concurrent_requests: usize },
-    /// The in-flight byte ledger could not admit a reservation.
-    MemoryCeiling {
-        ceiling_bytes: u64,
-        requested_bytes: u64,
-    },
 }
-
 /// Whether an `Expired` verdict carries no validator the proxy could send.
 ///
 /// With neither an ETag nor a `Last-Modified`, the revalidation request would be
@@ -1644,8 +1480,6 @@ impl HttpProxy {
 
         let mut cache_manager_inner = CacheManager::new_with_shared_storage(
             config.cache.cache_dir.clone(),
-            config.cache.ram_cache_enabled,
-            config.cache.max_ram_cache_size,
             config.cache.max_cache_size,
             eviction_algorithm,
             config.compression.threshold, // compression size threshold (from config.compression.threshold)
@@ -1666,7 +1500,6 @@ impl HttpProxy {
             config.cache.compression_batch_size,
             config.cache.evaluate_conditions_from_cache,
             config.cache.ram_cache_flush_interval,
-            config.cache.ram_cache_shard_count,
             config.connection_pool.upstream_first_byte_timeout,
         );
 
@@ -1685,10 +1518,6 @@ impl HttpProxy {
         cache_manager_inner
             .set_write_cache_max_object_size(config.cache.write_cache_max_object_size);
 
-        // Requirement 4 (ram-tier-effectiveness): bound RAM-served response
-        // staleness by this interval instead of leaving it unbounded.
-        cache_manager_inner
-            .set_ram_cache_verification_interval(config.cache.ram_cache_verification_interval);
         // The size cap and concurrency bound on every `.meta` read. Before 3.0.0 both fields
         // were parsed and never applied: the read path always used 4 MiB and 32.
         cache_manager_inner.set_metadata_io_limits(
@@ -1704,6 +1533,11 @@ impl HttpProxy {
         let inflight_ledger = Arc::new(crate::inflight_ledger::InflightLedger::new(
             config.server.max_inflight_buffer_bytes,
         ));
+        // Loading the cache rules warns about each rule whose `page_size` exceeds the ceiling, and
+        // a later load warns again only when the set of such rules changes.
+        cache_manager
+            .get_bucket_settings_manager()
+            .set_inflight_ceiling_bytes(config.server.max_inflight_buffer_bytes);
 
         // Build destination policy for the HTTP forwarding path if connect_allowlist
         // is configured. This gates the SSRF protection so operators using the proxy
@@ -1782,6 +1616,14 @@ impl HttpProxy {
             Arc::clone(&disk_cache_manager),
         ));
         let request_semaphore = Arc::new(Semaphore::new(config.server.max_concurrent_requests));
+        // The GET-miss commit backlog, sized once from the parsed config:
+        // min(600, max_concurrent_requests) slots.
+        let commit_backlog_slots =
+            crate::disk_cache::size_get_miss_commit_backlog(config.server.max_concurrent_requests);
+        info!(
+            "GET-miss commit backlog: {} slots (server.max_concurrent_requests {})",
+            commit_backlog_slots, config.server.max_concurrent_requests
+        );
         let active_connections = Arc::new(AtomicUsize::new(0));
         let connection_limiter = Arc::new(crate::accept_policy::ConnectionLimiter::from_config(
             &config.server,
@@ -1981,9 +1823,6 @@ impl HttpProxy {
             );
         }
 
-        // Note: RAM cache access tracking is now handled by the journal system
-        // (CacheHitUpdateBuffer) at the DiskCacheManager level, not via BatchFlushCoordinator
-
         // Startup is complete: release the TLS listener and the consolidation loop, which
         // wait on this so they never run against an uninitialized `CacheManager`.
         // Pinned by `tests::ready_signal_fires_only_after_initialize_and_wiring`.
@@ -2095,7 +1934,6 @@ impl HttpProxy {
     }
 
     /// Serve a single HTTP connection
-    #[allow(clippy::too_many_arguments)]
     async fn serve_connection(
         stream: TcpStream,
         addr: SocketAddr,
@@ -2202,10 +2040,9 @@ impl HttpProxy {
 
     /// Build the shared 503 `SlowDown` shed response, record it, and log it.
     ///
-    /// This is the single construction site for the Shed_Response, used by the
-    /// concurrency-permit path and by the in-flight byte ledger. Both must produce a
-    /// byte-identical response so a client cannot tell which limit shed it, and both
-    /// must be counted the same way.
+    /// This is the single construction site for the concurrency-permit Shed_Response. The
+    /// in-flight byte ledger answers with the same response from `proxy_error_to_response`,
+    /// so a client cannot tell which limit shed it.
     ///
     /// **The `rejected = true` metrics recording lives here deliberately.** It used to
     /// sit at the permit call site; a builder that returned the response without
@@ -2228,13 +2065,10 @@ impl HttpProxy {
             std::sync::atomic::AtomicU64::new(0);
         static CONCURRENCY_REJECTED: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
-        static LEDGER_LAST_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        static LEDGER_REJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-        let (last_log, rejected_count) = match reason {
-            ShedReason::ConcurrencyLimit { .. } => (&CONCURRENCY_LAST_LOG, &CONCURRENCY_REJECTED),
-            ShedReason::MemoryCeiling { .. } => (&LEDGER_LAST_LOG, &LEDGER_REJECTED),
-        };
+        let ShedReason::ConcurrencyLimit {
+            max_concurrent_requests,
+        } = reason;
+        let (last_log, rejected_count) = (&CONCURRENCY_LAST_LOG, &CONCURRENCY_REJECTED);
         rejected_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         let now_secs = std::time::SystemTime::now()
@@ -2245,21 +2079,10 @@ impl HttpProxy {
         if now_secs >= last + 60 {
             last_log.store(now_secs, std::sync::atomic::Ordering::Relaxed);
             let total_rejected = rejected_count.swap(0, std::sync::atomic::Ordering::Relaxed);
-            match reason {
-                ShedReason::ConcurrencyLimit {
-                    max_concurrent_requests,
-                } => warn!(
-                    "Request limit exceeded (max_concurrent_requests={}, rejected={} in last period)",
-                    max_concurrent_requests, total_rejected
-                ),
-                ShedReason::MemoryCeiling {
-                    ceiling_bytes,
-                    requested_bytes,
-                } => warn!(
-                    "In-flight memory ceiling exceeded (ceiling_bytes={}, requested_bytes={}, rejected={} in last period)",
-                    ceiling_bytes, requested_bytes, total_rejected
-                ),
-            }
+            warn!(
+                "Request limit exceeded (max_concurrent_requests={}, rejected={} in last period)",
+                max_concurrent_requests, total_rejected
+            );
         }
 
         let response = Self::build_error_response(
@@ -2309,7 +2132,6 @@ impl HttpProxy {
     }
 
     /// Handle a single HTTP request
-    #[allow(clippy::too_many_arguments)]
     pub async fn handle_request(
         mut req: Request<hyper::body::Incoming>,
         client_addr: SocketAddr,
@@ -2340,7 +2162,7 @@ impl HttpProxy {
         // `try_acquire_owned` (not `try_acquire`) so the permit is an
         // `OwnedSemaphorePermit` rather than one borrowed from `&Semaphore` —
         // an owned permit can be wrapped in `Arc` and carried into the response
-        // body (`PermitBody`) and cloned into Commit_Phase tasks, so it spans
+        // body (`PermitBody`) or into a PUT, POST or DELETE arm's write task, so it spans
         // the whole Transfer_Phase rather than being released the moment this
         // function returns the response head. Requirement: TCA 1.1, 1.5.
         let permit = match request_semaphore.clone().try_acquire_owned() {
@@ -2526,20 +2348,6 @@ impl HttpProxy {
         // header map without passing through either.
         for name in crate::s3_client::PROXY_INTERNAL_HEADERS {
             req.headers_mut().remove(name);
-        }
-
-        // Detect path-style AP/MRAP alias requests for logging.
-        // We do NOT rewrite the host or path — the request is forwarded to S3
-        // exactly as the client sent it, preserving the SigV4 signature.
-        // S3 handles path-style AP/MRAP requests natively.
-        // The alias naturally appears as the first path segment, which provides
-        // correct cache key namespacing without any rewriting.
-        if let Some(alias) = detect_path_style_alias(&host, effective_uri.path()) {
-            debug!(
-                "Path-style AP/MRAP alias detected (forwarding as-is): alias={}, path={}",
-                alias.cache_key_prefix,
-                effective_uri.path()
-            );
         }
 
         // Extract request info for logging
@@ -3095,7 +2903,10 @@ impl HttpProxy {
     ///
     /// Uses `parse_host_header` to correctly handle bracketed IPv6 literals
     /// (e.g., `[::1]:8081` → `::1`) per RFC 3986 §3.2.2.
-    #[allow(clippy::result_large_err)]
+    #[expect(
+        clippy::result_large_err,
+        reason = "the Err is the finished error Response that the caller returns as it is"
+    )]
     fn validate_host_header(
         req: &Request<hyper::body::Incoming>,
     ) -> std::result::Result<String, Response<BoxBody<Bytes, hyper::Error>>> {
@@ -3371,17 +3182,6 @@ impl HttpProxy {
         })
     }
 
-    /// Detect if request contains any conditional headers
-    /// Requirements: 1.1, 2.1, 3.1, 4.1, 5.1, 5.2
-    // Used in unit tests to verify conditional header detection.
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn has_conditional_headers(headers: &HashMap<String, String>) -> bool {
-        headers.contains_key("if-match")
-            || headers.contains_key("if-none-match")
-            || headers.contains_key("if-modified-since")
-            || headers.contains_key("if-unmodified-since")
-    }
-
     /// Detect the conditional headers, other than `If-Match`, that only the
     /// origin can evaluate: `If-None-Match`, `If-Modified-Since`,
     /// `If-Unmodified-Since`, `If-Range`.
@@ -3509,105 +3309,11 @@ impl HttpProxy {
     /// Detect the conditional headers relevant to a Range request: `If-Range`,
     /// `If-Match`, `If-None-Match` (Requirement 2.6). Used by the page-widening
     /// path to force a conditional round-trip to S3 rather than serving a
-    /// cached Page straight from RAM/disk — see `fill_page`.
+    /// cached Page straight from disk — see `fill_page`.
     fn has_range_conditional_headers(headers: &HashMap<String, String>) -> bool {
         headers.contains_key("if-range")
             || headers.contains_key("if-match")
             || headers.contains_key("if-none-match")
-    }
-
-    /// Evaluate client conditional headers against cached metadata (Mode B).
-    ///
-    /// Called only when `evaluate_conditions_from_cache` is enabled and the cache has
-    /// unexpired data for the key. Follows the RFC 7232 §6 precedence order:
-    ///
-    /// 1. If-Match present → strong compare cached ETag. Mismatch → 412.
-    /// 2. If-Match absent and If-Unmodified-Since present → compare Last-Modified.
-    ///    Cached Last-Modified later than provided → 412.
-    /// 3. If-None-Match present → weak compare cached ETag. Match → 304 for GET/HEAD,
-    ///    412 for other methods.
-    /// 4. If-None-Match absent and If-Modified-Since present (GET/HEAD only) →
-    ///    compare Last-Modified. Not modified since provided → 304.
-    ///
-    /// Returns `FallbackToForward` if required validators are missing from cache.
-    /// Returns `Fresh` if all preconditions pass (caller should serve from cache).
-    // Used in unit tests to verify condition evaluation logic.
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn evaluate_client_conditions_against_cache(
-        method: &Method,
-        client_headers: &HashMap<String, String>,
-        cached_etag: Option<&str>,
-        cached_last_modified: Option<&str>,
-    ) -> ConditionalEvalResult {
-        let cached_etag = cached_etag.unwrap_or("");
-        let cached_last_modified = cached_last_modified.unwrap_or("");
-
-        // RFC 7232 §6 precedence
-
-        // Step 1: If-Match
-        if let Some(if_match) = client_headers.get("if-match") {
-            if cached_etag.is_empty() {
-                return ConditionalEvalResult::FallbackToForward;
-            }
-            if !etag_list_strong_match(if_match, cached_etag) {
-                return ConditionalEvalResult::PreconditionFailed;
-            }
-            // Fall through — If-Match matched, continue to step 3 (skip If-Unmodified-Since per §6)
-        } else if let Some(ius) = client_headers.get("if-unmodified-since") {
-            // Step 2: If-Unmodified-Since (only if If-Match absent)
-            if cached_last_modified.is_empty() {
-                return ConditionalEvalResult::FallbackToForward;
-            }
-            match (
-                httpdate::parse_http_date(cached_last_modified),
-                httpdate::parse_http_date(ius),
-            ) {
-                (Ok(cache_time), Ok(request_time)) => {
-                    if cache_time > request_time {
-                        return ConditionalEvalResult::PreconditionFailed;
-                    }
-                }
-                _ => return ConditionalEvalResult::FallbackToForward,
-            }
-        }
-
-        // Step 3: If-None-Match
-        if let Some(if_none_match) = client_headers.get("if-none-match") {
-            if cached_etag.is_empty() {
-                return ConditionalEvalResult::FallbackToForward;
-            }
-            if etag_list_weak_match(if_none_match, cached_etag) {
-                if *method == Method::GET || *method == Method::HEAD {
-                    return ConditionalEvalResult::NotModified;
-                } else {
-                    return ConditionalEvalResult::PreconditionFailed;
-                }
-            }
-            // Fall through — no match, proceed (skip If-Modified-Since per §6)
-            return ConditionalEvalResult::Fresh;
-        } else if let Some(ims) = client_headers.get("if-modified-since") {
-            // Step 4: If-Modified-Since (GET/HEAD only, If-None-Match absent)
-            if *method != Method::GET && *method != Method::HEAD {
-                // Ignore per RFC 7232 §3.3
-                return ConditionalEvalResult::Fresh;
-            }
-            if cached_last_modified.is_empty() {
-                return ConditionalEvalResult::FallbackToForward;
-            }
-            match (
-                httpdate::parse_http_date(cached_last_modified),
-                httpdate::parse_http_date(ims),
-            ) {
-                (Ok(cache_time), Ok(request_time)) => {
-                    if cache_time <= request_time {
-                        return ConditionalEvalResult::NotModified;
-                    }
-                }
-                _ => return ConditionalEvalResult::FallbackToForward,
-            }
-        }
-
-        ConditionalEvalResult::Fresh
     }
 
     /// Detect GetObjectPart requests and extract part number
@@ -3792,7 +3498,7 @@ impl HttpProxy {
             .head_entry_from_ram(cache_key, resolved.head_ttl)
             .await?;
         debug!(
-            "HEAD RAM cache HIT while the shared cache volume is stalled: cache_key={}",
+            "HEAD metadata cache HIT while the shared cache volume is stalled: cache_key={}",
             cache_key
         );
         cache_manager
@@ -3802,7 +3508,6 @@ impl HttpProxy {
     }
 
     /// Handle GET and HEAD requests with caching and range support
-    #[allow(clippy::too_many_arguments)]
     async fn handle_get_head_request(
         req: Request<hyper::body::Incoming>,
         host: String,
@@ -4406,8 +4111,8 @@ impl HttpProxy {
         // stalled, GET and HEAD are forwarded to S3 uncached, with one exception: a plain HEAD
         // whose metadata this proxy holds in RAM, loaded within `refresh_interval`, is answered
         // from it with no volume read (`head_ram_hit_while_stalled`). Every GET serve path below
-        // reads the volume before it can answer, including the ones that end in a RAM hit (the
-        // range lookup, `check_object_expiration`, the TTL refresh), and fills would write to it.
+        // reads the volume before it can answer (the range lookup, `check_object_expiration`,
+        // the TTL refresh, the range read), and fills would write to it.
         if cache_manager.volume_stalled() {
             if method == Method::HEAD
                 && headers.get("range").is_none()
@@ -5009,7 +4714,13 @@ impl HttpProxy {
                             .await;
                     }
 
-                    return Self::serve_cached_part_response(cached_part, method, uri.path()).await;
+                    return Self::serve_cached_part_response(
+                        cached_part,
+                        method,
+                        uri.path(),
+                        permit.clone(),
+                    )
+                    .await;
                 }
                 Ok(None) => {
                     debug!(
@@ -5274,27 +4985,8 @@ impl HttpProxy {
                         .await;
                     }
 
-                    // Determine cache layer for logging
-                    // The unified cache checks MetadataCache (RAM) first, then disk
-                    let cache_layer = if cache_manager.is_ram_cache_enabled() {
-                        // Check if entry exists in MetadataCache (RAM) to determine layer
-                        if cache_manager
-                            .get_metadata_cache()
-                            .get(&cache_key)
-                            .await
-                            .is_some()
-                        {
-                            "RAM cache"
-                        } else {
-                            "disk cache"
-                        }
-                    } else {
-                        "disk cache"
-                    };
-
                     debug!(
-                        "HEAD {} HIT for {}",
-                        cache_layer,
+                        "HEAD cache HIT for {}",
                         mask_presigned_params(&uri.to_string())
                     );
 
@@ -5540,15 +5232,18 @@ impl HttpProxy {
                                     config,
                                     &resolved_settings,
                                     proxy_referer,
+                                    permit.clone(),
                                 )
                                 .await;
                             }
 
                             // Check if cached ranges are expired and need conditional validation (Requirement 2.2)
                             if !overlap.cached_ranges.is_empty() {
-                                // Synchronous write-cache TTL transition BEFORE freshness check.
-                                // Ensures get_ttl=0 objects are correctly expired on first GET
-                                // (write-cache-get-ttl-revalidation bugfix).
+                                // Write-cache graduation before the freshness check, its
+                                // pre-check answered from this GET's own document. Graduation
+                                // changes only stored expiry: the verdict below reads the disk
+                                // `.meta` and expires every `get_ttl: 0` entry whatever
+                                // graduation did.
                                 //
                                 // The result is no longer discarded: graduation now carries the
                                 // `write_cache_size` decrement, so a silent failure here is a
@@ -5556,8 +5251,12 @@ impl HttpProxy {
                                 // the overwhelmingly common "not write-cached" case and firing on
                                 // it would log on every cached GET.
                                 // Spec: write-cache-accounting-and-eviction. Requirements: 1.7
-                                if let Err(e) =
-                                    cache_manager.refresh_write_cache_ttl(&cache_key).await
+                                if let Err(e) = cache_manager
+                                    .refresh_write_cache_ttl(
+                                        &cache_key,
+                                        preloaded_metadata.as_ref(),
+                                    )
+                                    .await
                                 {
                                     warn!(
                                         "Write-cache graduation failed (full object path): cache_key={}, error={}",
@@ -6021,6 +5720,7 @@ impl HttpProxy {
                                                         config,
                                                         &resolved_settings,
                                                         proxy_referer,
+                                                        permit.clone(),
                                                     )
                                                     .await
                                                     .map(|served| {
@@ -6064,15 +5764,8 @@ impl HttpProxy {
                                                             cache_key, e
                                                         );
                                                     }
-                                                    if let Err(e) = cache_manager
-                                                        .invalidate_ram_ranges(&cache_key)
-                                                        .await
-                                                    {
-                                                        warn!(
-                                                            "Failed to invalidate changed full object's RAM ranges: cache_key={}, error={}",
-                                                            cache_key, e
-                                                        );
-                                                    }
+                                                    cache_manager
+                                                        .invalidate_fill_visibility(&cache_key);
 
                                                     if let Some(g) = fetcher_guard.take() {
                                                         g.complete_success();
@@ -6247,6 +5940,7 @@ impl HttpProxy {
                                             config,
                                             &resolved_settings,
                                             proxy_referer,
+                                            permit.clone(),
                                         )
                                         .await;
                                     }
@@ -6293,6 +5987,7 @@ impl HttpProxy {
                                     config,
                                     &resolved_settings,
                                     proxy_referer,
+                                    permit.clone(),
                                 )
                                 .await;
                             }
@@ -6514,7 +6209,6 @@ impl HttpProxy {
         }
     }
     /// Handle PUT requests with write-through caching - Requirements 10.1, 10.4
-    #[allow(clippy::too_many_arguments)]
     async fn handle_put_request(
         req: Request<hyper::body::Incoming>,
         host: String,
@@ -7041,7 +6735,6 @@ impl HttpProxy {
     ///
     /// Both invalidations draw on `budget`; one that does not finish in time is handed to
     /// the background stamp retry and the response returns.
-    #[allow(clippy::too_many_arguments)]
     async fn forward_signed_write_uncached(
         req: Request<hyper::body::Incoming>,
         host: String,
@@ -7095,7 +6788,6 @@ impl HttpProxy {
     /// request-spelling entry. Shared by the `write_cache_enabled: false` arm of
     /// [`Self::handle_unsigned_put_request`] and its two `PUT_ROUTER_READ_BOUND` arms.
     // Eight arguments, as `forward_signed_write_uncached`: the request plus router state.
-    #[allow(clippy::too_many_arguments)]
     async fn forward_unsigned_write_uncached(
         req: Request<hyper::body::Incoming>,
         host: &str,
@@ -7165,7 +6857,6 @@ impl HttpProxy {
     }
 
     /// Handle unsigned PUT requests with write-through caching
-    #[allow(clippy::too_many_arguments)]
     async fn handle_unsigned_put_request(
         req: Request<hyper::body::Incoming>,
         host: String,
@@ -7470,7 +7161,6 @@ impl HttpProxy {
     }
 
     /// Handle other HTTP methods (POST, DELETE, etc.)
-    #[allow(clippy::too_many_arguments)]
     async fn handle_other_request(
         req: Request<hyper::body::Incoming>,
         host: String,
@@ -8185,10 +7875,11 @@ impl HttpProxy {
             crate::ProxyError::UpstreamTlsValidationFailed { .. }
                 | crate::ProxyError::InflightCeilingExceeded { .. }
         ) {
-            // A ledger rejection (Requirement IMA 2.5) happens before any
-            // upstream connection is opened, exactly like the TLS-validation
-            // case above — neither is a forwarding failure, so skip
-            // `log_s3_forward_error`.
+            // A ledger rejection (Requirement IMA 2.5) is not a forwarding failure,
+            // like the TLS-validation case above, so skip `log_s3_forward_error`.
+            // Most happen before any upstream connection is opened. A buffered
+            // body larger than the range its caller reserved is refused after
+            // S3's answer arrives (`S3Client::collect_buffered_body`).
             return Self::proxy_error_to_response(err);
         }
         Self::log_s3_forward_error(uri, method, err);
@@ -8254,6 +7945,46 @@ impl HttpProxy {
         Ok(response_builder.body(body).unwrap())
     }
 
+    /// [`Self::convert_s3_response_to_http`] for a response whose buffered body a caller's
+    /// in-flight `reservation` covers. A buffered body carries the reservation until hyper has
+    /// sent it, as [`crate::permit_body::ChunkedBytes`]: a single-frame body would be dropped,
+    /// and the reservation released, at hyper's first poll. Any other body drops it here.
+    fn convert_s3_response_to_http_reserved(
+        s3_response: crate::s3_client::S3Response,
+        permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+        reservation: crate::inflight_ledger::Reservation,
+    ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
+        let crate::s3_client::S3Response {
+            status,
+            headers,
+            body,
+            request_duration,
+        } = s3_response;
+        let Some(S3ResponseBody::Buffered(bytes)) = body else {
+            drop(reservation);
+            return Self::convert_s3_response_to_http(
+                crate::s3_client::S3Response {
+                    status,
+                    headers,
+                    body,
+                    request_duration,
+                },
+                permit,
+            );
+        };
+        let mut response_builder = Response::builder().status(status);
+        for (key, value) in headers {
+            response_builder = response_builder.header(&key, &value);
+        }
+        let body = crate::permit_body::PermitBody::new(
+            crate::permit_body::ChunkedBytes::new(bytes).map_err(|never| match never {}),
+            permit,
+        )
+        .with_reservation(reservation)
+        .boxed();
+        Ok(response_builder.body(body).unwrap())
+    }
+
     /// Convert S3Response to HTTP Response with streaming and caching support
     ///
     /// This wraps streaming bodies with TeeStream to enable simultaneous streaming
@@ -8263,7 +7994,6 @@ impl HttpProxy {
     /// background cache-write task commits (`.tmp` renamed to `.bin` and metadata
     /// journaled). This prevents a subsequent request from seeing a miss during the
     /// commit gap and redundantly fetching from S3.
-    #[allow(clippy::too_many_arguments)]
     async fn convert_s3_response_to_http_with_caching(
         s3_response: crate::s3_client::S3Response,
         cache_key: String,
@@ -8336,11 +8066,12 @@ impl HttpProxy {
                 // Move coordination guard into the spawned cache-write task so the
                 // flight key remains registered until the cache entry is committed.
                 let spawn_guard = coordination_guard;
-                // Share the permit into the Commit_Phase task too (Requirement TCA
-                // 2.1-2.6): held in the same scope as `spawn_guard`, released
-                // naturally at every return path once the cache write finishes (or
-                // fails), same lifecycle discipline as the FetchGuard above.
-                let spawn_permit = permit.clone();
+                // A slot in the GET-miss commit backlog, taken without waiting, in place of a
+                // share of the request-concurrency permit: the response body alone holds that,
+                // so a finished request holds no permit while its commit waits on the cache
+                // volume. With every slot held, the response is served whole and its bytes are
+                // not cached.
+                let commit_slot = crate::disk_cache::try_take_get_miss_commit_slot();
 
                 // Spawn background task to incrementally write cache data as chunks arrive
                 let cache_key_clone = cache_key.clone();
@@ -8349,7 +8080,17 @@ impl HttpProxy {
                 let s3_client_clone = s3_client.clone();
                 let disk_cache = Arc::clone(range_handler.get_disk_cache_manager());
                 tokio::spawn(async move {
-                    let _spawn_permit = spawn_permit;
+                    // Held for the task's lifetime: the cache write and the commit.
+                    let Some(_commit_slot) = commit_slot else {
+                        crate::disk_cache::note_get_miss_commit_backlog_full(&cache_key_clone);
+                        // The tee stops copying to a closed channel and keeps streaming to the
+                        // client.
+                        drop(cache_rx);
+                        if let Some(guard) = spawn_guard {
+                            guard.complete_error("GET-miss commit backlog full".to_string());
+                        }
+                        return;
+                    };
 
                     // The request-path eviction preflight was removed under D2
                     // (cache-eviction-at-scale design-review-2026-08-30): background
@@ -8561,8 +8302,6 @@ impl HttpProxy {
     /// headers (`If-Range` / `If-Match` / `If-None-Match`) are widened on the
     /// same terms — the response handler branches on status rather than
     /// assuming a sliceable Page (Requirement 2.6).
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     async fn try_widened_range_request(
         cache_key: &str,
         range_header: &str,
@@ -8693,8 +8432,7 @@ impl HttpProxy {
         // own revalidation: the caller's un-widened path already has a
         // conditional-request / revalidation flow (Mode B or the mainline
         // conditional GET), and this spec does not duplicate that logic here
-        // — see Requirement 1's comment in `fill_page`'s RAM lookup for why a
-        // second, page-local revalidation flow is explicitly out of scope.
+        // — a second, page-local revalidation flow is explicitly out of scope.
         // A zero `get_ttl` never widens. The live-TTL check below runs only when a
         // `.meta` exists, so without this a page held only in this instance's journal (a
         // fill the consolidator has not folded yet) could be served under `"0s"`. The
@@ -8708,21 +8446,17 @@ impl HttpProxy {
             return None;
         }
 
-        // `live_ttl_checked` tells `fill_page`'s RAM arm whether this check judged a `.meta`.
-        let (live_ttl_expired, live_ttl_checked) = {
+        let live_ttl_expired = {
             let disk_cache = range_handler.get_disk_cache_manager();
             let guard = disk_cache.read().await;
             match guard.get_metadata(cache_key).await {
-                Ok(Some(_)) => (
-                    matches!(
-                        guard
-                            .check_object_expiration(cache_key, resolved.get_ttl)
-                            .await,
-                        Ok(crate::cache_types::ObjectExpirationResult::Expired { .. })
-                    ),
-                    true,
+                Ok(Some(_)) => matches!(
+                    guard
+                        .check_object_expiration(cache_key, resolved.get_ttl)
+                        .await,
+                    Ok(crate::cache_types::ObjectExpirationResult::Expired { .. })
                 ),
-                _ => (false, false),
+                _ => false,
             }
         };
         if live_ttl_expired {
@@ -8732,6 +8466,44 @@ impl HttpProxy {
             );
             return None;
         }
+
+        // Admission_Check before anything is loaded or fetched: a widened read buffers at most
+        // its largest Page (`page_size` for a size-unknown suffix, whose length S3 has not told
+        // us), and holds it until the slice is sent, so that much is reserved here. Widening is
+        // the proxy's choice, not the client's: when the in-flight ceiling refuses the
+        // reservation, nothing is held and `None` sends the request on through the caller's
+        // un-widened range path, as the client sent it, where that path takes its own
+        // reservations.
+        let widened_bytes = match &target {
+            Target::SizeUnknownSuffix { .. } => page_size,
+            Target::Pages(pages, _) => pages
+                .iter()
+                .map(|&(page_start, page_end)| page_end - page_start + 1)
+                .max()
+                .unwrap_or(0),
+        };
+        let ledger = s3_client.get_inflight_ledger();
+        // A refused `try_reserve` counts a shed in `inflight_memory.rejected_total` and logs
+        // one, and this request is not shed, so a reservation that cannot fit at this instant
+        // is not attempted. A reservation taken concurrently can still make `try_reserve` refuse
+        // after the check; that read falls back the same way and is counted there too.
+        let cannot_fit = !ledger.is_disabled()
+            && ledger.reserved_bytes().saturating_add(widened_bytes) > ledger.ceiling_bytes();
+        let widened_reservation = if cannot_fit {
+            None
+        } else {
+            ledger.try_reserve(widened_bytes)
+        };
+        let Some(widened_reservation) = widened_reservation else {
+            PAGE_WIDENING_SERVED_UNWIDENED.fetch_add(1, Ordering::Relaxed);
+            debug!(
+                "[page-widening] in-flight ceiling refused the widened reservation, serving unwidened: cache_key={}, widened_bytes={}, ceiling_bytes={}",
+                cache_key,
+                widened_bytes,
+                ledger.ceiling_bytes()
+            );
+            return None;
+        };
 
         match target {
             Target::SizeUnknownSuffix { n } => {
@@ -8759,6 +8531,7 @@ impl HttpProxy {
                         metrics_manager,
                         proxy_referer,
                         permit,
+                        widened_reservation,
                     )
                     .await,
                 )
@@ -8797,7 +8570,7 @@ impl HttpProxy {
                         metrics_manager,
                         proxy_referer,
                         permit,
-                        live_ttl_checked,
+                        widened_reservation,
                     )
                     .await,
                 )
@@ -8810,7 +8583,6 @@ impl HttpProxy {
     /// slice the client's originally requested last-`n`-bytes from the response.
     /// Non-`206` outcomes (conditional mismatch, full 200) are passed through
     /// unchanged per Requirement 2.6.
-    #[allow(clippy::too_many_arguments)]
     async fn fetch_widened_suffix_size_unknown(
         cache_key: &str,
         n: u64,
@@ -8824,6 +8596,7 @@ impl HttpProxy {
         metrics_manager: &Option<Arc<tokio::sync::RwLock<crate::metrics::MetricsManager>>>,
         proxy_referer: &Option<String>,
         permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+        widened_reservation: crate::inflight_ledger::Reservation,
     ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
         let mut headers = client_headers.clone();
         headers.retain(|k, _| k.to_lowercase() != "range");
@@ -8839,10 +8612,17 @@ impl HttpProxy {
             .get_cache_manager()
             .capture_fill_witness(cache_key)
             .await;
+        // S3's answer to `bytes=-P` is at most `page_size` bytes, and the slice served shares
+        // that buffer. `widened_reservation`, `page_size` taken by `try_widened_range_request`
+        // before this was called, covers it and rides on the response body until it is sent. A
+        // fallback fetch of the client's own suffix (`n` < `page_size`) is covered by the same
+        // reservation. The store's share of the buffer, past the response, is under its backlog
+        // slot instead.
         let mut context =
             build_s3_request_context(Method::GET, uri.clone(), headers, None, host.to_string());
         context.allow_streaming = false; // We need to buffer to slice + learn the size.
 
+        context.body_reserved_by_caller = Some(widened_reservation.held_bytes()); // Covers the body.
         let s3_response = match s3_client.forward_request(context).await {
             Ok(r) => r,
             Err(e) => {
@@ -8864,6 +8644,7 @@ impl HttpProxy {
                     uri,
                     proxy_referer,
                     permit,
+                    widened_reservation,
                 )
                 .await;
             }
@@ -8883,15 +8664,14 @@ impl HttpProxy {
             proxy_referer,
             permit,
             fill_witness,
+            widened_reservation,
         )
         .await
     }
-
     /// Retry with the client's original (un-widened) suffix range on widened-fetch
     /// failure (Requirement 5.1, 5.2). Serves the response but does not attempt to
     /// re-enter the widening/caching path — a single retry is enough to guarantee
     /// widening never causes a request to fail that would otherwise have succeeded.
-    #[allow(clippy::too_many_arguments)]
     async fn fallback_original_suffix_range(
         cache_key: &str,
         n: u64,
@@ -8901,6 +8681,7 @@ impl HttpProxy {
         uri: &hyper::Uri,
         proxy_referer: &Option<String>,
         permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+        widened_reservation: crate::inflight_ledger::Reservation,
     ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
         let mut headers = client_headers.clone();
         headers.retain(|k, _| k.to_lowercase() != "range");
@@ -8914,9 +8695,11 @@ impl HttpProxy {
         let mut context =
             build_s3_request_context(Method::GET, uri.clone(), headers, None, host.to_string());
         context.allow_streaming = false;
-
+        context.body_reserved_by_caller = Some(widened_reservation.held_bytes()); // Covers the body.
         match s3_client.forward_request(context).await {
-            Ok(s3_response) => Self::convert_s3_response_to_http(s3_response, permit),
+            Ok(s3_response) => {
+                Self::convert_s3_response_to_http_reserved(s3_response, permit, widened_reservation)
+            }
             Err(e) => {
                 warn!(
                     "[page-widening] fallback original suffix range also failed: cache_key={}, error={}",
@@ -8935,7 +8718,6 @@ impl HttpProxy {
     /// Handle the S3 response for a size-unknown widened suffix fetch: branch on
     /// status (Requirement 2.6), cache the returned page-ish range on `206`, and
     /// slice the client's originally requested last-`n` bytes.
-    #[allow(clippy::too_many_arguments)]
     async fn handle_widened_suffix_response(
         s3_response: crate::s3_client::S3Response,
         cache_key: &str,
@@ -8950,9 +8732,9 @@ impl HttpProxy {
         proxy_referer: &Option<String>,
         permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
         fill_witness: crate::cache::FillWitness,
+        widened_reservation: crate::inflight_ledger::Reservation,
     ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
         let status = s3_response.status;
-
         // Non-206 outcomes are passed through unchanged (Requirement 2.6): a
         // 304/412 conditional mismatch, or a 200-full response (e.g. object
         // smaller than the requested suffix, or a stale If-Range). We do not
@@ -8964,9 +8746,17 @@ impl HttpProxy {
                 // full-object GET would and return it as-is — this already
                 // contains at least the client's requested suffix (S3 returns
                 // the whole object which is >= the requested tail).
-                return Self::convert_s3_response_to_http(s3_response, permit);
+                return Self::convert_s3_response_to_http_reserved(
+                    s3_response,
+                    permit,
+                    widened_reservation,
+                );
             }
-            return Self::convert_s3_response_to_http(s3_response, permit);
+            return Self::convert_s3_response_to_http_reserved(
+                s3_response,
+                permit,
+                widened_reservation,
+            );
         }
 
         // 206: extract the returned range bounds from Content-Range so we can
@@ -8986,7 +8776,11 @@ impl HttpProxy {
                 "[page-widening] widened suffix response missing/unparseable Content-Range: cache_key={}",
                 cache_key
             );
-            return Self::convert_s3_response_to_http(s3_response, permit);
+            return Self::convert_s3_response_to_http_reserved(
+                s3_response,
+                permit,
+                widened_reservation,
+            );
         };
 
         let body_bytes = match s3_response.body {
@@ -9014,28 +8808,36 @@ impl HttpProxy {
             s3_client.extract_object_metadata_from_response(&s3_response.headers);
         object_metadata.upload_state = crate::cache_types::UploadState::Complete;
         object_metadata.cumulative_size = returned_end - returned_start + 1;
+        // The response's head, from the same response as the bytes.
+        let response_head = object_metadata.clone();
         let compression_enabled = range_handler.get_cache_manager().effective_compression(
             resolved,
             cache_key,
             returned_end - returned_start + 1,
         );
-        {
+        // The store gets a `Bytes` share of the buffer the response is sliced from, not a
+        // copy.
+        // One slot of the GET-miss commit backlog, the pool the streamed fills use, taken without
+        // waiting before anything is copied or spawned and held until the store ends. None free: the
+        // store is skipped and counted (`note_buffered_fill_backlog_full`) and the response is served
+        // unchanged.
+        if let Some(commit_slot) = crate::disk_cache::try_take_get_miss_commit_slot() {
             let cache_key_owned = cache_key.to_string();
             let range_handler_clone = range_handler.clone();
-            let data_clone = body_bytes.to_vec();
+            let data = body_bytes.clone();
             let ttl = resolved.get_ttl;
             tokio::spawn(async move {
+                let _commit_slot = commit_slot;
                 if let Err(e) = DiskCacheManager::store_range_shared_witnessed(
                     range_handler_clone.get_disk_cache_manager(),
                     &cache_key_owned,
                     returned_start,
                     returned_end,
-                    &data_clone,
+                    data,
                     object_metadata,
                     ttl,
                     compression_enabled,
                     fill_witness,
-                    crate::disk_cache::SlotWait::WithinBudget,
                 )
                 .await
                 {
@@ -9045,6 +8847,8 @@ impl HttpProxy {
                     );
                 }
             });
+        } else {
+            crate::disk_cache::note_buffered_fill_backlog_full(cache_key);
         }
 
         // Slice the client's originally requested last-n bytes from the returned data.
@@ -9068,6 +8872,7 @@ impl HttpProxy {
                 uri,
                 proxy_referer,
                 permit,
+                widened_reservation,
             )
             .await;
         }
@@ -9090,6 +8895,7 @@ impl HttpProxy {
                 uri,
                 proxy_referer,
                 permit,
+                widened_reservation,
             )
             .await;
         }
@@ -9102,27 +8908,25 @@ impl HttpProxy {
             .header("content-length", sliced.len().to_string())
             .header("content-range", content_range_value)
             .header("accept-ranges", "bytes");
-        if let Some(etag) = s3_response
-            .headers
-            .get("etag")
-            .or_else(|| s3_response.headers.get("ETag"))
-        {
-            response_builder = response_builder.header("etag", etag);
-        }
-        if let Some(lm) = s3_response
-            .headers
-            .get("last-modified")
-            .or_else(|| s3_response.headers.get("Last-Modified"))
-        {
-            response_builder = response_builder.header("last-modified", lm);
-        }
+        response_builder = Self::add_cached_s3_headers(
+            response_builder,
+            &response_head,
+            &RangeSpec {
+                start: requested_start,
+                end: requested_end,
+            },
+            total_size,
+        );
 
+        // The reservation rides on the body until hyper has sent it: `ChunkedBytes`, because a
+        // single-frame body is dropped, with what it carries, at hyper's first poll.
         Ok(response_builder
             .body(
                 crate::permit_body::PermitBody::new(
-                    Full::new(sliced).map_err(|never| match never {}),
+                    crate::permit_body::ChunkedBytes::new(sliced).map_err(|never| match never {}),
                     permit,
                 )
+                .with_reservation(widened_reservation)
                 .boxed(),
             )
             .unwrap())
@@ -9141,7 +8945,6 @@ impl HttpProxy {
     /// archived `page-aligned-range-cache` R3.5, which required concurrent
     /// per-Page fetches: the cost is that a cold straddling read pays two
     /// upstream round trips serially.
-    #[allow(clippy::too_many_arguments)]
     async fn serve_widened_pages(
         cache_key: &str,
         original_range: &RangeSpec,
@@ -9159,8 +8962,13 @@ impl HttpProxy {
         metrics_manager: &Option<Arc<tokio::sync::RwLock<crate::metrics::MetricsManager>>>,
         proxy_referer: &Option<String>,
         permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
-        live_ttl_checked: bool,
+        page_reservation: crate::inflight_ledger::Reservation,
     ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
+        // Each Page is filled into one buffer, one at a time, and the client's slice (shorter
+        // than a Page) is copied out of them. `page_reservation`, the largest Page's length taken
+        // by `try_widened_range_request` before this was called, covers them and rides on the
+        // response body until it is sent, and a fallback fetch of the client's own range is
+        // covered by it. The Page stores' shares are under their own commits, not this.
         // Fill each overlapping Page one at a time (see the loop below). Each
         // fill resolves to the Page's full byte buffer, built from cached +
         // freshly fetched data —
@@ -9188,7 +8996,7 @@ impl HttpProxy {
         // is below `page_size` by construction (a range at or above `page_size`
         // is never widened). Filling them concurrently and concatenating held
         // every Page twice over (spec buffered-serve-memory-bound, R1.3).
-        let slice_len = (original_range.end - original_range.start + 1) as usize;
+        let slice_len = original_range.slice_length();
         let mut sliced: Vec<u8> = Vec::with_capacity(slice_len);
         let mut short_page = false;
         // The version this response is assembled under. Every Page's bytes must be
@@ -9211,12 +9019,10 @@ impl HttpProxy {
         let mut fetched_page = false;
         // The object length the Pages were found or fetched under, 0 until one names it.
         let mut pages_object_size: u64 = 0;
-        for (page_index, &(page_start, page_end)) in pages.iter().enumerate() {
-            // Only the LAST Page's RAM promotion may run detached: nothing is
-            // loaded after it. An earlier Page's promotion is awaited inside
-            // `fill_page`, so its task never holds that Page (and its
-            // compressed frame) while the next Page loads (R1.3).
-            let detach_promotion = page_index + 1 == pages.len();
+        // The head each served Page came with (see [`PageFill::head`]), in Page order.
+        let mut page_heads: smallvec::SmallVec<[crate::cache_types::ObjectMetadata; 2]> =
+            smallvec::SmallVec::new();
+        for &(page_start, page_end) in pages.iter() {
             let mut page_from_cache = false;
             let result = Self::fill_page(
                 cache_key,
@@ -9236,17 +9042,22 @@ impl HttpProxy {
                 wait_timeout,
                 hedge_budget.as_ref(),
                 max_inflight_fraction,
-                detach_promotion,
                 response_etag.as_deref(),
-                live_ttl_checked,
+                page_reservation.held_bytes(),
                 &mut page_from_cache,
             )
             .await;
             match result {
-                Ok((page, page_etag, page_object_size)) => {
+                Ok(PageFill {
+                    data: page,
+                    etag: page_etag,
+                    object_size: page_object_size,
+                    head: page_head,
+                }) => {
                     if pages_object_size == 0 {
                         pages_object_size = page_object_size;
                     }
+                    page_heads.extend(page_head);
                     unlabelled_page |= page_etag.is_empty();
                     fetched_page |= !page_from_cache;
                     if pages.len() > 1 && unlabelled_page && fetched_page {
@@ -9266,6 +9077,7 @@ impl HttpProxy {
                             uri,
                             proxy_referer,
                             permit,
+                            page_reservation,
                         )
                         .await;
                     }
@@ -9326,6 +9138,7 @@ impl HttpProxy {
                         uri,
                         proxy_referer,
                         permit,
+                        page_reservation,
                     )
                     .await;
                 }
@@ -9345,6 +9158,7 @@ impl HttpProxy {
                 metrics_manager,
                 proxy_referer,
                 permit,
+                page_reservation,
             )
             .await;
         }
@@ -9366,16 +9180,38 @@ impl HttpProxy {
                 uri,
                 proxy_referer,
                 permit,
+                page_reservation,
             )
             .await;
         }
 
-        // Resolve headers (ETag / Last-Modified / total size) from the now
-        // (asynchronously) cached metadata, falling back to whatever the
-        // fetch populated in cache_manager's in-memory metadata cache. If not
-        // yet visible, fall back to a minimal header set — the client still
-        // gets exactly the requested bytes.
-        let cached_metadata = Self::resolve_cached_metadata(None, cache_manager, cache_key).await;
+        // The head the Pages' bytes came with: the first Page's that names the version the
+        // response is assembled under (every Page is that version), else the first Page's.
+        let carried_head = match response_etag.as_deref() {
+            Some(bytes_etag) => page_heads.into_iter().find(|head| {
+                crate::revalidation::etags_equal_ignoring_quotes(&head.etag, bytes_etag)
+            }),
+            None => page_heads.into_iter().next(),
+        };
+        // The response head. A fill writes only a journal line, so until the consolidator folds
+        // it no `.meta` exists and the `.meta` cannot supply the head; the carried head can, and
+        // it names the bytes' version, as the folded `.meta` will. So with a carried head the
+        // `.meta` is read once: it is the head when it names a version (and the check below
+        // sends a version other than the bytes' to S3), and otherwise the carried head is. With
+        // none, the `.meta` is retried while a write may still be in flight, as every other
+        // range serve does.
+        let cached_metadata = match carried_head {
+            Some(carried) => {
+                let document = cache_manager
+                    .get_metadata_from_disk(cache_key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|document| document.object_metadata);
+                Self::widened_response_head(document, carried, response_etag.as_deref())
+            }
+            None => Self::resolve_cached_metadata(None, cache_manager, cache_key).await,
+        };
         // The headers are read from the `.meta`, independently of the bytes, so they
         // must name the version the bytes came from. A Page fetched from S3 after an
         // overwrite, under a `.meta` that still names the old version, would be served
@@ -9404,6 +9240,30 @@ impl HttpProxy {
                     metrics_manager,
                     proxy_referer,
                     permit,
+                    page_reservation,
+                )
+                .await;
+            }
+            // Bytes of a known version are never served under a head that names none: a client
+            // that pins later reads with this response's ETag would send them unpinned.
+            if cached_metadata.etag.is_empty() {
+                warn!(
+                    "[page-widening] no head names the bytes' version ({}); serving the original range from S3: cache_key={}",
+                    bytes_etag, cache_key
+                );
+                if let Some(ref mm) = metrics_manager {
+                    mm.read().await.record_page_fallback().await;
+                }
+                return Self::fallback_original_absolute_range(
+                    cache_key,
+                    original_range,
+                    client_headers,
+                    s3_client,
+                    host,
+                    uri,
+                    proxy_referer,
+                    permit,
+                    page_reservation,
                 )
                 .await;
             }
@@ -9432,6 +9292,7 @@ impl HttpProxy {
                 uri,
                 proxy_referer,
                 permit,
+                page_reservation,
             )
             .await;
         };
@@ -9449,22 +9310,41 @@ impl HttpProxy {
             total_object_size,
         );
 
+        // `ChunkedBytes`, not `Full`: the reservation rides on the body until hyper has sent it.
         Ok(response_builder
             .body(
                 crate::permit_body::PermitBody::new(
-                    Full::new(Bytes::from(sliced)).map_err(|never| match never {}),
+                    crate::permit_body::ChunkedBytes::new(Bytes::from(sliced))
+                        .map_err(|never| match never {}),
                     permit,
                 )
+                .with_reservation(page_reservation)
                 .boxed(),
             )
             .unwrap())
+    }
+
+    /// The head a widened response is built from, given the `.meta`'s head (`document`), the
+    /// head that came with the Pages' bytes (`carried`) and the bytes' version (`bytes_etag`).
+    /// The `.meta`'s when the bytes have a version and the `.meta` names one, whichever it is:
+    /// the caller sends a version other than the bytes' to S3. Otherwise the carried head,
+    /// which describes the version the bytes are, where a `.meta` that names no version, or
+    /// names one beside bytes that name none, may describe another.
+    fn widened_response_head(
+        document: Option<crate::cache_types::ObjectMetadata>,
+        carried: crate::cache_types::ObjectMetadata,
+        bytes_etag: Option<&str>,
+    ) -> crate::cache_types::ObjectMetadata {
+        match document {
+            Some(document) if bytes_etag.is_some() && !document.etag.is_empty() => document,
+            _ => carried,
+        }
     }
 
     /// A widened read found the cached version gone (S3 refused the `If-Match` pin, or
     /// one response's Pages or headers named two versions): invalidate the key and
     /// serve the client's original range from S3, so the body, ETag and length all
     /// come from one version.
-    #[allow(clippy::too_many_arguments)]
     async fn widened_version_change_fallback(
         cache_key: &str,
         original_range: &RangeSpec,
@@ -9477,6 +9357,7 @@ impl HttpProxy {
         metrics_manager: &Option<Arc<tokio::sync::RwLock<crate::metrics::MetricsManager>>>,
         proxy_referer: &Option<String>,
         permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+        page_reservation: crate::inflight_ledger::Reservation,
     ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
         Self::invalidate_after_recovery_version_change(cache_key, cache_manager, range_handler)
             .await;
@@ -9492,6 +9373,7 @@ impl HttpProxy {
             uri,
             proxy_referer,
             permit,
+            page_reservation,
         )
         .await
     }
@@ -9508,33 +9390,31 @@ impl HttpProxy {
             .to_string()
     }
 
-    /// [`Self::load_page_from_cache`], returning the ETag of the loaded bytes and the
-    /// object length the overlap was found under (0 when unknown) too.
-    #[allow(clippy::too_many_arguments)]
+    /// [`Self::load_page_from_cache`], returning the ETag of the loaded bytes, the object
+    /// length the overlap was found under (0 when unknown) and the head it was found with.
     async fn load_page_with_etag(
         cache_key: &str,
         page_range: &RangeSpec,
         overlap: &crate::range_handler::RangeOverlap,
         object_size: u64,
+        head: Option<crate::cache_types::ObjectMetadata>,
         range_handler: &Arc<RangeHandler>,
         cache_manager: &Arc<CacheManager>,
-        resolved: &crate::bucket_settings::ResolvedSettings,
-        metrics_manager: &Option<Arc<tokio::sync::RwLock<crate::metrics::MetricsManager>>>,
-        detach_promotion: bool,
-    ) -> Result<(Bytes, String, u64)> {
+    ) -> Result<PageFill> {
         let data = Self::load_page_from_cache(
             cache_key,
             page_range,
             overlap,
-            object_size,
             range_handler,
             cache_manager,
-            resolved,
-            metrics_manager,
-            detach_promotion,
         )
         .await?;
-        Ok((data, Self::overlap_etag(overlap), object_size))
+        Ok(PageFill {
+            data,
+            etag: Self::overlap_etag(overlap),
+            object_size,
+            head,
+        })
     }
 
     /// The client's headers for a fetch whose bytes are combined with cached
@@ -9582,7 +9462,7 @@ impl HttpProxy {
     }
     /// S3 answered `404` for a key this cache holds, on a path that returns that answer: remove
     /// the entry and stamp the key's write-order marker
-    /// ([`CacheManager::invalidate_after_origin_change`]), and drop its RAM ranges. A `404`
+    /// ([`CacheManager::invalidate_after_origin_change`]). A `404`
     /// answers every caller alike: S3 answers `403`, not `404`, to a caller it does not
     /// authorise.
     async fn remove_after_origin_not_found(
@@ -9599,13 +9479,7 @@ impl HttpProxy {
                 site, cache_key, e
             );
         }
-        if let Err(e) = cache_manager.invalidate_ram_ranges(cache_key).await {
-            warn!(
-                "{}: failed to invalidate the RAM ranges of an entry S3 answered 404 for: \
-                 cache_key={}, error={}",
-                site, cache_key, e
-            );
-        }
+        cache_manager.invalidate_fill_visibility(cache_key);
     }
     /// Invalidate `cache_key`'s cached entry when `response_headers` name an ETag other
     /// than `cached_etag`: S3 has shown the entry is superseded, so the removal stamps the key's
@@ -9635,12 +9509,7 @@ impl HttpProxy {
                 cache_key, e
             );
         }
-        if let Err(e) = cache_manager.invalidate_ram_ranges(cache_key).await {
-            warn!(
-                "Coalescing waiter (validated): failed to invalidate superseded RAM ranges: cache_key={}, error={}",
-                cache_key, e
-            );
-        }
+        cache_manager.invalidate_fill_visibility(cache_key);
     }
 
     /// `headers` without the preconditions the proxy injected (each marked by its
@@ -9723,6 +9592,26 @@ impl HttpProxy {
             || Self::fetched_from_another_version(first, fetched)
     }
 
+    /// The object length the merge's hole responses state in their `Content-Range`: the
+    /// holes are fetched pinned to the cached segments' version and checked against it by
+    /// [`Self::merge_spans_two_versions`], so it is that version's length. `None` when no
+    /// response states one, two state different lengths, or the length ends before
+    /// `range_spec` does.
+    fn merge_total_from_gap_responses(
+        fetched: &[(RangeSpec, Bytes, HashMap<String, String>)],
+        range_spec: &RangeSpec,
+    ) -> Option<u64> {
+        let mut totals = fetched.iter().filter_map(|(_, _, response_headers)| {
+            response_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-range"))
+                .and_then(|(_, v)| parse_content_range(v))
+                .map(|(_, _, total)| total)
+        });
+        let first = totals.next()?;
+        (totals.all(|total| total == first) && first > range_spec.end).then_some(first)
+    }
+
     /// Whether any fetched segment carries an ETag other than the cached one. A
     /// segment with no ETag, or an empty cached ETag, is not evidence of a change.
     fn fetched_from_another_version(
@@ -9745,8 +9634,9 @@ impl HttpProxy {
     /// Fill a single Page: serve from cache if fully cached, coalesce with an
     /// in-flight fetch for the same Page if one is running, otherwise fetch the
     /// Page's missing bytes from S3 and cache them (Requirement 3.4, 6.1).
-    /// Returns the Page's full byte buffer (`page_end - page_start + 1` bytes) and
-    /// the ETag of the version those bytes are (empty when unknown). `pin_etag` is
+    /// Returns the Page's full byte buffer (`page_end - page_start + 1` bytes), the ETag
+    /// of the version those bytes are (empty when unknown), and the head they came with
+    /// (see [`PageFill`]). `pin_etag` is
     /// the version the caller's response is assembled under, if known; an S3 fetch
     /// for this Page is pinned to it when the Page holds no cached extent of its own.
     ///
@@ -9755,7 +9645,6 @@ impl HttpProxy {
     /// page-fill failure so the caller falls back to the client's original
     /// range rather than attempting to cache/slice a non-sliceable response
     /// (Requirement 2.6).
-    #[allow(clippy::too_many_arguments)]
     async fn fill_page(
         cache_key: &str,
         page_start: u64,
@@ -9774,11 +9663,10 @@ impl HttpProxy {
         wait_timeout: std::time::Duration,
         hedge_budget: Option<&Arc<AtomicUsize>>,
         max_inflight_fraction: f64,
-        detach_promotion: bool,
         pin_etag: Option<&str>,
-        live_ttl_checked: bool,
+        caller_reserved: u64,
         served_from_cache: &mut bool,
-    ) -> Result<(Bytes, String, u64)> {
+    ) -> Result<PageFill> {
         *served_from_cache = false;
         let page_range = RangeSpec {
             start: page_start,
@@ -9787,8 +9675,8 @@ impl HttpProxy {
 
         // The origin verdict for this request's bucket, COMPUTED here because this function
         // holds `host` — the rule throughout this change is *compute where the host is in
-        // scope, thread where it is not*. It gates the RAM page arm below and is passed to
-        // every `find_page_overlap` call, which has no host of its own.
+        // scope, thread where it is not*. It is passed to every `find_page_overlap` call,
+        // which has no host of its own.
         //
         // A mismatch cannot reach here in production: `handle_get_head_request`'s guard sits
         // above the whole range pipeline. This is the belt-and-braces layer, and it agrees
@@ -9803,8 +9691,8 @@ impl HttpProxy {
         // the cache holds no record of what an `If-Range`/`If-Match` outcome
         // would be, so a cache-hit fast path here would silently skip
         // precondition evaluation whenever the Page happens to already be
-        // warm. Both fast paths below (RAM hit and fully-cached disk hit)
-        // are therefore gated on the ABSENCE of a range-conditional header;
+        // warm. The fully-cached fast path below is therefore gated on the
+        // ABSENCE of a range-conditional header;
         // when one is present we fall through to the S3-fetch/coordination
         // path unconditionally, which already forwards these headers as-is
         // (see `fetch_and_cache_page_missing_ranges`) and branches on the
@@ -9812,149 +9700,16 @@ impl HttpProxy {
         // through by the caller).
         let has_range_conditional = Self::has_range_conditional_headers(client_headers);
 
-        // RAM lookup (Requirement 7.1, 7.2): the Page is the RAM cache unit
-        // when widening is enabled. Look up the containing Page — keyed by
-        // its page bounds, not the client's sub-range — before consulting
-        // disk. A sub-page hit is served from the whole cached Page (and,
-        // via `ShardedRamCache::get`'s existing access tracking, counts as a
-        // Page access — Requirement 7.4 — with no additional code here).
-        //
-        // Requirement 1 (page-widening-freshness): this lookup previously
-        // consulted the RAM tier unconditionally, before any freshness or
-        // version check — a page promoted under a generous `get_ttl` kept
-        // being served after `get_ttl` was tightened, and a RAM hit was
-        // never version-checked at all (invariant 1's "known live
-        // violation"). Two changes close that:
-        // - Gate on `resolved.ram_cache_eligible`, the same per-key flag
-        //   that already governs RAM *promotion* elsewhere and that
-        //   `bucket_settings.rs` sets `false` for `get_ttl: 0` (criterion 2).
-        // - When `current_etag` is known (a prior HEAD/GET already
-        //   established the object's current version), compare it against
-        //   the RAM entry's own etag before trusting it (criterion 1, 3) —
-        //   the same comparison `load_range_data_with_cache` now performs
-        //   for the non-widened path (ram-tier-effectiveness Requirement 4).
-        //   On mismatch, invalidate the key's RAM ranges and fall through to
-        //   the disk/fetch path below rather than serving the stale Page.
-        //   When `current_etag` is `None` (unknown to the caller — the
-        //   common case on a cold widened request, since nothing upstream
-        //   of `fill_page` performs a HEAD), the RAM entry is trusted for
-        //   at most `ram_cache_verification_interval`: `ram_verify` below
-        //   re-checks it against the shared `.meta` once the interval has
-        // passed, so within the interval no Shared_Storage read is
-        //   added on the hot path (criterion 4). The metadata-backed branch
-        //   of `find_page_overlap` still performs its own ETag comparison
-        //   via `find_cached_ranges` for any request this fast path does not
-        //   serve.
-        // `ram_cache_eligible` is KEPT alongside the `get_ttl` argument, not replaced
-        // by it. `bucket_settings.rs` sets the flag false for `get_ttl: 0` keys, so
-        // the two overlap — but a rule may set `ram_cache_eligible: false` with a
-        // perfectly generous `get_ttl`, and that operator opt-out must still be
-        // honoured. The argument closes the zero-TTL half at compile time
-        // (`get-ttl-zero-enforcement` R4.2); the flag remains this call site's own
-        // responsibility.
-        // `origin.permits_cache()` is a THIRD conjunct here, not a substitute for either of
-        // the two above. The RAM page lookup is a cache read reached before
-        // `find_page_overlap`, so an origin guard placed only at that function would be
-        // bypassed by a RAM page hit — this is the arm that has to carry it. Computed
-        // locally because this function holds `host`; see `find_page_overlap` for why that
-        // one takes it as an argument instead.
-        // Spec: public-security-review-readiness R2.3, R2.7.
-        if !has_range_conditional && resolved.ram_cache_eligible && origin.permits_cache() {
-            if let Some(hit) = cache_manager.get_range_from_ram_cache_hit(
-                cache_key,
-                page_start,
-                page_end,
-                resolved.get_ttl,
-            ) {
-                // The comparison is quote-insensitive via the shared helper. An
-                // unknown current ETag (`None => true`) does not make the page trusted on
-                // its own: `ram_verify` below still bounds it by the verification interval.
-                let etag_matches = match current_etag {
-                    Some(etag) => crate::revalidation::etags_equal_ignoring_quotes(etag, &hit.etag),
-                    None => true,
-                };
-                // Bounded by `ram_cache_verification_interval`, the same bound a RAM
-                // range hit has: a page verified longer ago than the interval is checked
-                // against the shared `.meta`, and a `.meta` that is gone or names another
-                // ETag makes the page a miss (`ram_verify` invalidates the key's RAM ranges).
-                // So a page that survives an overwrite acknowledged by another proxy is
-                // served for at most that interval, including when `current_etag` is `None`.
-                let verified = etag_matches && {
-                    let cm = cache_manager.clone();
-                    cache_manager
-                        .ram_verify(cache_key, &hit, |key| async move {
-                            cm.get_metadata_etag_for_ram_verify(&key).await
-                        })
-                        .await
-                };
-                // Live `get_ttl`. `try_widened_range_request` judged it once for the request
-                // against the key's `.meta` when one existed (`live_ttl_checked`). With none, a
-                // RAM page was promoted from a journal-pending page and nothing has judged it,
-                // so it is judged here: the key's document against the resolved TTL, where a
-                // tracked fill of this instance is judged from the tracker and no `.meta` with
-                // no tracked fill reads as expired. An expired page falls through to the
-                // journal arm, which judges each extent from its own fetch time. A RAM page
-                // records when it was promoted, not when its bytes were fetched, so it cannot
-                // be its own anchor. Past the TTL is not a version mismatch, so the page stays.
-                let live_fresh = verified
-                    && (live_ttl_checked || {
-                        let disk_cache = range_handler.get_disk_cache_manager();
-                        let guard = disk_cache.read().await;
-                        // With a `.meta`, or a streamed fill of the key this instance holds,
-                        // no cycle has folded yet and the tracker still accepts, the expiration
-                        // check judges the document (the tracked fill's, when there is no
-                        // `.meta`). With neither, the page is not fresh and nothing is logged.
-                        // One call, so the tracker's lookup runs once.
-                        matches!(
-                            guard
-                                .check_object_expiration_when_documented(
-                                    cache_key,
-                                    resolved.get_ttl
-                                )
-                                .await,
-                            Ok(Some(ObjectExpirationResult::Fresh))
-                        )
-                    });
-                if verified && !live_fresh {
-                    debug!(
-                        "[page-widening] RAM page past get_ttl, falling through to disk: cache_key={}, page={}-{}",
-                        cache_key, page_start, page_end
-                    );
-                } else if verified {
-                    debug!(
-                        "[page-widening] RAM page hit: cache_key={}, page={}-{}",
-                        cache_key, page_start, page_end
-                    );
-                    if let Some(ref mm) = metrics_manager {
-                        mm.read().await.record_page_hit().await;
-                    }
-                    cache_manager.queue_ram_page_access(cache_key, page_start, page_end);
-                    *served_from_cache = true;
-                    return Ok((hit.data, hit.etag, hit.content_length));
-                } else {
-                    debug!(
-                        "[page-widening] RAM page etag mismatch (ram={}, current={:?}) — invalidating and falling through: cache_key={}, page={}-{}",
-                        hit.etag, current_etag, cache_key, page_start, page_end
-                    );
-                    if let Err(e) = cache_manager.invalidate_ram_ranges(cache_key).await {
-                        warn!(
-                            "[page-widening] failed to invalidate RAM ranges for {} after etag mismatch: {}",
-                            cache_key, e
-                        );
-                    }
-                }
-            }
-        }
-
         // Check what's already cached / missing for this Page. When a
         // range-conditional header is present, treat the whole Page as
-        // missing regardless of what is actually on disk/RAM — the fetch
+        // missing regardless of what is actually on disk — the fetch
         // path below re-sends the client's conditional header to S3 so the
         // precondition is evaluated fresh on every request (Requirement 2.6).
-        let (overlap, object_size) = if has_range_conditional {
+        let (overlap, object_size, head) = if has_range_conditional {
             (
                 crate::range_handler::RangeOverlap::all_missing(&page_range),
                 0,
+                None,
             )
         } else {
             Self::find_page_overlap(
@@ -9981,11 +9736,9 @@ impl HttpProxy {
                 &page_range,
                 &overlap,
                 object_size,
+                head,
                 range_handler,
                 cache_manager,
-                resolved,
-                metrics_manager,
-                detach_promotion,
             )
             .await;
         }
@@ -10013,10 +9766,16 @@ impl HttpProxy {
                         hedge_budget,
                         max_inflight_fraction,
                         pin_etag,
+                        caller_reserved,
                     )
                     .await
-                    .map(|(data, etag, total)| {
-                        (data, etag, if total > 0 { total } else { object_size })
+                    .map(|page| PageFill {
+                        object_size: if page.object_size > 0 {
+                            page.object_size
+                        } else {
+                            object_size
+                        },
+                        ..page
                     });
                     match &result {
                         Ok(_) => guard.complete_success(),
@@ -10032,7 +9791,7 @@ impl HttpProxy {
                         Ok(Ok(Ok(()))) => {
                             // Fetcher completed — load the now-committed Page
                             // from cache rather than re-fetching from S3.
-                            let (overlap, object_size) = Self::find_page_overlap(
+                            let (overlap, object_size, head) = Self::find_page_overlap(
                                 cache_key,
                                 &page_range,
                                 current_etag,
@@ -10047,11 +9806,9 @@ impl HttpProxy {
                                     &page_range,
                                     &overlap,
                                     object_size,
+                                    head,
                                     range_handler,
                                     cache_manager,
-                                    resolved,
-                                    metrics_manager,
-                                    detach_promotion,
                                 )
                                 .await;
                             }
@@ -10091,10 +9848,16 @@ impl HttpProxy {
                                 hedge_budget,
                                 max_inflight_fraction,
                                 pin_etag,
+                                caller_reserved,
                             )
                             .await
-                            .map(|(data, etag, total)| {
-                                (data, etag, if total > 0 { total } else { object_size })
+                            .map(|page| PageFill {
+                                object_size: if page.object_size > 0 {
+                                    page.object_size
+                                } else {
+                                    object_size
+                                },
+                                ..page
                             });
                         }
                     }
@@ -10113,8 +9876,8 @@ impl HttpProxy {
     /// `pin_etag` when the Page holds none, so the Page is one version. A refused
     /// pin, or a fetched ETag other than the pinned one, returns the
     /// [`crate::range_handler::MERGE_REFETCH_VERSION_CHANGED`] error before anything
-    /// is stored. Also returns the ETag of the Page's bytes (empty when unknown).
-    #[allow(clippy::too_many_arguments)]
+    /// is stored. Also returns the ETag of the Page's bytes (empty when unknown) and, as
+    /// the Page's head, the object metadata of the S3 response its fetched bytes arrived in.
     async fn fetch_and_cache_page_missing_ranges(
         cache_key: &str,
         page_range: &RangeSpec,
@@ -10134,7 +9897,8 @@ impl HttpProxy {
         hedge_budget: Option<&Arc<AtomicUsize>>,
         max_inflight_fraction: f64,
         pin_etag: Option<&str>,
-    ) -> Result<(Bytes, String, u64)> {
+        caller_reserved: u64,
+    ) -> Result<PageFill> {
         let mut headers = client_headers.clone();
         // Conditional headers (If-Range / If-Match / If-None-Match) are forwarded
         // as-is (Requirement 2.6). Strip only the client's Range — we set our
@@ -10195,6 +9959,7 @@ impl HttpProxy {
                     hedge_budget,
                     resolved.hedge_trigger_after,
                     max_inflight_fraction,
+                    caller_reserved,
                 )
                 .await
                 .map_err(|e| {
@@ -10244,9 +10009,26 @@ impl HttpProxy {
                     .map(|(_, _, total)| total)
             })
             .unwrap_or(0);
+        // The head of the S3 response the fetched bytes of `bytes_etag`'s version arrived in:
+        // the object metadata each range is stored with, so the journal `Add` and the `.meta`
+        // the fold writes from it carry the same.
+        let mut fetched_head: Option<crate::cache_types::ObjectMetadata> = None;
         for (range_spec, data, response_headers) in &fetched_ranges {
             let mut object_metadata =
                 s3_client.extract_object_metadata_from_response(response_headers);
+            if fetched_head.is_none()
+                && crate::revalidation::etags_equal_ignoring_quotes(
+                    &object_metadata.etag,
+                    &bytes_etag,
+                )
+            {
+                // The object's length only as S3's `Content-Range` names it: without one,
+                // `content_length` is this response's own length, not the object's.
+                fetched_head = Some(crate::cache_types::ObjectMetadata {
+                    content_length: fetched_total,
+                    ..object_metadata.clone()
+                });
+            }
             object_metadata.upload_state = crate::cache_types::UploadState::Complete;
             object_metadata.cumulative_size = range_spec.end - range_spec.start + 1;
             let compression_enabled = range_handler.get_cache_manager().effective_compression(
@@ -10264,12 +10046,11 @@ impl HttpProxy {
                 cache_key,
                 range_spec.start,
                 range_spec.end,
-                data,
+                data.clone(),
                 object_metadata,
                 resolved.get_ttl,
                 compression_enabled,
                 fill_witness.clone(),
-                crate::disk_cache::SlotWait::WithinBudget,
             )
             .await
             .map_err(|e| ProxyError::CacheError(format!("failed to store page range: {}", e)))?;
@@ -10281,7 +10062,7 @@ impl HttpProxy {
         let fetched_as_ranges: Vec<(RangeSpec, Bytes, HashMap<String, String>)> =
             fetched_ranges.into_iter().collect();
         let merge_result = range_handler
-            .merge_range_segments_without_promotion(
+            .merge_range_segments(
                 cache_key,
                 page_range,
                 &overlap.cached_ranges,
@@ -10290,16 +10071,12 @@ impl HttpProxy {
             .await
             .map_err(|e| ProxyError::CacheError(format!("page assembly failed: {}", e)))?;
 
-        // Deliberately NOT promoted to RAM here, and neither are the cached extents the
-        // assembly read: the merge above declines their disk-hit promotion. Everywhere else in the proxy,
-        // RAM is populated on a *disk hit* (the second read), not on the
-        // cold S3-fetch itself — this is what keeps a single one-off read from
-        // occupying RAM. Page mode preserves that: promotion happens only in
-        // `load_page_from_cache` (the disk-hit path). Promoting here would let
-        // a single small (e.g. 4 KiB footer) read pin a whole Page (up to
-        // 16 MiB default) in RAM on its very first access.
-
-        Ok((merge_result.data, bytes_etag, fetched_total))
+        Ok(PageFill {
+            data: merge_result.data,
+            etag: bytes_etag,
+            object_size: fetched_total,
+            head: fetched_head,
+        })
     }
 
     /// Look up a Page's cache overlap, falling back to the shared-storage
@@ -10316,7 +10093,7 @@ impl HttpProxy {
     /// see the Page as cached rather than re-fetching from S3 (Requirement 6.1
     /// — page hits with no S3 fetch).
     ///
-    /// **Requirement 7.6 (RAM-disk coherency / ETag mismatch invalidation)**:
+    /// **Requirement 7.6 (ETag mismatch invalidation)**:
     /// the metadata-backed path is `range_handler.find_cached_ranges`, which
     /// already performs the ETag comparison and calls
     /// `disk_cache.invalidate_all_ranges` on mismatch — traced directly above
@@ -10333,7 +10110,11 @@ impl HttpProxy {
         range_handler: &Arc<RangeHandler>,
         origin: crate::origin_identity::OriginVerdict,
         get_ttl: std::time::Duration,
-    ) -> Result<(crate::range_handler::RangeOverlap, u64)> {
+    ) -> Result<(
+        crate::range_handler::RangeOverlap,
+        u64,
+        Option<crate::cache_types::ObjectMetadata>,
+    )> {
         // The origin guard, as a REQUIRED argument rather than a caller convention — the
         // same reason `CacheManager::lookup_part` takes one. This function receives neither
         // the per-key resolved-settings struct nor the host, so it has no other channel
@@ -10341,7 +10122,7 @@ impl HttpProxy {
         // page-cache lookup without one would silently inherit another site's safety
         // condition.
         //
-        // Both the RAM and disk arms of page widening sit behind
+        // Page widening sits behind
         // `handle_get_head_request`'s guard today, so a mismatch cannot arrive here; the
         // argument is what keeps that true as the tree changes.
         //
@@ -10356,13 +10137,13 @@ impl HttpProxy {
             return Ok((
                 crate::range_handler::RangeOverlap::all_missing(page_range),
                 0,
+                None,
             ));
         }
         // FreshServe. The `.meta` arm is bounded by stored expiry, which the fold
         // stamps from the fetch of the bytes the `.meta` lists. The journal arm below
-        // applies the live `get_ttl` to each pending extent from its own fetch time, and
-        // `fill_page`'s RAM arm, reached before this function, applies it to the key's
-        // document. Do not "improve" this to RevalidationCandidate: there is no gate here
+        // applies the live `get_ttl` to each pending extent from its own fetch time. Do not
+        // "improve" this to RevalidationCandidate: there is no gate here
         // to revalidate behind, so an expired candidate would be served directly.
         // The `.meta` is read once here and handed to the lookup as its document, so
         // the extents the lookup returns can be told apart. One the `.meta` lists was
@@ -10390,11 +10171,10 @@ impl HttpProxy {
             })
         };
         if !overlap.cached_ranges.is_empty() && overlap.cached_ranges.iter().all(listed_in_meta) {
-            // Every extent is one the `.meta` lists, so the `.meta`'s length is theirs.
-            let object_size = metadata
-                .as_ref()
-                .map_or(0, |m| m.object_metadata.content_length);
-            return Ok((overlap, object_size));
+            // Every extent is one the `.meta` lists, so the `.meta`'s length and head are theirs.
+            let head = metadata.map(|m| m.object_metadata);
+            let object_size = head.as_ref().map_or(0, |m| m.content_length);
+            return Ok((overlap, object_size, head));
         }
         // No metadata-backed overlap: check the journal for a not-yet-consolidated
         // write of this Page.
@@ -10466,6 +10246,7 @@ impl HttpProxy {
             return Ok((
                 crate::range_handler::RangeOverlap::all_missing(page_range),
                 0,
+                None,
             ));
         }
 
@@ -10491,25 +10272,26 @@ impl HttpProxy {
             .collect();
         let missing_ranges = Self::calculate_missing_ranges_for_page(page_range, &covered);
         let can_serve_from_cache = missing_ranges.is_empty();
-        // The object's length for the label's version: the `.meta`'s when it names that
-        // version, else what that version's journal `Add` recorded from its S3 response.
-        let object_size = match metadata.as_ref() {
-            _ if label.is_empty() => 0,
+        // The object's length and head for the label's version: the `.meta`'s when it names
+        // that version, else what that version's journal `Add` recorded from its S3 response.
+        let head = match metadata {
+            _ if label.is_empty() => None,
             Some(m)
                 if crate::revalidation::etags_equal_ignoring_quotes(
                     &m.object_metadata.etag,
                     &label,
                 ) =>
             {
-                m.object_metadata.content_length
+                Some(m.object_metadata)
             }
             _ => {
                 let disk_cache = range_handler.get_disk_cache_manager().read().await;
                 disk_cache
-                    .pending_journal_object_size(cache_key, &label)
+                    .pending_journal_object_metadata(cache_key, &label)
                     .await
             }
         };
+        let object_size = head.as_ref().map_or(0, |m| m.content_length);
         let overlap = crate::range_handler::RangeOverlap {
             cached_ranges,
             missing_ranges,
@@ -10518,7 +10300,7 @@ impl HttpProxy {
             // listed here passed the live `get_ttl` check above.
             stored_freshness: crate::cache_types::StoredFreshness::Fresh,
         };
-        Ok((overlap, object_size))
+        Ok((overlap, object_size, head))
     }
 
     /// Compute the gaps in `page_range` not covered by `covered` (sorted or
@@ -10566,34 +10348,23 @@ impl HttpProxy {
 
     /// Load an already-fully-cached Page's contiguous byte buffer via the
     /// existing merge path (no S3 fetch — `overlap.missing_ranges` is empty).
-    #[allow(clippy::too_many_arguments)]
     async fn load_page_from_cache(
         cache_key: &str,
         page_range: &RangeSpec,
         overlap: &crate::range_handler::RangeOverlap,
-        object_size: u64,
         range_handler: &Arc<RangeHandler>,
         cache_manager: &Arc<CacheManager>,
-        resolved: &crate::bucket_settings::ResolvedSettings,
-        metrics_manager: &Option<Arc<tokio::sync::RwLock<crate::metrics::MetricsManager>>>,
-        detach_promotion: bool,
     ) -> Result<Bytes> {
         // A Page stored as exactly one extent (the common case: a filled Page
         // is cached under its own bounds) is loaded directly. The merge path
         // copies the loaded extent into a slice and then into its output
         // buffer, holding the Page three times over; this holds it once
         // (buffered-serve-memory-bound R1.3).
-        //
-        // The load does not promote a disk hit: the extent's RAM key is the
-        // Page's RAM key, so that promotion and `promote_page_to_ram` below
-        // wrote the same entry and the second replaced the first, re-reading
-        // the extent's frame from disk and holding it beside the Page for
-        // nothing. `promote_page_to_ram` is the one promotion.
         let page_len = (page_range.end - page_range.start + 1) as usize;
         let data: Bytes = match overlap.cached_ranges.as_slice() {
             [only] if only.start == page_range.start && only.end == page_range.end => {
-                let (data, _ram_hit) = cache_manager
-                    .load_range_data_without_promotion(cache_key, only, range_handler)
+                let data = cache_manager
+                    .load_range_data(cache_key, only, range_handler)
                     .await
                     .map_err(|e| ProxyError::CacheError(format!("page load failed: {}", e)))?;
                 if data.len() != page_len {
@@ -10605,200 +10376,20 @@ impl HttpProxy {
                 }
                 data
             }
-            // Several extents: assembled without promoting each one under its own RAM
-            // key, for the same reason. The Page promotion below is the one RAM copy.
             _ => {
                 range_handler
-                    .merge_range_segments_without_promotion(
-                        cache_key,
-                        page_range,
-                        &overlap.cached_ranges,
-                        &[],
-                    )
+                    .merge_range_segments(cache_key, page_range, &overlap.cached_ranges, &[])
                     .await
                     .map_err(|e| ProxyError::CacheError(format!("page load failed: {}", e)))?
                     .data
             }
         };
-
-        // Promote the whole Page to RAM on a disk hit (Requirement 7.3),
-        // mirroring the existing disk-hit-promotes-to-RAM behaviour
-        // (`load_range_data_with_cache`). Gated on the RAM tier being enabled
-        // and on `ram_cache_eligible`, exactly as the non-widened path
-        // (Requirement 7.5's counterpart for widening-enabled keys). Only promoted when both the ETag AND
-        // Last-Modified are known (Requirement 7.6) — a Page promoted with a
-        // synthesised/empty ETag would defeat RAM-disk coherency checking,
-        // which keys on ETag.
-        let (etag, last_modified) = overlap
-            .cached_ranges
-            .first()
-            .map(|r| (r.etag.clone(), r.last_modified.clone()))
-            .unwrap_or_default();
-        if etag.is_empty() {
-            debug!(
-                "[page-widening] skipping RAM page promotion for {}: no known ETag (likely journal fallback)",
-                cache_key
-            );
-            if let Some(ref mm) = metrics_manager {
-                mm.read().await.record_ram_page_promotion_skipped().await;
-            }
-        } else {
-            Self::promote_page_to_ram(
-                cache_key,
-                page_range.start,
-                page_range.end,
-                data.clone(),
-                etag,
-                last_modified,
-                object_size,
-                cache_manager,
-                resolved,
-                metrics_manager,
-                detach_promotion,
-            )
-            .await;
-        }
-
         Ok(data)
-    }
-
-    /// Promote a fully-assembled Page buffer to the RAM cache as a single
-    /// whole-Page entry (Requirement 7.3), keyed by the Page's bounds rather
-    /// than any client sub-range. Skips promotion when `ram_cache_eligible`
-    /// is false (e.g. `get_ttl = 0`), exactly as the non-widened per-range
-    /// promotion path does (Requirement 7.5's gate, applied here for
-    /// widening-enabled keys).
-    ///
-    /// Unlike the non-widened promotion path (which promotes the verbatim
-    /// on-disk frame of a single stored range), a Page's contiguous buffer
-    /// may be assembled from multiple stored range files with independent
-    /// compression decisions, so there is no single "on-disk frame" to reuse
-    /// verbatim. Instead this compresses the merged Page buffer fresh, using
-    /// the same effective-compression decision the disk write path uses —
-    /// but, since that compression can take non-trivial time for a
-    /// multi-MiB Page, the work is spawned off the response path (mirroring
-    /// the existing streaming promotion site) rather than run inline before
-    /// `fill_page` returns the client's bytes. Compression is skipped
-    /// entirely (store-mode frame only) when `effective_compression` returns
-    /// false, so store-mode Pages — the expected case for `.parquet`/`.orc`
-    /// — are promoted without paying any LZ4 cost.
-    ///
-    /// No promotion work is done at all when the RAM tier is disabled or the
-    /// key is not RAM-eligible: the Page is neither retained nor compressed.
-    ///
-    /// `detach` decides who holds the Page while it is compressed. Detached,
-    /// the work runs on a spawned task off the response path, which is only
-    /// safe when nothing is loaded after this Page. Otherwise the caller
-    /// awaits it (on the blocking pool), so on a multi-Page fill the task can
-    /// never hold Page N and its compressed frame while Page N+1 loads
-    /// (buffered-serve-memory-bound R1.3).
-    #[allow(clippy::too_many_arguments)]
-    async fn promote_page_to_ram(
-        cache_key: &str,
-        page_start: u64,
-        page_end: u64,
-        data: Bytes,
-        etag: String,
-        last_modified: String,
-        object_size: u64,
-        cache_manager: &Arc<CacheManager>,
-        resolved: &crate::bucket_settings::ResolvedSettings,
-        metrics_manager: &Option<Arc<tokio::sync::RwLock<crate::metrics::MetricsManager>>>,
-        detach: bool,
-    ) {
-        if !cache_manager.is_ram_cache_enabled() || !resolved.ram_cache_eligible {
-            debug!(
-                "[page-widening] skipping RAM page promotion for {}: ram_cache_enabled={}, ram_cache_eligible={} (source={:?})",
-                cache_key,
-                cache_manager.is_ram_cache_enabled(),
-                resolved.ram_cache_eligible,
-                resolved.source
-            );
-            if let Some(ref mm) = metrics_manager {
-                mm.read().await.record_ram_page_promotion_skipped().await;
-            }
-            return;
-        }
-        if data.is_empty() {
-            return;
-        }
-
-        // `object_size` is the object's length for the Page's version, from the document its
-        // extents came from: a RAM range hit reports it as `Content-Range`'s instance length.
-        // Unknown (0) or not covering the Page, the Page is not promoted.
-        if object_size <= page_end {
-            debug!(
-                "[page-widening] skipping RAM page promotion for {}: no object length for this Page's version",
-                cache_key
-            );
-            if let Some(ref mm) = metrics_manager {
-                mm.read().await.record_ram_page_promotion_skipped().await;
-            }
-            return;
-        }
-        let compression_enabled =
-            cache_manager.effective_compression(resolved, cache_key, data.len() as u64);
-        let work = {
-            let cache_manager = cache_manager.clone();
-            let cache_key = cache_key.to_string();
-            move || {
-                // `get_compression_handler()` snapshots the shared stats Arc, so
-                // any failures/compressions this clone records still land on the
-                // live counters exposed via `/metrics` (the `stats` field is
-                // itself `Arc`-backed and shared across clones — see
-                // `CompressionHandler`).
-                let mut handler = (*cache_manager.get_compression_handler()).clone();
-                let compression_result =
-                    handler.compress_with_metadata(&data, &cache_key, compression_enabled);
-                drop(data);
-                cache_manager.promote_range_to_ram_cache_frame(
-                    &cache_key,
-                    (page_start, page_end),
-                    compression_result.data,
-                    compression_result.algorithm,
-                    etag,
-                    last_modified,
-                    object_size,
-                )
-            }
-        };
-        let metrics_manager = metrics_manager.clone();
-        let record = |promoted: bool| async move {
-            if let Some(ref mm) = metrics_manager {
-                if promoted {
-                    mm.read().await.record_ram_page_promotion().await;
-                } else {
-                    mm.read().await.record_ram_page_promotion_skipped().await;
-                }
-            }
-        };
-
-        if detach {
-            // Off the response path (Defect 2): no further Page is loaded by
-            // this request, so the task holds at most this one Page.
-            tokio::spawn(async move {
-                let promoted = work();
-                record(promoted).await;
-            });
-        } else {
-            let promoted = match tokio::task::spawn_blocking(work).await {
-                Ok(promoted) => promoted,
-                Err(e) => {
-                    warn!(
-                        "[page-widening] RAM page promotion task failed for {}: {}",
-                        cache_key, e
-                    );
-                    false
-                }
-            };
-            record(promoted).await;
-        }
     }
 
     /// Failure fallback (Requirement 5): retry the client's ORIGINAL absolute
     /// range, unwidened, and serve it directly without attempting to cache the
     /// page again.
-    #[allow(clippy::too_many_arguments)]
     async fn fallback_original_absolute_range(
         cache_key: &str,
         original_range: &RangeSpec,
@@ -10808,6 +10399,7 @@ impl HttpProxy {
         uri: &hyper::Uri,
         proxy_referer: &Option<String>,
         permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+        page_reservation: crate::inflight_ledger::Reservation,
     ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
         let mut headers = client_headers.clone();
         headers.retain(|k, _| k.to_lowercase() != "range");
@@ -10824,9 +10416,11 @@ impl HttpProxy {
         let mut context =
             build_s3_request_context(Method::GET, uri.clone(), headers, None, host.to_string());
         context.allow_streaming = false;
-
+        context.body_reserved_by_caller = Some(page_reservation.held_bytes()); // Covers the body.
         match s3_client.forward_request(context).await {
-            Ok(s3_response) => Self::convert_s3_response_to_http(s3_response, permit),
+            Ok(s3_response) => {
+                Self::convert_s3_response_to_http_reserved(s3_response, permit, page_reservation)
+            }
             Err(e) => {
                 warn!(
                     "[page-widening] fallback original absolute range also failed: cache_key={}, error={}",
@@ -10847,8 +10441,6 @@ impl HttpProxy {
     /// `pub` (like the sibling `forward_range_with_coordination`) so integration
     /// tests can drive the page-aligned range widening path end-to-end against
     /// the `StubS3Client` harness without needing a real `Request<Incoming>`.
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub async fn handle_range_request(
         method: Method,
         cache_key: String,
@@ -11269,8 +10861,8 @@ impl HttpProxy {
                         // verdict written down, per R1.2.
                         //
                         // Note what deliberately does NOT happen in that arm: the
-                        // stored `expires_at` is not refreshed. `refresh_object_ttl`
-                        // is access-time anchored, so refreshing here would extend
+                        // stored `expires_at` is not refreshed. A refresh sets it
+                        // from now, so refreshing here would extend
                         // freshness from now rather than preserving the
                         // `created_at`-anchored bound, and would let repeated reads
                         // walk an entry forward indefinitely.
@@ -11289,15 +10881,17 @@ impl HttpProxy {
                         let mut overlap = overlap;
                         let mut checked_expiration: Option<Result<ObjectExpirationResult>> = None;
                         if !overlap.cached_ranges.is_empty() {
-                            // Synchronous write-cache TTL transition BEFORE freshness check.
-                            // Ensures get_ttl=0 objects are correctly expired on first GET
-                            // (write-cache-get-ttl-revalidation bugfix).
+                            // Write-cache graduation before the freshness check, its pre-check
+                            // answered from this GET's own document; see the full-object call
+                            // site. The verdict below reads the disk `.meta`.
                             //
                             // See the full-object call site for why the result is now checked:
                             // graduation carries the `write_cache_size` decrement, so a silent
                             // failure is a silent accounting leak.
                             // Spec: write-cache-accounting-and-eviction. Requirements: 1.7
-                            if let Err(e) = cache_manager.refresh_write_cache_ttl(&cache_key).await
+                            if let Err(e) = cache_manager
+                                .refresh_write_cache_ttl(&cache_key, preloaded_metadata.as_ref())
+                                .await
                             {
                                 warn!(
                                     "Write-cache graduation failed (range path): cache_key={}, error={}",
@@ -12052,15 +11646,8 @@ impl HttpProxy {
                                                         cache_key, e
                                                     );
                                                 }
-                                                if let Err(e) = cache_manager
-                                                    .invalidate_ram_ranges(&cache_key)
-                                                    .await
-                                                {
-                                                    warn!(
-                                                        "Failed to invalidate changed object's RAM ranges: cache_key={}, error={}",
-                                                        cache_key, e
-                                                    );
-                                                }
+                                                cache_manager
+                                                    .invalidate_fill_visibility(&cache_key);
 
                                                 if let Some(g) = fetcher_guard.take() {
                                                     g.complete_success();
@@ -12602,7 +12189,6 @@ impl HttpProxy {
     }
 
     /// Serve full object from cache (no Range header in original request)
-    #[allow(clippy::too_many_arguments)]
     async fn serve_full_object_from_cache(
         method: Method,
         range_spec: &RangeSpec,
@@ -12617,9 +12203,10 @@ impl HttpProxy {
         config: Arc<Config>,
         resolved: &crate::bucket_settings::ResolvedSettings,
         proxy_referer: &Option<String>,
+        permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
         // Admission_Check before buffering: this path buffers the whole
-        // object into memory (`load_range_data_with_cache` allocates
+        // object into memory (`CacheManager::load_range_data` allocates
         // proportional to `range_spec`'s size, which for the no-Range-header
         // full-object case is the object's full length), so it is a
         // Buffering_Site by the same reasoning as
@@ -12650,7 +12237,7 @@ impl HttpProxy {
                     uri,
                     None,
                     resolved,
-                    None,
+                    permit.clone(),
                     true,
                 )
                 .await
@@ -12675,7 +12262,7 @@ impl HttpProxy {
                 uri,
                 headers,
                 reason,
-                None,
+                permit,
                 Some((&range_handler, &config, resolved)),
                 true,
                 proxy_referer,
@@ -12696,61 +12283,10 @@ impl HttpProxy {
             }
         };
 
-        // Requirement 4 (ram-tier-effectiveness): verify BEFORE fetching bytes,
-        // not after. `get_cached_range_data` below is RAM-first internally, so
-        // verifying only after it returns would mean a mismatch is detected
-        // too late — the (superseded) RAM bytes are already committed to
-        // `range_data`, and falling back to disk-read headers at that point
-        // would mix old bytes with new headers, the same defect in the
-        // opposite direction. Verifying first means a mismatch invalidates
-        // the RAM ranges (inside `ram_verify`) before `get_cached_range_data`
-        // ever reads them, so it naturally misses RAM and loads fresh bytes
-        // from disk instead. `get_ttl == 0` must never take the RAM-derived
-        // path (criterion 5).
-        //
-        // The zero-TTL check used to be an `if` around this block. It now lives
-        // inside `get_range_from_ram_cache_hit`, which takes the resolved `get_ttl`
-        // and returns `None` for zero (`get-ttl-zero-enforcement` R4.2), so the
-        // call-site guard is gone rather than duplicated — a second copy of a
-        // security check is a second thing to keep in step.
-        let ram_derived = {
-            if let Some(hit) = cache_manager.get_range_from_ram_cache_hit(
-                cache_key,
-                range_spec.start,
-                range_spec.end,
-                resolved.get_ttl,
-            ) {
-                let cache_manager_for_verify = cache_manager.clone();
-                let verified = cache_manager
-                    .ram_verify(cache_key, &hit, |key| {
-                        let cm = cache_manager_for_verify.clone();
-                        async move { cm.get_metadata_etag_for_ram_verify(&key).await }
-                    })
-                    .await;
-                if verified {
-                    Some(crate::cache_types::ObjectMetadata {
-                        etag: hit.etag,
-                        last_modified: hit.last_modified,
-                        content_length: hit.content_length,
-                        cumulative_size: hit.content_length,
-                        upload_state: crate::cache_types::UploadState::Complete,
-                        ..Default::default()
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-
-        // Get the cached data using the same logic as range requests. If
-        // verification above found a mismatch, the RAM ranges for this key
-        // were already invalidated, so this call misses RAM and loads fresh
-        // bytes from disk — never the superseded RAM copy.
+        // Get the cached data using the same logic as range requests.
         let perf_start = Instant::now();
         let data_load_start = Instant::now();
-        let (range_data, _merge_metrics, is_ram_hit) = match Self::get_cached_range_data(
+        let (range_data, _merge_metrics) = match Self::get_cached_range_data(
             range_spec,
             overlap,
             cache_key,
@@ -12765,8 +12301,7 @@ impl HttpProxy {
             Some(&mut full_object_reservation),
             proxy_referer,
             &method,
-            // This serve path holds no request permit of its own.
-            None,
+            permit.clone(),
             true,
         )
         .await
@@ -12779,15 +12314,12 @@ impl HttpProxy {
         head_listing_seam::run(cache_key);
 
         // Get cached metadata to restore original S3 headers
-        let cached_metadata = match ram_derived {
-            Some(metadata) => metadata,
-            None => match cache_manager.get_metadata_from_disk(cache_key).await {
-                Ok(Some(metadata)) => metadata.object_metadata,
-                _ => {
-                    warn!("Could not retrieve cached metadata for full object response, using minimal headers");
-                    crate::cache_types::ObjectMetadata::default()
-                }
-            },
+        let cached_metadata = match cache_manager.get_metadata_from_disk(cache_key).await {
+            Ok(Some(metadata)) => metadata.object_metadata,
+            _ => {
+                warn!("Could not retrieve cached metadata for full object response, using minimal headers");
+                crate::cache_types::ObjectMetadata::default()
+            }
         };
 
         // The head must name the version the bytes were loaded as.
@@ -12807,7 +12339,7 @@ impl HttpProxy {
                 Self::client_header_map(headers),
                 None,
                 proxy_referer,
-                None,
+                permit,
             )
             .await);
         }
@@ -12824,10 +12356,10 @@ impl HttpProxy {
         // function-scoped binding released the claim at response-head
         // construction — before Hyper had seen a single byte — so the ledger
         // under-counted this, the largest buffering site, by the entire object
-        // for the whole transfer. Attach it to `PermitBody` (no permit here;
-        // the caller owns permit accounting) and serve the payload as chunked
-        // frames so Hyper's write-watermark backpressure can keep the body,
-        // and therefore the claim, alive until delivery completes.
+        // for the whole transfer. Attach it, and the request permit, to
+        // `PermitBody` and serve the payload as chunked frames so Hyper's
+        // write-watermark backpressure can keep the body, and therefore the
+        // claim and the permit, alive until delivery completes.
         let range_data_size = range_data.len();
         // R6.1/R6.3: count this materialisation. The bytes are already resident in
         // `range_data` at this point whether or not they are sent, exactly as on the
@@ -12840,7 +12372,7 @@ impl HttpProxy {
         };
         let body = crate::permit_body::PermitBody::new(
             crate::permit_body::ChunkedBytes::new(response_bytes).map_err(|never| match never {}),
-            None,
+            permit,
         )
         .with_reservation(full_object_reservation)
         .boxed();
@@ -12848,12 +12380,7 @@ impl HttpProxy {
         let response = response_builder.body(body).unwrap();
 
         // Log cache hit at debug level for observability
-        let cache_tier = if is_ram_hit { "RAM" } else { "Disk" };
-        debug!(
-            "GET {} cache HIT for {}",
-            cache_tier,
-            mask_presigned_params(uri)
-        );
+        debug!("GET Disk cache HIT for {}", mask_presigned_params(uri));
 
         if method != Method::HEAD {
             let total_ms = perf_start.elapsed().as_millis();
@@ -13000,6 +12527,7 @@ impl HttpProxy {
         cached_part: crate::cache::CachedPartResponse,
         method: Method,
         uri: &str,
+        permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
         // Build 206 Partial Content response - Requirement 4.1
         let mut response_builder = Response::builder()
@@ -13019,17 +12547,19 @@ impl HttpProxy {
         // Calculate size before moving data (unused but kept for potential future use)
         let _size_mib = cached_part.data.len() as f64 / 1_048_576.0;
 
-        // For HEAD requests, don't include body - Requirement 4.6
-        let body = if method == Method::HEAD {
-            Full::new(Bytes::new())
-                .map_err(|never| match never {})
-                .boxed()
+        // For HEAD requests, don't include body - Requirement 4.6. The request permit rides
+        // on the body until hyper has sent it: `ChunkedBytes`, because a single-frame body is
+        // dropped, with what it carries, at hyper's first poll.
+        let response_bytes = if method == Method::HEAD {
+            Bytes::new()
         } else {
-            // Stream response body to client - Requirement 4.5, 4.6
-            Full::new(Bytes::from(cached_part.data))
-                .map_err(|never| match never {})
-                .boxed()
+            Bytes::from(cached_part.data)
         };
+        let body = crate::permit_body::PermitBody::new(
+            crate::permit_body::ChunkedBytes::new(response_bytes).map_err(|never| match never {}),
+            permit,
+        )
+        .boxed();
 
         let response = response_builder.body(body).unwrap();
 
@@ -13043,7 +12573,6 @@ impl HttpProxy {
     }
 
     /// Serve range request entirely from cache (Range header was present in original request)
-    #[allow(clippy::too_many_arguments)]
     async fn serve_range_from_cache(
         method: Method,
         range_spec: &RangeSpec,
@@ -13070,155 +12599,38 @@ impl HttpProxy {
         let range_size = range_spec.end - range_spec.start + 1;
         let streaming_threshold = config.cache.disk_streaming_threshold;
 
-        // Check RAM cache before the streaming/buffered decision (Requirements 3.1, 3.2, 3.3, 4.1, 4.2)
-        //
-        // Requirement 4 (ram-tier-effectiveness): `get_ttl == 0` must never
-        // take the RAM fast path at all (criterion 5) — a RAM hit is
-        // unconditionally verified below, but skipping the lookup entirely
-        // is what keeps a `get_ttl: 0` key from ever being answered without a
-        // Shared_Storage read regardless of verification outcome.
-        //
-        // That skip is now enforced by the callee: `get_range_from_ram_cache_hit`
-        // takes the resolved `get_ttl` and returns `None` for zero
-        // (`get-ttl-zero-enforcement` R4.2), so the guard that used to wrap this
-        // call has been removed rather than left as a duplicate.
         let perf_start = Instant::now();
-        let ram_lookup_start = Instant::now();
-        // A HEAD never consults the RAM range tier: reading a RAM entry
-        // decompresses its whole range (up to the 64 MiB admission ceiling) only
-        // to discard it. The metadata-only HEAD arm below answers it instead
-        // (buffered-serve-memory-bound R3.1).
-        let ram_hit = if method == Method::HEAD {
-            None
-        } else {
-            cache_manager
-                .get_range_from_ram_cache_hit(
-                    cache_key,
-                    range_spec.start,
-                    range_spec.end,
-                    resolved.get_ttl,
-                )
-                // An entry whose recorded object length does not cover the range cannot answer
-                // `Content-Range` truthfully; the disk tier serves the request.
-                .filter(|hit| hit.content_length > range_spec.end)
-        };
-        // On a verification mismatch/absence, `ram_verify` has already
-        // invalidated the RAM ranges for this key — do not serve the (now
-        // superseded) RAM bytes; fall through to the disk tier below instead
-        // of returning early.
-        let mut verified_ram_hit = None;
-        if let Some(ram_hit) = ram_hit {
-            let cm = cache_manager.clone();
-            let verified = cache_manager
-                .ram_verify(cache_key, &ram_hit, |key| {
-                    let cm = cm.clone();
-                    async move { cm.get_metadata_etag_for_ram_verify(&key).await }
-                })
-                .await;
-            if verified {
-                verified_ram_hit = Some(ram_hit);
-            }
-        }
-        if let Some(ram_hit) = verified_ram_hit {
-            let ram_data = ram_hit.data.clone();
-            let ram_lookup_ms = ram_lookup_start.elapsed().as_millis();
-            debug!(
-                "RAM cache hit for range {}-{}, serving buffered response",
-                range_spec.start, range_spec.end
-            );
-
-            // Source headers from the RAM entry itself (criteria 1, 3, 9) —
-            // no Shared_Storage read on this path once verified.
-            let cached_metadata = crate::cache_types::ObjectMetadata {
-                etag: ram_hit.etag.clone(),
-                last_modified: ram_hit.last_modified.clone(),
-                content_length: ram_hit.content_length,
-                ..Default::default()
-            };
-
-            let total_object_size = cached_metadata.content_length;
-
-            // Build Content-Range header value
-            let content_range_value =
-                range_handler.build_content_range_header(range_spec, total_object_size);
-
-            // Build 206 Partial Content response
-            let mut response_builder = Response::builder()
-                .status(StatusCode::PARTIAL_CONTENT)
-                .header("content-length", ram_data.len().to_string())
-                .header("content-range", &content_range_value)
-                .header("accept-ranges", "bytes")
-                .header("x-cache", "HIT");
-
-            // Add S3 headers from cached metadata
-            response_builder = Self::add_cached_s3_headers(
-                response_builder,
-                &cached_metadata,
-                range_spec,
-                total_object_size,
-            );
-
-            // For HEAD requests, don't include body
-            let ram_data_len = ram_data.len();
-            let body = if method == Method::HEAD {
-                crate::permit_body::PermitBody::new(
-                    Full::new(Bytes::new()).map_err(|never| match never {}),
-                    permit,
-                )
-                .boxed()
-            } else {
-                crate::permit_body::PermitBody::new(
-                    Full::new(ram_data).map_err(|never| match never {}),
-                    permit,
-                )
-                .boxed()
-            };
-
-            let response = response_builder.body(body).unwrap();
-
-            debug!(
-                "GET RAM range cache HIT for {} range {}-{}",
-                uri, range_spec.start, range_spec.end
-            );
-
-            if method != Method::HEAD {
-                let total_ms = perf_start.elapsed().as_millis();
-                debug!(
-                    "PERF cache_hit path={} range={}-{} size={} ram_lookup_ms={} total_ms={} source=ram",
-                    uri, range_spec.start, range_spec.end, ram_data_len, ram_lookup_ms, total_ms
-                );
-            }
-
-            // Record cache hit statistics
-            cache_manager
-                .record_bucket_cache_access(
-                    cache_key,
-                    true,
-                    method == Method::HEAD,
-                    &resolved.source,
-                )
-                .await;
-
-            // The RAM entry is keyed by the request's bounds, which can be a slice of a larger
-            // stored range; `overlap.cached_ranges` names the stored ranges, which is what the
-            // disk arms below record and what the consolidator can apply.
-            cache_manager.queue_stored_range_access(
-                cache_key,
-                overlap
-                    .cached_ranges
-                    .iter()
-                    .map(|r| (r.start, r.end))
-                    .collect(),
-            );
-            return Ok(response);
-        }
-
         // HEAD loads no range bytes (buffered-serve-memory-bound R3.1). The head is built
-        // from metadata exactly as the buffered path builds it, with an empty body; the
-        // RAM-hit arm above already had the bytes resident and is left alone.
+        // from metadata exactly as the buffered path builds it, with an empty body.
         if method == Method::HEAD {
-            let cached_metadata =
-                Self::resolve_cached_metadata(preloaded_metadata, &cache_manager, cache_key).await;
+            // The `Content-Range` total is the object's length, which only a readable document
+            // states. With none (a peer's eviction or invalidation between the lookup and this
+            // read, or a stale file handle), the HEAD is answered by S3 uncached, as the merge
+            // answers a total no document or hole response states, never under a total of 0.
+            let Some(document) =
+                Self::resolve_cached_document(preloaded_metadata, &cache_manager, cache_key).await
+            else {
+                let label = overlap
+                    .cached_ranges
+                    .first()
+                    .map(|r| r.etag.clone())
+                    .unwrap_or_default();
+                return Ok(Self::forward_on_version_disagreement(
+                    method,
+                    cache_key,
+                    "no document states the object's length",
+                    &label,
+                    s3_client,
+                    host,
+                    uri,
+                    Self::client_header_map(headers),
+                    Some(range_spec),
+                    proxy_referer,
+                    permit,
+                )
+                .await);
+            };
+            let cached_metadata = document.object_metadata;
             let total_object_size = cached_metadata.content_length;
             let content_range_value =
                 range_handler.build_content_range_header(range_spec, total_object_size);
@@ -13260,7 +12672,7 @@ impl HttpProxy {
             let exact = extent.start == range_spec.start && extent.end == range_spec.end;
             let extent_uncompressed = extent.end - extent.start + 1;
             // An exact match at or above the threshold keeps the existing streaming arm
-            // below (it owns RAM promotion, keyed on the exact triple).
+            // below.
             let takes_exact_stream_arm = exact && range_size >= streaming_threshold;
             if contained
                 && !takes_exact_stream_arm
@@ -13510,91 +12922,8 @@ impl HttpProxy {
                     // disk reader's channel is the only queue between disk and hyper. A
                     // mid-stream error ends the body short of its Content-Length, terminating
                     // the connection (Requirement 5.7).
-                    // Prepare RAM cache promotion context (Requirements 2.2, 5.1, 5.2)
-                    let max_ram_cache_size = config.cache.max_ram_cache_size;
-                    let promotion_cache_manager = cache_manager.clone();
-                    let promotion_cache_key = cache_key.to_string();
-                    let promotion_start = range_spec.start;
-                    let promotion_end = range_spec.end;
-                    let promotion_etag = cached_metadata.etag.clone();
-                    let promotion_last_modified = cached_metadata.last_modified.clone();
-                    let promotion_object_size = cached_metadata.content_length;
-                    // Settings are resolved once per logical request and threaded in;
-                    // the promotion task reuses this rather than re-resolving (Req 8.2).
-                    let promotion_ram_eligible = resolved.ram_cache_eligible;
-                    let promotion_source = resolved.source.clone();
-                    let promotion_range_handler = range_handler.clone();
-                    // Only used to decide range_size eligibility for promotion; the
-                    // RAM entry itself is built from the on-disk frame, not these bytes
-                    // (compression-content-aware-fix Requirement 9).
-                    let promotion_eligible_by_size = range_size <= max_ram_cache_size;
-                    // Run by the body once the disk stream has ended without an error, and
-                    // never after an error or a client that leaves.
-                    let promote: StreamedHitCompletion = Box::new(move || {
-                        // Promote to RAM cache after successful streaming (Requirements 2.2, 5.1, 5.2, 6.1, 6.5)
-                        if !promotion_eligible_by_size {
-                            return;
-                        }
-                        tokio::spawn(async move {
-                            // RAM cache eligibility was resolved once per request
-                            // and threaded in (Requirement 8.2).
-                            if !promotion_ram_eligible {
-                                debug!(
-                                    "Skipping RAM cache promotion for {}: ram_cache_eligible=false (source={:?})",
-                                    promotion_cache_key, promotion_source
-                                );
-                                promotion_cache_manager.record_ram_eligibility_skip();
-                                return;
-                            }
-                            // Read the on-disk frame verbatim (compressed or store-mode)
-                            // rather than re-using the decompressed streamed bytes, so the
-                            // RAM entry mirrors the full-object/write-cache promotion paths
-                            // (compression-content-aware-fix Requirement 9). The client
-                            // stream already carries the decompressed bytes and is
-                            // unaffected.
-                            let promotion_range = crate::cache::Range {
-                                start: promotion_start,
-                                end: promotion_end,
-                                data: Vec::new(),
-                                etag: promotion_etag.clone(),
-                                last_modified: promotion_last_modified.clone(),
-                                compression_algorithm:
-                                    crate::compression::CompressionAlgorithm::Lz4,
-                            };
-                            match promotion_range_handler
-                                .load_range_frame_from_new_storage(
-                                    &promotion_cache_key,
-                                    &promotion_range,
-                                )
-                                .await
-                            {
-                                Ok((frame_data, algorithm)) => {
-                                    promotion_cache_manager.promote_range_to_ram_cache_frame(
-                                        &promotion_cache_key,
-                                        (promotion_start, promotion_end),
-                                        frame_data,
-                                        algorithm,
-                                        promotion_etag,
-                                        promotion_last_modified,
-                                        promotion_object_size,
-                                    );
-                                }
-                                Err(e) => {
-                                    debug!(
-                                        "Skipping RAM cache promotion for {}: failed to load on-disk frame: {}",
-                                        promotion_cache_key, e
-                                    );
-                                }
-                            }
-                        });
-                    });
                     let body = crate::permit_body::PermitBody::new(
-                        StreamBody::new(StreamedHitFrames::new(
-                            data_stream,
-                            range_size,
-                            "",
-                            Some(promote),
-                        )),
+                        StreamBody::new(StreamedHitFrames::new(data_stream, range_size, "")),
                         permit,
                     )
                     .boxed();
@@ -13650,7 +12979,7 @@ impl HttpProxy {
             }
         }
 
-        // Non-streaming (buffered) path for RAM hits, small ranges, or multi-range merges
+        // Non-streaming (buffered) path for small ranges or multi-range merges
         Self::serve_buffered_within_bound(
             method,
             range_spec,
@@ -13675,7 +13004,6 @@ impl HttpProxy {
     /// Forward a cached-range GET to S3 without caching because materialising it would
     /// exceed `BUFFERED_OPERATION_BOUND` (buffered-serve-memory-bound R1.5, R2.x). Never
     /// a `503`; only a URI that fails to re-parse is answered locally (502).
-    #[allow(clippy::too_many_arguments)]
     async fn forward_over_buffered_bound(
         method: Method,
         range_spec: &RangeSpec,
@@ -13799,8 +13127,9 @@ impl HttpProxy {
         cached_etag: &str,
         injected_if_match: bool,
         body_len: u64,
-        expected_len: u64,
+        extent: &RangeSpec,
     ) -> RecoveryRefetchVerdict {
+        let expected_len = extent.end - extent.start + 1;
         if status == StatusCode::PRECONDITION_FAILED && injected_if_match {
             return RecoveryRefetchVerdict::ChangedObject;
         }
@@ -13816,30 +13145,34 @@ impl HttpProxy {
             Some(etag) if !crate::revalidation::etags_equal_ignoring_quotes(etag, cached_etag) => {
                 RecoveryRefetchVerdict::ChangedObject
             }
+            // A `206` whose `Content-Range` does not fit the extent asked for holds bytes at
+            // another offset; see `content_range_fits_range_spec`, which the streamed fills
+            // apply too.
+            Some(_)
+                if status == StatusCode::PARTIAL_CONTENT
+                    && !content_range_fits_range_spec(response_headers, extent) =>
+            {
+                RecoveryRefetchVerdict::Unusable
+            }
             Some(_) if body_len != expected_len => RecoveryRefetchVerdict::Unusable,
             Some(_) => RecoveryRefetchVerdict::SameVersion,
         }
     }
 
     /// Invalidate a key S3 showed no longer holds the cached version (a recovery refetch,
-    /// single-extent or merge fallback, or a `412` on a proxy-injected precondition): RAM
-    /// ranges, disk ranges and the metadata cache entry. The disk invalidation stamps the key's
+    /// single-extent or merge fallback, or a `412` on a proxy-injected precondition): the
+    /// fill-visibility record, disk ranges and the metadata cache entry. The disk invalidation stamps the key's
     /// write-order marker, so a fill of the old version in flight cannot publish or be folded;
     /// a stamp that did not land goes to the background retry. The metadata cache entry goes
     /// last, so a reload reads the document the disk invalidation left; until then a GET on
-    /// this proxy would serve an extent whose unlink failed from the RAM copy, which lists it
-    /// unmarked.
+    /// this proxy would serve an extent whose unlink failed from the metadata cache's copy,
+    /// which lists it unmarked.
     async fn invalidate_after_recovery_version_change(
         cache_key: &str,
         cache_manager: &Arc<CacheManager>,
         range_handler: &Arc<RangeHandler>,
     ) {
-        if let Err(e) = cache_manager.invalidate_ram_ranges(cache_key).await {
-            warn!(
-                "Failed to invalidate RAM ranges after recovery version change: cache_key={}, error={}",
-                cache_key, e
-            );
-        }
+        cache_manager.invalidate_fill_visibility(cache_key);
         let invalidated = {
             let disk_cache = range_handler.get_disk_cache_manager().read().await;
             disk_cache.invalidate_all_ranges(cache_key).await
@@ -13861,7 +13194,6 @@ impl HttpProxy {
     /// client's original request to S3 uncached, so the response's bytes, ETag and
     /// length all come from S3's current version. A precondition the proxy injected
     /// (marked by its sentinel) is not the client's and is not forwarded.
-    #[allow(clippy::too_many_arguments)]
     async fn recovery_refetch_fallback(
         verdict: RecoveryRefetchVerdict,
         cache_key: &str,
@@ -13919,7 +13251,6 @@ impl HttpProxy {
     /// buffered serve, unchanged. Over the bound: 2+ contiguous extents are served by
     /// chaining slice streams; anything else is forwarded uncached, counted under
     /// `fallback_reason` unless the shape itself names a more specific one.
-    #[allow(clippy::too_many_arguments)]
     async fn serve_buffered_within_bound(
         method: Method,
         range_spec: &RangeSpec,
@@ -14015,9 +13346,7 @@ impl HttpProxy {
     /// is built, and the first stream is opened then; any failure there returns the
     /// degrade reason so the caller forwards uncached. Later streams open in the body
     /// task, one at a time, so only one disk reader is live; a failure after the head is
-    /// sent terminates the connection. Not RAM-promoted (promotion keys on the exact
-    /// triple).
-    #[allow(clippy::too_many_arguments)]
+    /// sent terminates the connection.
     async fn serve_range_chained_streaming(
         range_spec: &RangeSpec,
         overlap: &crate::range_handler::RangeOverlap,
@@ -14182,7 +13511,6 @@ impl HttpProxy {
                 extents,
                 range_size,
                 " on chained stream",
-                None,
             )),
             permit,
         )
@@ -14210,14 +13538,12 @@ impl HttpProxy {
     /// stream's 4-deep chunk channel rather than by the extent's length.
     ///
     /// The disk `RangeSpec` is resolved exactly as the exact-match streaming arm resolves
-    /// it (metadata, then pending journals). The slice is never RAM-promoted: promotion
-    /// keys on the exact `(key, start, end)` triple and stays with the exact-match arm.
+    /// it (metadata, then pending journals).
     ///
     /// If the spec cannot be resolved or the stream cannot be created, an extent within
     /// `BUFFERED_OPERATION_BOUND` keeps the buffered fallback; above it the request is
     /// forwarded to S3 without caching (never a `503`, R1.5). A mid-stream error after
     /// the head is sent terminates the connection, as the exact-match arm does.
-    #[allow(clippy::too_many_arguments)]
     async fn serve_range_slice_streaming(
         method: Method,
         range_spec: &RangeSpec,
@@ -14415,7 +13741,6 @@ impl HttpProxy {
                 sliced,
                 range_size,
                 " on slice stream",
-                None,
             )),
             permit,
         )
@@ -14639,8 +13964,7 @@ impl HttpProxy {
     }
 
     /// Serve range from cache using buffered (non-streaming) path.
-    /// Used for RAM cache hits, small ranges, multi-range merges, or as fallback.
-    #[allow(clippy::too_many_arguments)]
+    /// Used for small ranges, multi-range merges, or as fallback.
     async fn serve_range_from_cache_buffered(
         method: Method,
         range_spec: &RangeSpec,
@@ -14658,8 +13982,8 @@ impl HttpProxy {
         permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
         proxy_referer: &Option<String>,
     ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
-        // Admission_Check before buffering: this path (RAM cache hits, small
-        // ranges, multi-range merges, or as fallback) knows the requested
+        // Admission_Check before buffering: this path (small ranges,
+        // multi-range merges, or as fallback) knows the requested
         // range's byte length up front, so reserve it before the load. Held
         // across `get_cached_range_data` and through response-body construction
         // below. It is passed INTO `get_cached_range_data`, whose recovery and
@@ -14685,7 +14009,7 @@ impl HttpProxy {
         // Get the cached data using the common logic
         let perf_start = Instant::now();
         let data_load_start = Instant::now();
-        let (range_data, _merge_metrics, is_ram_hit) = match Self::get_cached_range_data(
+        let (range_data, _merge_metrics) = match Self::get_cached_range_data(
             range_spec,
             overlap,
             cache_key,
@@ -14789,40 +14113,32 @@ impl HttpProxy {
 
         let response = response_builder.body(body).unwrap();
 
-        // Record per-bucket cache access (buffered path — RAM and streaming paths record separately)
+        // Record per-bucket cache access (buffered path — the streaming paths record separately)
         cache_manager
             .record_bucket_cache_access(cache_key, true, method == Method::HEAD, &resolved.source)
             .await;
 
         // Log cache hit at debug level for observability
-        let cache_tier = if is_ram_hit { "RAM" } else { "Disk" };
         debug!(
-            "GET {} range cache HIT for {} range {}-{}",
-            cache_tier, uri, range_spec.start, range_spec.end
+            "GET Disk range cache HIT for {} range {}-{}",
+            uri, range_spec.start, range_spec.end
         );
 
         if method != Method::HEAD {
             let total_ms = perf_start.elapsed().as_millis();
-            if is_ram_hit {
-                debug!(
-                    "PERF cache_hit path={} range={}-{} size={} ram_lookup_ms={} total_ms={} source=ram",
-                    uri, range_spec.start, range_spec.end, range_data_size, data_load_ms, total_ms
-                );
-            } else {
-                debug!(
-                    "PERF cache_hit path={} range={}-{} size={} data_load_ms={} total_ms={} source=disk_buffered",
-                    uri, range_spec.start, range_spec.end, range_data_size, data_load_ms, total_ms
-                );
-            }
+            debug!(
+                "PERF cache_hit path={} range={}-{} size={} data_load_ms={} total_ms={} source=disk_buffered",
+                uri, range_spec.start, range_spec.end, range_data_size, data_load_ms, total_ms
+            );
         }
 
         Ok(response)
     }
 
     /// The label (ETag) of the bytes `overlap`'s extents were loaded under, when the head about
-    /// to be sent names another version. The disk loaders and the RAM tier serve an extent only
-    /// as the version its lookup labelled it with, so a head of another version would put one
-    /// version's bytes under another's ETag and length. `None` when they agree. Where
+    /// to be sent names another version. The disk loaders serve an extent only as the version
+    /// its lookup labelled it with, so a head of another version would put one version's bytes
+    /// under another's ETag and length. `None` when they agree. Where
     /// neither records an ETag, they agree unless their `Last-Modified` differ.
     fn head_names_another_version(
         head: &crate::cache_types::ObjectMetadata,
@@ -14902,7 +14218,6 @@ impl HttpProxy {
     /// it would reach a client that sent none. Nothing is invalidated: what disagrees
     /// with the bytes' label is usually a newer version another proxy cached, which is not
     /// stale. `reason` names the check that declined, for the log.
-    #[allow(clippy::too_many_arguments)]
     async fn forward_on_version_disagreement(
         method: Method,
         cache_key: &str,
@@ -14974,7 +14289,6 @@ impl HttpProxy {
     /// it signed is touched; the response is cached by the signed-range path, which
     /// repairs the entry for the next reader. A precondition the proxy injected (marked by
     /// its sentinel, so never one the client signed) is not the client's and is removed
-    #[allow(clippy::too_many_arguments)]
     async fn fail_open_after_inconsistent_range(
         method: &Method,
         cache_key: &str,
@@ -15036,12 +14350,14 @@ impl HttpProxy {
     }
 
     /// Common logic to get cached range data
-    #[allow(clippy::too_many_arguments)]
     // The Err variant is a full `Response` used to short-circuit directly into the
     // HTTP response path via `?` at every call site. Boxing it would ripple through
     // every construction and every `?` site for a toolchain-lint-only change; not
     // worth the churn here. See clippy::result_large_err.
-    #[allow(clippy::result_large_err)]
+    #[expect(
+        clippy::result_large_err,
+        reason = "the Err is a full Response that every call site returns through ?"
+    )]
     async fn get_cached_range_data(
         range_spec: &RangeSpec,
         overlap: &crate::range_handler::RangeOverlap,
@@ -15067,11 +14383,9 @@ impl HttpProxy {
         // A no-`Range` whole-object serve: a degrade forward then sends no `Range`.
         whole_object: bool,
     ) -> std::result::Result<
-        (Bytes, Option<(u64, u64, usize, f64)>, bool),
+        (Bytes, Option<(u64, u64, usize, f64)>),
         Response<BoxBody<Bytes, hyper::Error>>,
     > {
-        // Track whether data came from RAM cache
-        let mut is_ram_hit = false;
         // Both cache-recovery paths below may need a complete upstream range
         // fetch. Build the request representation once so a cache hole degrades
         // to a miss instead of becoming a response-construction failure. The
@@ -15227,23 +14541,16 @@ impl HttpProxy {
                         merge_result.segments_merged,
                         merge_result.cache_efficiency,
                     )),
-                    merge_result.ram_hit,
                 ));
             }
 
             let data = {
-                // Load data from new storage architecture with RAM cache support
                 match cache_manager
-                    .load_range_data_with_cache(cache_key, cached_range, range_handler)
+                    .load_range_data(cache_key, cached_range, range_handler)
                     .await
                 {
-                    Ok((data, ram_hit)) => {
-                        is_ram_hit = ram_hit;
-                        debug!(
-                            "Loaded range data from {}: {} bytes",
-                            if ram_hit { "RAM" } else { "disk" },
-                            data.len()
-                        );
+                    Ok(data) => {
+                        debug!("Loaded range data from disk: {} bytes", data.len());
                         data
                     }
                     Err(e) if crate::range_handler::is_listed_under_another_version(&e) => {
@@ -15457,7 +14764,10 @@ impl HttpProxy {
                             &cached_etag,
                             injected_if_match,
                             fetched_data.len() as u64,
-                            recovery_fetch_bytes,
+                            &RangeSpec {
+                                start: cached_range.start,
+                                end: cached_range.end,
+                            },
                         );
                         if verdict != RecoveryRefetchVerdict::SameVersion {
                             drop(fetched_data);
@@ -15476,51 +14786,64 @@ impl HttpProxy {
                             .await);
                         }
 
-                        // Cache the fetched range asynchronously
-                        let range_handler_clone = range_handler.clone();
-                        let cache_key_clone = cache_key.to_string();
-                        let start = cached_range.start;
-                        let end = cached_range.end;
-                        let ttl = resolved.get_ttl;
-                        let data_clone = fetched_data.clone();
-                        let s3_headers_clone = s3_response.headers.clone();
-                        let s3_client_clone = s3_client.clone();
-                        // Reuse the once-per-request resolved settings (Req 8.2), combined
-                        // with the size threshold and built-in denylist (rules-win).
-                        let compression_enabled = range_handler
-                            .get_cache_manager()
-                            .effective_compression(resolved, &cache_key_clone, end - start + 1);
+                        // Cache the fetched range asynchronously. The store already gets a
+                        // `Bytes` share of the buffer the response is sliced from.
+                        // One slot of the GET-miss commit backlog, the pool the streamed fills use, taken without
+                        // waiting before anything is copied or spawned and held until the store ends. None free: the
+                        // store is skipped and counted (`note_buffered_fill_backlog_full`) and the response is served
+                        // unchanged.
+                        if let Some(commit_slot) =
+                            crate::disk_cache::try_take_get_miss_commit_slot()
+                        {
+                            let range_handler_clone = range_handler.clone();
+                            let cache_key_clone = cache_key.to_string();
+                            let start = cached_range.start;
+                            let end = cached_range.end;
+                            let ttl = resolved.get_ttl;
+                            let data_clone = fetched_data.clone();
+                            let s3_headers_clone = s3_response.headers.clone();
+                            let s3_client_clone = s3_client.clone();
+                            // Reuse the once-per-request resolved settings (Req 8.2), combined
+                            // with the size threshold and built-in denylist (rules-win).
+                            let compression_enabled = range_handler
+                                .get_cache_manager()
+                                .effective_compression(resolved, &cache_key_clone, end - start + 1);
 
-                        tokio::spawn(async move {
-                            // Use the new method to create ObjectMetadata with all S3 response headers
-                            // Note: extract_object_metadata_from_response already extracts total object size
-                            // from Content-Range header, so we should NOT override content_length
-                            let mut metadata = s3_client_clone
-                                .extract_object_metadata_from_response(&s3_headers_clone);
-                            metadata.upload_state = crate::cache_types::UploadState::Complete;
-                            // cumulative_size tracks how much data we've cached, not total object size
-                            metadata.cumulative_size = end - start + 1;
+                            tokio::spawn(async move {
+                                let _commit_slot = commit_slot;
+                                // Use the new method to create ObjectMetadata with all S3 response headers
+                                // Note: extract_object_metadata_from_response already extracts total object size
+                                // from Content-Range header, so we should NOT override content_length
+                                let mut metadata = s3_client_clone
+                                    .extract_object_metadata_from_response(&s3_headers_clone);
+                                metadata.upload_state = crate::cache_types::UploadState::Complete;
+                                // cumulative_size tracks how much data we've cached, not total object size
+                                metadata.cumulative_size = end - start + 1;
 
-                            if let Err(e) = DiskCacheManager::store_range_shared_witnessed(
-                                range_handler_clone.get_disk_cache_manager(),
-                                &cache_key_clone,
-                                start,
-                                end,
-                                &data_clone,
-                                metadata,
-                                ttl,
-                                compression_enabled,
-                                fill_witness.clone(),
-                                crate::disk_cache::SlotWait::WithinBudget,
-                            )
-                            .await
-                            {
-                                warn!("Failed to cache recovered range {}-{}: {}", start, end, e);
-                            } else {
-                                debug!("Cached recovered range {}-{}", start, end);
-                            }
-                        });
-
+                                if let Err(e) = DiskCacheManager::store_range_shared_witnessed(
+                                    range_handler_clone.get_disk_cache_manager(),
+                                    &cache_key_clone,
+                                    start,
+                                    end,
+                                    data_clone,
+                                    metadata,
+                                    ttl,
+                                    compression_enabled,
+                                    fill_witness.clone(),
+                                )
+                                .await
+                                {
+                                    warn!(
+                                        "Failed to cache recovered range {}-{}: {}",
+                                        start, end, e
+                                    );
+                                } else {
+                                    debug!("Cached recovered range {}-{}", start, end);
+                                }
+                            });
+                        } else {
+                            crate::disk_cache::note_buffered_fill_backlog_full(cache_key);
+                        }
                         fetched_data
                     }
                 }
@@ -15682,9 +15005,6 @@ impl HttpProxy {
                         ));
                     }
 
-                    // Update is_ram_hit based on merge result
-                    is_ram_hit = merge_result.ram_hit;
-
                     (
                         merge_result.data,
                         Some((
@@ -15779,12 +15099,11 @@ impl HttpProxy {
             }
         };
 
-        Ok((range_data, merge_metrics, is_ram_hit))
+        Ok((range_data, merge_metrics))
     }
 
     /// Forward GET/HEAD request to S3 without caching (for non-cacheable operations)
     /// Requirements: 1.4, 1.5, 2.3, 2.4, 3.3, 3.4, 4.3, 4.4, 5.3, 5.4, 6.9, 6.10
-    #[allow(clippy::too_many_arguments)]
     async fn forward_get_head_to_s3_without_caching(
         method: Method,
         uri: hyper::Uri,
@@ -15940,7 +15259,6 @@ impl HttpProxy {
     /// - After completion, waiters serve from cache or fall back to their own S3 fetch
     ///
     /// Requirements: 15.1, 15.2, 15.4, 17.1, 17.2, 17.3, 17.4, 18.4
-    #[allow(clippy::too_many_arguments)]
     pub async fn forward_get_head_with_coordination(
         method: Method,
         uri: hyper::Uri,
@@ -16209,7 +15527,6 @@ impl HttpProxy {
     /// Uses InFlightTracker with part-specific flight keys to coalesce concurrent
     /// requests for the same part of the same object.
     /// Requirements: 12.4, 15.3, 17.1-17.4
-    #[allow(clippy::too_many_arguments)]
     pub async fn forward_part_with_coordination(
         method: Method,
         uri: hyper::Uri,
@@ -16448,8 +15765,6 @@ impl HttpProxy {
     /// Uses InFlightTracker with range-specific flight keys to coalesce concurrent
     /// requests for the same byte range of the same object.
     /// Requirements: 12.3, 15.3, 17.1-17.4
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub async fn forward_range_with_coordination(
         method: Method,
         uri: hyper::Uri,
@@ -16837,7 +16152,6 @@ impl HttpProxy {
     /// waiter wakeup), the call delegates to `forward_get_head_to_s3_and_cache`
     /// with the waiter's signed headers — the waiter's own request reaches
     /// S3 so there is no IAM bypass.
-    #[allow(clippy::too_many_arguments)]
     pub async fn serve_from_cache_validated(
         method: Method,
         uri: hyper::Uri,
@@ -17170,6 +16484,7 @@ impl HttpProxy {
                             config,
                             resolved,
                             proxy_referer,
+                            permit.clone(),
                         )
                         .await
                         .map(|served| {
@@ -17314,6 +16629,7 @@ impl HttpProxy {
                     config,
                     resolved,
                     proxy_referer,
+                    permit.clone(),
                 )
                 .await
             }
@@ -17345,6 +16661,7 @@ impl HttpProxy {
                     config,
                     resolved,
                     proxy_referer,
+                    permit.clone(),
                 )
                 .await
             }
@@ -17364,7 +16681,6 @@ impl HttpProxy {
     /// `None` without a request when the entry is not expired by a write, has no ETag, or the
     /// client sent its own `If-None-Match` or `If-Modified-Since` or signed `If-None-Match`:
     /// the HEAD-miss path then forwards the client's HEAD unchanged.
-    #[allow(clippy::too_many_arguments)]
     async fn revalidate_write_expired_head(
         uri: &Uri,
         host: &str,
@@ -17482,7 +16798,7 @@ impl HttpProxy {
     /// Never for a zero `head_ttl`. Otherwise yes while the key's HEAD entry is
     /// fresh, or, when it has none (an entry cached by a GET), while the entry's age from
     /// being cached or last confirmed by a `304` is within `head_ttl`. With nothing cached the
-    /// range path decides, and it forwards.
+    /// range path decides, and it forwards. Never when the `.meta` cannot be read.
     async fn head_with_range_within_head_ttl(
         cache_manager: &Arc<CacheManager>,
         cache_key: &str,
@@ -17508,7 +16824,9 @@ impl HttpProxy {
                     .unwrap_or(Duration::ZERO)
                     <= head_ttl
             }
-            _ => true,
+            Ok(None) => true,
+            // Unread, the entry's age is unknown, so cached headers do not answer.
+            Err(_) => false,
         }
     }
 
@@ -17570,7 +16888,6 @@ impl HttpProxy {
     /// function; the concurrency limit still bounds admission at the top of
     /// `handle_request`, this path is just not part of the Transfer_Phase
     /// permit's held duration on this rare branch.
-    #[allow(clippy::too_many_arguments)]
     async fn serve_cached_fallback_full(
         method: Method,
         cache_key: &str,
@@ -17584,6 +16901,7 @@ impl HttpProxy {
         config: Arc<Config>,
         resolved: &crate::bucket_settings::ResolvedSettings,
         proxy_referer: &Option<String>,
+        permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
         let total_size = metadata.object_metadata.content_length;
         if total_size == 0 {
@@ -17690,6 +17008,7 @@ impl HttpProxy {
             config,
             resolved,
             proxy_referer,
+            permit.clone(),
         )
         .await
     }
@@ -17700,8 +17019,6 @@ impl HttpProxy {
     /// waiter's `Range: bytes={start}-{end}` header is preserved verbatim
     /// on the conditional, and `If-None-Match` / `If-Modified-Since` are
     /// injected from the cached object's metadata.
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub async fn serve_range_from_cache_validated(
         method: Method,
         uri: hyper::Uri,
@@ -17891,12 +17208,7 @@ impl HttpProxy {
                         cache_key, e
                     );
                 }
-                if let Err(e) = cache_manager.invalidate_ram_ranges(&cache_key).await {
-                    warn!(
-                        "Coalescing range waiter (validated): failed to invalidate stale RAM ranges: cache_key={}, error={}",
-                        cache_key, e
-                    );
-                }
+                cache_manager.invalidate_fill_visibility(&cache_key);
                 // The `304` answers the client's own conditional (`If-None-Match: *`, say),
                 // so it is the client's answer; the invalidation above is the cache's.
                 if client_sent_conditional {
@@ -18296,7 +17608,6 @@ impl HttpProxy {
     }
 
     /// Degraded cache-serve fallback for the range validated-serve helper.
-    #[allow(clippy::too_many_arguments)]
     async fn serve_cached_fallback_range(
         method: Method,
         cache_key: &str,
@@ -18378,7 +17689,6 @@ impl HttpProxy {
     /// Mirror of [`serve_from_cache_validated`] for `?partNumber=N` clients.
     /// Preserves whatever variant the caller sent (part-number query or
     /// part-range header) and injects the validator headers.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn serve_cached_part_validated(
         method: Method,
         uri: hyper::Uri,
@@ -18526,12 +17836,7 @@ impl HttpProxy {
                         cache_key, e
                     );
                 }
-                if let Err(e) = cache_manager.invalidate_ram_ranges(&cache_key).await {
-                    warn!(
-                        "Coalescing part waiter (validated): failed to invalidate stale RAM ranges: cache_key={}, error={}",
-                        cache_key, e
-                    );
-                }
+                cache_manager.invalidate_fill_visibility(&cache_key);
                 return Self::forward_get_head_to_s3_and_cache(
                     method,
                     uri,
@@ -18574,7 +17879,8 @@ impl HttpProxy {
                 cache_manager
                     .record_bucket_cache_access(&cache_key, true, false, &resolved.source)
                     .await;
-                Self::serve_cached_part_response(cached_part, method, uri.path()).await
+                Self::serve_cached_part_response(cached_part, method, uri.path(), permit.clone())
+                    .await
             }
             Ok(response)
                 if response.status == StatusCode::OK
@@ -18636,7 +17942,8 @@ impl HttpProxy {
                 if !Self::waiter_may_serve_stale_on_error(resolved, None) {
                     return Self::convert_s3_response_to_http(response, permit);
                 }
-                Self::serve_cached_part_response(cached_part, method, uri.path()).await
+                Self::serve_cached_part_response(cached_part, method, uri.path(), permit.clone())
+                    .await
             }
             Err(e) => {
                 warn!(
@@ -18652,7 +17959,8 @@ impl HttpProxy {
                 if !Self::waiter_may_serve_stale_on_error(resolved, None) {
                     return Ok(Self::waiter_upstream_failure_response());
                 }
-                Self::serve_cached_part_response(cached_part, method, uri.path()).await
+                Self::serve_cached_part_response(cached_part, method, uri.path(), permit.clone())
+                    .await
             }
         }
     }
@@ -18670,7 +17978,6 @@ impl HttpProxy {
     /// - Anything else: S3's own answer, or `502` with no response. Never the cached part:
     ///   this request is not a coalesced waiter, so the stale-if-error exception does not
     ///   apply.
-    #[allow(clippy::too_many_arguments)]
     async fn revalidate_cached_part(
         method: Method,
         uri: hyper::Uri,
@@ -18737,7 +18044,8 @@ impl HttpProxy {
                 cache_manager
                     .record_bucket_cache_access(&cache_key, true, false, &resolved.source)
                     .await;
-                Self::serve_cached_part_response(cached_part, method, uri.path()).await
+                Self::serve_cached_part_response(cached_part, method, uri.path(), permit.clone())
+                    .await
             }
             Ok(response)
                 if response.status == StatusCode::NOT_MODIFIED
@@ -18757,12 +18065,7 @@ impl HttpProxy {
                         cache_key, e
                     );
                 }
-                if let Err(e) = cache_manager.invalidate_ram_ranges(&cache_key).await {
-                    warn!(
-                        "Part revalidation: failed to invalidate RAM ranges for {}: {}",
-                        cache_key, e
-                    );
-                }
+                cache_manager.invalidate_fill_visibility(&cache_key);
                 if response.status == StatusCode::NOT_MODIFIED {
                     return Self::forward_get_head_to_s3_and_cache(
                         method,
@@ -18808,7 +18111,6 @@ impl HttpProxy {
     ///
     /// Uses TeeStream to simultaneously stream to client and cache in background.
     /// For buffered responses (non-streaming body), caches synchronously.
-    #[allow(clippy::too_many_arguments)]
     pub async fn forward_get_head_to_s3_and_cache(
         method: Method,
         uri: hyper::Uri,
@@ -19260,20 +18562,36 @@ impl HttpProxy {
                             // between response delivery and cache commit sees a miss.
                             let spawn_guard = coordination_guard;
 
-                            // Share the request-concurrency permit into the Commit_Phase task,
-                            // alongside spawn_guard, so it releases only once both the response
-                            // body and this cache-write/commit task have finished (TCA 2.1, 2.3).
-                            let spawn_permit = permit.clone();
-
+                            // A slot in the GET-miss commit backlog, taken without waiting, in
+                            // place of a share of the request-concurrency permit: the response
+                            // body alone holds that, so a finished request holds no permit while
+                            // its commit waits on the cache volume. With every slot held, the
+                            // response is served whole and its bytes are not cached.
+                            let commit_slot = crate::disk_cache::try_take_get_miss_commit_slot();
                             tokio::spawn(async move {
-                                // Held for the task's lifetime; dropped at task exit, releasing
-                                // this share of the Owned_Permit (TCA 2.2, 2.5).
-                                let _spawn_permit = spawn_permit;
+                                // Held for the task's lifetime: the cache write and the commit.
+                                let Some(_commit_slot) = commit_slot else {
+                                    crate::disk_cache::note_get_miss_commit_backlog_full(
+                                        &cache_key_clone,
+                                    );
+                                    // The tee stops copying to a closed channel and keeps
+                                    // streaming to the client.
+                                    drop(cache_rx);
+                                    if let Some(guard) = spawn_guard {
+                                        guard.complete_error(
+                                            "GET-miss commit backlog full".to_string(),
+                                        );
+                                    }
+                                    return;
+                                };
                                 // Check if this is a part-number request (needs special handling)
                                 let is_part_request = Self::names_a_part(&uri_clone);
 
                                 // Use incremental writes for regular GET responses with known content_length
-                                #[allow(clippy::unnecessary_unwrap)]
+                                #[expect(
+                                    clippy::unnecessary_unwrap,
+                                    reason = "the is_some test is one term of a three-term condition that an if-let would split"
+                                )]
                                 if !is_part_request
                                     && cache_content_length.is_some()
                                     && cache_content_length.unwrap() > 0
@@ -19752,8 +19070,6 @@ impl HttpProxy {
     /// - Requirement 2.3: Do not attempt to fetch missing ranges separately
     /// - Requirement 2.4: Stream response to client
     /// - Requirement 3.1, 3.2, 3.3: Selectively cache only missing portions
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     async fn forward_signed_range_request(
         method: Method,
         uri: hyper::Uri,
@@ -19897,8 +19213,6 @@ impl HttpProxy {
     }
 
     /// Handle S3 response for signed range request (extracted for retry logic)
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     async fn handle_signed_range_s3_response(
         s3_response: crate::s3_client::S3Response,
         cache_key: String,
@@ -19972,16 +19286,29 @@ impl HttpProxy {
                         // flight key remains registered until the cache entry is committed.
                         let spawn_guard = coordination_guard;
 
-                        // Share the request-concurrency permit into this Commit_Phase task
-                        // (TCA 2.1, 2.3); it releases only once both the response body and
-                        // this cache-write/commit task have finished.
-                        let spawn_permit = permit.clone();
+                        // A slot in the GET-miss commit backlog, taken without waiting, in place
+                        // of a share of the request-concurrency permit: the response body alone
+                        // holds that, so a finished request holds no permit while its commit
+                        // waits on the cache volume. With every slot held, the response is
+                        // served whole and its bytes are not cached.
+                        let commit_slot = crate::disk_cache::try_take_get_miss_commit_slot();
 
                         // Spawn background task to incrementally write cache data as chunks arrive
                         tokio::spawn(async move {
-                            // Held for the task's lifetime; dropped at task exit, releasing
-                            // this share of the Owned_Permit (TCA 2.2, 2.5).
-                            let _spawn_permit = spawn_permit;
+                            // Held for the task's lifetime: the cache write and the commit.
+                            let Some(_commit_slot) = commit_slot else {
+                                crate::disk_cache::note_get_miss_commit_backlog_full(
+                                    &cache_key_clone,
+                                );
+                                // The tee stops copying to a closed channel and keeps
+                                // streaming to the client.
+                                drop(cache_rx);
+                                if let Some(guard) = spawn_guard {
+                                    guard
+                                        .complete_error("GET-miss commit backlog full".to_string());
+                                }
+                                return;
+                            };
                             let start = range_spec_clone.start;
                             let end = range_spec_clone.end;
 
@@ -20230,73 +19557,14 @@ impl HttpProxy {
                         )
                         .unwrap());
                 }
-                Some(S3ResponseBody::Buffered(bytes)) => {
-                    // Buffered response - cache asynchronously to avoid blocking client
-                    // A 206 is cached only when its Content-Range fits `range_spec`, and a
-                    // 200 only when it is the whole object; see `content_range_fits_range_spec`
-                    // and `whole_object_200_fits_range_spec`. Otherwise the client still gets
-                    // S3's response and nothing is cached.
-                    if !overlap.missing_ranges.is_empty()
-                        && etag.is_some()
-                        && (if status == StatusCode::PARTIAL_CONTENT {
-                            content_range_fits_range_spec(&s3_response.headers, &range_spec)
-                        } else {
-                            whole_object_200_fits_range_spec(&s3_response.headers, &range_spec)
-                        })
-                    {
-                        let disk_cache = Arc::clone(range_handler.get_disk_cache_manager());
-                        let cache_key_clone = cache_key.clone();
-                        let range_spec_clone = range_spec.clone();
-                        let ttl = resolved.get_ttl;
-                        let bytes_clone = bytes.clone();
-
-                        // Extract complete object metadata from S3 response headers to preserve all headers
-                        let object_metadata =
-                            s3_client.extract_object_metadata_from_response(&s3_response.headers);
-
-                        // Spawn background task to cache data without blocking client. The
-                        // request-path eviction preflight was removed under D2
-                        // (cache-eviction-at-scale design-review-2026-08-30): background
-                        // eviction now triggers at `eviction_trigger_percent` off the
-                        // consolidation cycle. See `CacheManager::enforce_disk_cache_limits`.
-                        // Spec: cache-eviction-at-scale. Requirements: 2.4.
-                        //
-                        // The store runs inside `disk_cache.write()`, so it must not wait on
-                        // the key's slot lock: a contended slot skips caching this fill
-                        // rather than holding the RwLock for the lock-wait budget.
-                        tokio::spawn(async move {
-                            if let Err(e) = DiskCacheManager::store_range_shared_witnessed(
-                                &disk_cache,
-                                &cache_key_clone,
-                                range_spec_clone.start,
-                                range_spec_clone.end,
-                                &bytes_clone,
-                                object_metadata,
-                                ttl,
-                                compression_enabled,
-                                fill_witness.clone(),
-                                crate::disk_cache::SlotWait::TryOnce,
-                            )
-                            .await
-                            {
-                                warn!(
-                                    "Failed to cache signed range response: cache_key={}, error={}",
-                                    cache_key_clone, e
-                                );
-                            } else {
-                                debug!(
-                                            "Cached signed range response: cache_key={}, range={}-{}, size={}",
-                                            cache_key_clone, range_spec_clone.start, range_spec_clone.end, bytes_clone.len()
-                                        );
-                            }
-                        });
-                    }
-
-                    // Buffered path: data is already available, complete guard now
+                // Production fetches this response with `allow_streaming = true`
+                // (`forward_signed_range_request`), so S3's body is streamed. Only a test
+                // stub hands back a buffered one, which is served as it came, uncached.
+                body => {
+                    // Nothing is cached, so the guard completes now.
                     if let Some(guard) = coordination_guard {
                         guard.complete_success();
                     }
-
                     let mut response_builder = Response::builder().status(status);
                     for (key, value) in &s3_response.headers {
                         // Skip checksum headers since they apply to the full object, not the range
@@ -20315,50 +19583,15 @@ impl HttpProxy {
                                 response_builder.header(key.as_str(), value.as_str());
                         }
                     }
-
-                    return Ok(response_builder
-                        .body(
-                            crate::permit_body::PermitBody::new(
-                                Full::new(bytes).map_err(|never| match never {}),
-                                permit,
-                            )
-                            .boxed(),
+                    let body = match body {
+                        Some(body) => Self::s3_body_to_box_body(body, permit),
+                        None => crate::permit_body::PermitBody::new(
+                            Full::new(Bytes::new()).map_err(|never| match never {}),
+                            permit,
                         )
-                        .unwrap());
-                }
-                None => {
-                    // No body in response — complete guard since nothing to cache
-                    if let Some(guard) = coordination_guard {
-                        guard.complete_success();
-                    }
-                    // No body in response
-                    let mut response_builder = Response::builder().status(status);
-                    for (key, value) in &s3_response.headers {
-                        // Skip checksum headers since they apply to the full object, not the range
-                        let key_lower = key.to_lowercase();
-                        if !matches!(
-                            key_lower.as_str(),
-                            "x-amz-checksum-crc32"
-                                | "x-amz-checksum-crc32c"
-                                | "x-amz-checksum-sha1"
-                                | "x-amz-checksum-sha256"
-                                | "x-amz-checksum-crc64nvme"
-                                | "x-amz-checksum-type"
-                                | "content-md5"
-                        ) {
-                            response_builder =
-                                response_builder.header(key.as_str(), value.as_str());
-                        }
-                    }
-                    return Ok(response_builder
-                        .body(
-                            crate::permit_body::PermitBody::new(
-                                Full::new(Bytes::new()).map_err(|never| match never {}),
-                                permit,
-                            )
-                            .boxed(),
-                        )
-                        .unwrap());
+                        .boxed(),
+                    };
+                    return Ok(response_builder.body(body).unwrap());
                 }
             }
         }
@@ -20376,8 +19609,6 @@ impl HttpProxy {
     }
 
     /// Forward range request to S3 and merge with cached data
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     async fn forward_range_request_to_s3(
         method: Method,
         uri: hyper::Uri,
@@ -20547,10 +19778,7 @@ impl HttpProxy {
         // so no fetched segment is in memory. A GET takes the streamed cache-miss path
         // for the whole requested range instead, which stores it as one
         // covering range; anything else is forwarded uncached.
-        if !may_materialise(
-            range_spec.end - range_spec.start + 1,
-            &overlap.cached_ranges,
-        ) {
+        if !may_materialise(range_spec.len(), &overlap.cached_ranges) {
             note_buffered_serve_degraded(BufferedServeDegradeReason::ForwardPartialCacheMerge);
             // `method` is the request's; this function is reached only for cacheable
             // GET/HEAD range requests, but the bypass and read-cache gates are rechecked
@@ -20616,6 +19844,29 @@ impl HttpProxy {
             .await;
         }
 
+        // Admission_Check before buffering: the merge holds the fetched holes and then the
+        // merged range, each at most the requested length, so the requested length is reserved
+        // before any hole is fetched. A refusal is a Shed_Response (`503 SlowDown`) sent before
+        // any upstream connection opens. The reservation rides on the response body until it is
+        // sent. The merge's complete-refetch fallback claims through it, so the request counts
+        // once. A hole's store keeps a `Bytes` share past the response under its GET-miss
+        // commit backlog slot, not under this reservation.
+        let merge_bytes = range_spec.len();
+        let ledger = s3_client.get_inflight_ledger();
+        let Some(mut merge_reservation) = ledger.try_reserve(merge_bytes) else {
+            if let Some(guard) = coordination_guard {
+                guard.complete_error(
+                    "partial-cache merge refused by the in-flight memory ceiling".to_string(),
+                );
+            }
+            return Ok(Self::proxy_error_to_response(
+                &crate::ProxyError::InflightCeilingExceeded {
+                    ceiling_bytes: ledger.ceiling_bytes(),
+                    requested_bytes: merge_bytes,
+                },
+            ));
+        };
+
         // Partially cached case - consolidate missing ranges - Requirement 1.2
         // Note: Partial cache hits still require buffering to merge cached + fetched data
         debug!(
@@ -20664,6 +19915,7 @@ impl HttpProxy {
                 hedge_budget.as_ref(),
                 resolved.hedge_trigger_after,
                 max_inflight_fraction,
+                merge_reservation.held_bytes(),
             )
             .await
         {
@@ -20716,50 +19968,74 @@ impl HttpProxy {
                     .await;
                 }
 
-                // Cache fetched ranges for future requests - Requirement 1.4
-                for (fetched_spec, fetched_data, response_headers) in &fetched_ranges {
-                    // Use the new method to create ObjectMetadata with all S3 response headers
-                    // Note: extract_object_metadata_from_response already extracts total object size
-                    // from Content-Range header, so we should NOT override content_length
-                    let mut object_metadata =
-                        s3_client.extract_object_metadata_from_response(response_headers);
-                    object_metadata.upload_state = crate::cache_types::UploadState::Complete;
-                    // cumulative_size tracks how much data we've cached, not total object size
-                    object_metadata.cumulative_size = fetched_spec.end - fetched_spec.start + 1;
-
-                    // Spawn async cache write to avoid blocking response
+                // Cache fetched ranges for future requests - Requirement 1.4. The request's
+                // holes are stored one after another in one task, as they run one at a time
+                // under the `DiskCacheManager` write lock anyway, so the request takes one slot.
+                // Each store gets a `Bytes` share of the fetched segment the merge below reads,
+                // not a copy.
+                // One slot of the GET-miss commit backlog, the pool the streamed fills use, taken without
+                // waiting before anything is copied or spawned and held until the store ends. None free: the
+                // store is skipped and counted (`note_buffered_fill_backlog_full`) and the response is served
+                // unchanged.
+                if let Some(commit_slot) = crate::disk_cache::try_take_get_miss_commit_slot() {
+                    let stores: Vec<_> = fetched_ranges
+                        .iter()
+                        .map(|(fetched_spec, fetched_data, response_headers)| {
+                            // Use the new method to create ObjectMetadata with all S3 response headers
+                            // Note: extract_object_metadata_from_response already extracts total object size
+                            // from Content-Range header, so we should NOT override content_length
+                            let mut object_metadata =
+                                s3_client.extract_object_metadata_from_response(response_headers);
+                            object_metadata.upload_state =
+                                crate::cache_types::UploadState::Complete;
+                            // cumulative_size tracks how much data we've cached, not total object size
+                            object_metadata.cumulative_size =
+                                fetched_spec.end - fetched_spec.start + 1;
+                            // Reuse the once-per-request resolved settings (Req 8.2), combined
+                            // with the size threshold and built-in denylist (rules-win).
+                            let compression_enabled =
+                                range_handler.get_cache_manager().effective_compression(
+                                    resolved,
+                                    &cache_key,
+                                    fetched_spec.end - fetched_spec.start + 1,
+                                );
+                            (
+                                fetched_spec.start,
+                                fetched_spec.end,
+                                fetched_data.clone(),
+                                object_metadata,
+                                compression_enabled,
+                            )
+                        })
+                        .collect();
                     let range_handler_clone = range_handler.clone();
                     let cache_key_clone = cache_key.clone();
-                    let start = fetched_spec.start;
-                    let end = fetched_spec.end;
-                    let data_clone = fetched_data.to_vec();
                     let ttl = resolved.get_ttl;
-                    // Reuse the once-per-request resolved settings (Req 8.2), combined
-                    // with the size threshold and built-in denylist (rules-win).
-                    let compression_enabled = range_handler
-                        .get_cache_manager()
-                        .effective_compression(resolved, &cache_key_clone, end - start + 1);
                     let fill_witness = fill_witness.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = DiskCacheManager::store_range_shared_witnessed(
-                            range_handler_clone.get_disk_cache_manager(),
-                            &cache_key_clone,
-                            start,
-                            end,
-                            &data_clone,
-                            object_metadata,
-                            ttl,
-                            compression_enabled,
-                            fill_witness.clone(),
-                            crate::disk_cache::SlotWait::WithinBudget,
-                        )
-                        .await
-                        {
-                            warn!("Failed to cache fetched range {}-{}: {}", start, end, e);
-                        } else {
-                            debug!("Cached fetched range {}-{}", start, end);
+                        let _commit_slot = commit_slot;
+                        for (start, end, data, object_metadata, compression_enabled) in stores {
+                            if let Err(e) = DiskCacheManager::store_range_shared_witnessed(
+                                range_handler_clone.get_disk_cache_manager(),
+                                &cache_key_clone,
+                                start,
+                                end,
+                                data,
+                                object_metadata,
+                                ttl,
+                                compression_enabled,
+                                fill_witness.clone(),
+                            )
+                            .await
+                            {
+                                warn!("Failed to cache fetched range {}-{}: {}", start, end, e);
+                            } else {
+                                debug!("Cached fetched range {}-{}", start, end);
+                            }
                         }
                     });
+                } else {
+                    crate::disk_cache::note_buffered_fill_backlog_full(&cache_key);
                 }
 
                 // Merge cached and fetched ranges with comprehensive error handling - Requirements 1.5, 2.1, 2.5, 8.2
@@ -20770,7 +20046,7 @@ impl HttpProxy {
                 );
 
                 // Use merge_ranges_with_fallback for robust error handling
-                match range_handler
+                let merge_outcome = range_handler
                     .merge_ranges_with_fallback(
                         &cache_key,
                         &range_spec,
@@ -20780,15 +20056,12 @@ impl HttpProxy {
                         &host,
                         &uri,
                         &headers,
-                        // This path holds no reservation of its own — the
-                        // partial-cache merge buffers cached plus fetched
-                        // segments without an enclosing Admission_Check — so a
-                        // fallback fetch here must reserve for itself. Unlike the
-                        // two cached-serve callers, there is nothing to reuse.
-                        None,
+                        // The fallback's complete refetch claims through the merge's
+                        // reservation, so the request counts once, at the larger size.
+                        Some(&mut merge_reservation),
                     )
-                    .await
-                {
+                    .await;
+                match merge_outcome {
                     Ok(merge_result) => {
                         // Build 206 Partial Content response
                         let content_length = merge_result.data.len() as u64;
@@ -20852,11 +20125,44 @@ impl HttpProxy {
                                     )
                                     .await);
                                 }
-                                _ => {
-                                    // Fallback: use range size (incorrect but prevents errors)
-                                    warn!("Could not determine total object size for Content-Range header in merge scenario, using range size as fallback");
-                                    range_spec.end - range_spec.start + 1
-                                }
+                                // No document of the label (gone, unreadable or unparseable):
+                                // the gap responses' `Content-Range` states the label's length,
+                                // else nothing does and the request is forwarded uncached.
+                                _ => match Self::merge_total_from_gap_responses(
+                                    &fetched_ranges,
+                                    &range_spec,
+                                ) {
+                                    Some(total) => {
+                                        debug!("Using total object size from the hole fetch's content-range in merge: {} bytes", total);
+                                        total
+                                    }
+                                    None => {
+                                        if let Some(guard) = coordination_guard {
+                                            guard.complete_error(
+                                                "merged range's object length is unknown"
+                                                    .to_string(),
+                                            );
+                                        }
+                                        return Ok(Self::forward_on_version_disagreement(
+                                            method,
+                                            &cache_key,
+                                            "no document or hole response states the object's length",
+                                            &label,
+                                            s3_client,
+                                            &host,
+                                            &uri.to_string(),
+                                            Self::client_request_headers(
+                                                headers,
+                                                synthesized_full_object,
+                                                &range_spec,
+                                            ),
+                                            (!synthesized_full_object).then_some(&range_spec),
+                                            proxy_referer,
+                                            permit,
+                                        )
+                                        .await);
+                                    }
+                                },
                             },
                         };
 
@@ -20867,8 +20173,7 @@ impl HttpProxy {
                         // status the client never asked for. Build a `200` with no
                         // `content-range` instead. `content_length` is the merged body's
                         // own length, which for a synthesized full-object range IS the
-                        // object length — preferred over `total_object_size`, whose
-                        // fallback arm above is the range size rather than a read figure.
+                        // object length.
                         let mut response_builder = if synthesized_full_object {
                             debug!(
                                 "Synthesized full-object merge: answering 200 with no content-range, {} bytes",
@@ -20905,17 +20210,22 @@ impl HttpProxy {
                             }
                         }
 
-                        // For HEAD requests, don't include body
-                        let response_body = if method == Method::HEAD {
-                            Full::new(Bytes::new())
-                                .map_err(|never| match never {})
-                                .boxed()
+                        // For HEAD requests, don't include body. The reservation and the
+                        // request permit ride on the body until hyper has sent it:
+                        // `ChunkedBytes`, not `Full`, because a single-frame body is dropped,
+                        // with what it carries, at hyper's first poll.
+                        let response_bytes = if method == Method::HEAD {
+                            Bytes::new()
                         } else {
-                            Full::new(merge_result.data)
-                                .map_err(|never| match never {})
-                                .boxed()
+                            merge_result.data
                         };
-
+                        let response_body = crate::permit_body::PermitBody::new(
+                            crate::permit_body::ChunkedBytes::new(response_bytes)
+                                .map_err(|never| match never {}),
+                            permit,
+                        )
+                        .with_reservation(merge_reservation)
+                        .boxed();
                         // Partial-cache path: response is built from buffered data,
                         // background range-fill tasks are best-effort.
                         // Complete the coordination guard now.
@@ -21085,7 +20395,6 @@ impl HttpProxy {
     /// The TeeStream wrapper sends data to both:
     /// 1. The client (immediately, as bytes arrive)
     /// 2. A background task that accumulates and caches the data
-    #[allow(clippy::too_many_arguments)]
     async fn stream_range_from_s3_with_caching(
         method: Method,
         uri: hyper::Uri,
@@ -21319,7 +20628,6 @@ impl HttpProxy {
     }
 
     /// Fetch complete range from S3 as fallback when merge fails
-    #[allow(clippy::too_many_arguments)]
     async fn fetch_complete_range_from_s3(
         method: Method,
         uri: hyper::Uri,
@@ -22310,7 +21618,6 @@ impl HttpProxy {
     /// ([`crate::bulk_write_invalidation::form_post_response_cache_key`]); a `5xx` or
     /// failed forward with no readable key is logged at ERROR. The forward and
     /// the invalidation run in their own task, so a client disconnect does not cancel them.
-    #[allow(clippy::too_many_arguments)]
     async fn forward_form_post(
         req: Request<hyper::body::Incoming>,
         host: String,
@@ -22958,13 +22265,11 @@ mod tests {
         assert_eq!(request_metrics.total_requests, 1);
     }
 
-    /// Both shed reasons must be indistinguishable to the client.
-    ///
-    /// The ledger (Phase D) sheds through the same builder as the concurrency limit, so
-    /// a client cannot tell which limit rejected it and retries identically either way.
+    /// The in-flight ledger's rejection and the permit shed are one response to a client, so
+    /// it cannot tell which limit rejected it and retries identically either way.
     #[tokio::test]
-    async fn test_shed_reasons_produce_identical_client_response() {
-        let concurrency = HttpProxy::shed_request(
+    async fn the_ledger_rejection_and_the_permit_shed_are_one_client_response() {
+        let permit = HttpProxy::shed_request(
             ShedReason::ConcurrencyLimit {
                 max_concurrent_requests: 200,
             },
@@ -22972,20 +22277,35 @@ mod tests {
             std::time::Instant::now(),
         )
         .await;
-        let ledger = HttpProxy::shed_request(
-            ShedReason::MemoryCeiling {
+        let ledger =
+            HttpProxy::proxy_error_to_response(&crate::ProxyError::InflightCeilingExceeded {
                 ceiling_bytes: 1024,
                 requested_bytes: 4096,
-            },
-            None,
-            std::time::Instant::now(),
-        )
-        .await;
-
-        assert_eq!(concurrency.status(), ledger.status());
-        assert_eq!(concurrency.headers(), ledger.headers());
+            });
+        let (permit_head, ledger_head) = (permit.status(), ledger.status());
+        let (permit_headers, ledger_headers) = (permit.headers().clone(), ledger.headers().clone());
+        // The `RequestId` is generated per response; the rest of the body must match.
+        let body = |response: Response<BoxBody<Bytes, hyper::Error>>| async move {
+            let text = String::from_utf8(
+                response
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            )
+            .unwrap();
+            let start = text.find("<RequestId>").expect("a RequestId element");
+            let end =
+                text.find("</RequestId>").expect("a closing RequestId") + "</RequestId>".len();
+            format!("{}{}", &text[..start], &text[end..])
+        };
+        assert_eq!(
+            (permit_head, permit_headers, body(permit).await),
+            (ledger_head, ledger_headers, body(ledger).await)
+        );
     }
-
     #[tokio::test]
     async fn test_upstream_tls_validation_failure_maps_to_non_retryable_400() {
         // Validates: Requirements 4.1, 4.2, 4.3 (Property 5)
@@ -23376,194 +22696,6 @@ mod tests {
         assert!(!HttpProxy::has_sse_c_headers(&headers));
     }
 
-    // ========================================================================
-    // Mode B: evaluate_client_conditions_against_cache (cache-local evaluation)
-    // ========================================================================
-
-    fn eval_headers(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
-    }
-
-    #[test]
-    fn eval_if_match_strong_matching_etag_is_fresh() {
-        let headers = eval_headers(&[("if-match", "\"abc\"")]);
-        let r = HttpProxy::evaluate_client_conditions_against_cache(
-            &Method::GET,
-            &headers,
-            Some("\"abc\""),
-            Some("Wed, 21 Oct 2015 07:28:00 GMT"),
-        );
-        assert_eq!(r, ConditionalEvalResult::Fresh);
-    }
-
-    #[test]
-    fn eval_if_match_mismatch_is_412() {
-        let headers = eval_headers(&[("if-match", "\"abc\"")]);
-        let r = HttpProxy::evaluate_client_conditions_against_cache(
-            &Method::GET,
-            &headers,
-            Some("\"xyz\""),
-            None,
-        );
-        assert_eq!(r, ConditionalEvalResult::PreconditionFailed);
-    }
-
-    #[test]
-    fn eval_if_match_star_matches_any() {
-        let headers = eval_headers(&[("if-match", "*")]);
-        let r = HttpProxy::evaluate_client_conditions_against_cache(
-            &Method::GET,
-            &headers,
-            Some("\"abc\""),
-            None,
-        );
-        assert_eq!(r, ConditionalEvalResult::Fresh);
-    }
-
-    #[test]
-    fn eval_if_match_weak_cached_etag_is_never_strong_match() {
-        // A weak cached ETag can never satisfy If-Match (strong compare) per RFC 7232 §2.3.2.
-        let headers = eval_headers(&[("if-match", "\"abc\"")]);
-        let r = HttpProxy::evaluate_client_conditions_against_cache(
-            &Method::GET,
-            &headers,
-            Some("W/\"abc\""),
-            None,
-        );
-        assert_eq!(r, ConditionalEvalResult::PreconditionFailed);
-    }
-
-    #[test]
-    fn eval_if_match_missing_cached_etag_falls_back() {
-        let headers = eval_headers(&[("if-match", "\"abc\"")]);
-        let r =
-            HttpProxy::evaluate_client_conditions_against_cache(&Method::GET, &headers, None, None);
-        assert_eq!(r, ConditionalEvalResult::FallbackToForward);
-    }
-
-    #[test]
-    fn eval_if_none_match_matching_get_is_304() {
-        let headers = eval_headers(&[("if-none-match", "\"abc\"")]);
-        let r = HttpProxy::evaluate_client_conditions_against_cache(
-            &Method::GET,
-            &headers,
-            Some("\"abc\""),
-            None,
-        );
-        assert_eq!(r, ConditionalEvalResult::NotModified);
-    }
-
-    #[test]
-    fn eval_if_none_match_weak_comparison_matches() {
-        // Weak compare: W/"abc" matches "abc" per RFC 7232 §2.3.2.
-        let headers = eval_headers(&[("if-none-match", "W/\"abc\"")]);
-        let r = HttpProxy::evaluate_client_conditions_against_cache(
-            &Method::GET,
-            &headers,
-            Some("\"abc\""),
-            None,
-        );
-        assert_eq!(r, ConditionalEvalResult::NotModified);
-    }
-
-    #[test]
-    fn eval_if_none_match_mismatch_is_fresh() {
-        let headers = eval_headers(&[("if-none-match", "\"abc\"")]);
-        let r = HttpProxy::evaluate_client_conditions_against_cache(
-            &Method::GET,
-            &headers,
-            Some("\"xyz\""),
-            None,
-        );
-        assert_eq!(r, ConditionalEvalResult::Fresh);
-    }
-
-    #[test]
-    fn eval_if_none_match_star_matches() {
-        // * matches any current representation.
-        let headers = eval_headers(&[("if-none-match", "*")]);
-        let r = HttpProxy::evaluate_client_conditions_against_cache(
-            &Method::GET,
-            &headers,
-            Some("\"abc\""),
-            None,
-        );
-        assert_eq!(r, ConditionalEvalResult::NotModified);
-    }
-
-    #[test]
-    fn eval_if_modified_since_not_modified_is_304() {
-        let headers = eval_headers(&[("if-modified-since", "Wed, 21 Oct 2015 07:28:00 GMT")]);
-        let r = HttpProxy::evaluate_client_conditions_against_cache(
-            &Method::GET,
-            &headers,
-            Some("\"abc\""),
-            Some("Wed, 21 Oct 2015 07:28:00 GMT"), // equal
-        );
-        assert_eq!(r, ConditionalEvalResult::NotModified);
-    }
-
-    #[test]
-    fn eval_if_modified_since_modified_is_fresh() {
-        let headers = eval_headers(&[("if-modified-since", "Wed, 21 Oct 2015 07:28:00 GMT")]);
-        let r = HttpProxy::evaluate_client_conditions_against_cache(
-            &Method::GET,
-            &headers,
-            Some("\"abc\""),
-            Some("Thu, 22 Oct 2015 07:28:00 GMT"), // later
-        );
-        assert_eq!(r, ConditionalEvalResult::Fresh);
-    }
-
-    #[test]
-    fn eval_if_unmodified_since_stale_cache_is_412() {
-        let headers = eval_headers(&[("if-unmodified-since", "Wed, 21 Oct 2015 07:28:00 GMT")]);
-        let r = HttpProxy::evaluate_client_conditions_against_cache(
-            &Method::GET,
-            &headers,
-            None,
-            Some("Thu, 22 Oct 2015 07:28:00 GMT"), // later = precondition failed
-        );
-        assert_eq!(r, ConditionalEvalResult::PreconditionFailed);
-    }
-
-    #[test]
-    fn eval_if_match_present_overrides_if_unmodified_since() {
-        // Per RFC 7232 §6: when If-Match is present, If-Unmodified-Since is ignored.
-        let headers = eval_headers(&[
-            ("if-match", "\"abc\""),
-            ("if-unmodified-since", "Wed, 21 Oct 2015 07:28:00 GMT"),
-        ]);
-        let r = HttpProxy::evaluate_client_conditions_against_cache(
-            &Method::GET,
-            &headers,
-            Some("\"abc\""),
-            Some("Thu, 22 Oct 2015 07:28:00 GMT"), // would 412 via If-Unmodified-Since
-        );
-        // If-Match passes, If-Unmodified-Since is skipped, Fresh.
-        assert_eq!(r, ConditionalEvalResult::Fresh);
-    }
-
-    #[test]
-    fn eval_if_none_match_present_overrides_if_modified_since() {
-        // Per RFC 7232 §6: If-None-Match overrides If-Modified-Since.
-        let headers = eval_headers(&[
-            ("if-none-match", "\"abc\""),
-            ("if-modified-since", "Wed, 21 Oct 2015 07:28:00 GMT"),
-        ]);
-        // Cached ETag mismatches → If-None-Match produces Fresh; If-Modified-Since skipped.
-        let r = HttpProxy::evaluate_client_conditions_against_cache(
-            &Method::GET,
-            &headers,
-            Some("\"different\""),
-            Some("Wed, 21 Oct 2015 07:28:00 GMT"),
-        );
-        assert_eq!(r, ConditionalEvalResult::Fresh);
-    }
-
     #[test]
     fn strip_etag_quotes_edge_cases() {
         // Normal cases.
@@ -23593,7 +22725,7 @@ mod tests {
             entries,
             vec![
                 super::ETagEntry::Strong("abc".to_string()),
-                super::ETagEntry::Weak("def".to_string()),
+                super::ETagEntry::Weak,
                 super::ETagEntry::Strong("ghi".to_string()),
             ]
         );
@@ -23663,117 +22795,11 @@ mod tests {
     }
 
     #[test]
-    fn etag_list_weak_match_finds_weak_entry() {
-        assert!(super::etag_list_weak_match(
-            "\"abc\", W/\"def\", \"ghi\"",
-            "\"def\""
-        ));
-    }
-
-    #[test]
-    fn etag_list_weak_match_cross_strength() {
-        // Weak match: W/"abc" in list matches strong "abc" target
-        assert!(super::etag_list_weak_match("W/\"abc\"", "\"abc\""));
-        // Weak match: "abc" in list matches weak W/"abc" target
-        assert!(super::etag_list_weak_match("\"abc\"", "W/\"abc\""));
-    }
-
-    #[test]
-    fn etag_list_weak_match_wildcard() {
-        assert!(super::etag_list_weak_match("*", "\"anything\""));
-    }
-
-    #[test]
     fn etag_list_no_match() {
         assert!(!super::etag_list_strong_match(
             "\"abc\", \"def\"",
             "\"xyz\""
         ));
-        assert!(!super::etag_list_weak_match("\"abc\", \"def\"", "\"xyz\""));
-    }
-
-    #[test]
-    fn eval_if_none_match_unquoted_client_etag_matches_quoted_cache() {
-        // Reproduces the real AWS-CLI-on-the-wire case: client sends
-        // `If-None-Match: e0b1...3f3` (unquoted), cached etag stored as
-        // `"e0b1...3f3"` (quoted). Must evaluate to 304 Not Modified.
-        let headers = eval_headers(&[("if-none-match", "e0b1d12fd86284b73d5b40c144e373f3")]);
-        let r = HttpProxy::evaluate_client_conditions_against_cache(
-            &Method::GET,
-            &headers,
-            Some("\"e0b1d12fd86284b73d5b40c144e373f3\""),
-            None,
-        );
-        assert_eq!(r, ConditionalEvalResult::NotModified);
-    }
-
-    #[test]
-    fn test_has_conditional_headers_if_match() {
-        let mut headers = HashMap::new();
-        headers.insert("if-match".to_string(), "\"etag123\"".to_string());
-
-        assert!(HttpProxy::has_conditional_headers(&headers));
-    }
-
-    #[test]
-    fn test_has_conditional_headers_if_none_match() {
-        let mut headers = HashMap::new();
-        headers.insert("if-none-match".to_string(), "\"etag123\"".to_string());
-
-        assert!(HttpProxy::has_conditional_headers(&headers));
-    }
-
-    #[test]
-    fn test_has_conditional_headers_if_modified_since() {
-        let mut headers = HashMap::new();
-        headers.insert(
-            "if-modified-since".to_string(),
-            "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
-        );
-
-        assert!(HttpProxy::has_conditional_headers(&headers));
-    }
-
-    #[test]
-    fn test_has_conditional_headers_if_unmodified_since() {
-        let mut headers = HashMap::new();
-        headers.insert(
-            "if-unmodified-since".to_string(),
-            "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
-        );
-
-        assert!(HttpProxy::has_conditional_headers(&headers));
-    }
-
-    #[test]
-    fn test_has_conditional_headers_multiple() {
-        let mut headers = HashMap::new();
-        headers.insert("if-match".to_string(), "\"etag123\"".to_string());
-        headers.insert(
-            "if-modified-since".to_string(),
-            "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
-        );
-
-        assert!(HttpProxy::has_conditional_headers(&headers));
-    }
-
-    #[test]
-    fn test_has_conditional_headers_none() {
-        let mut headers = HashMap::new();
-        headers.insert(
-            "authorization".to_string(),
-            "AWS4-HMAC-SHA256 ...".to_string(),
-        );
-        headers.insert("content-type".to_string(), "application/json".to_string());
-
-        assert!(!HttpProxy::has_conditional_headers(&headers));
-    }
-
-    #[test]
-    fn test_has_conditional_headers_empty() {
-        let headers = HashMap::new();
-
-        assert!(!HttpProxy::has_conditional_headers(&headers));
     }
 
     #[test]
@@ -25469,372 +24495,11 @@ mod head_listing_one_read_tests {
         }
     }
 
-    /// Fixture: one stored range per `extents` entry, on disk and in the consolidated
-    /// `.meta`; then every `.bin` removed, so no disk tier can serve the key; then a RAM entry
-    /// keyed by `ram` holding bytes (`b'R'`) the disk copy never had (`b'D'`). A body of
-    /// `b'R'` therefore proves the read took a RAM arm.
-    async fn ram_access_fixture(
-        key: &str,
-        extents: &[(u64, u64)],
-        ram: (u64, u64),
-    ) -> (TempDir, Arc<CacheManager>, Arc<RangeHandler>) {
-        let dir = TempDir::new().unwrap();
-        for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
-            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
-        }
-        let mut manager =
-            CacheManager::new_with_defaults(dir.path().to_path_buf(), true, 64 * 1024 * 1024);
-        manager.set_ram_cache_verification_interval(Duration::from_secs(3600));
-        let manager = Arc::new(manager);
-        let dcm = Arc::new(tokio::sync::RwLock::new(
-            manager.create_configured_disk_cache_manager(),
-        ));
-        let rh = Arc::new(RangeHandler::new(manager.clone(), dcm));
-        let object = ObjectMetadata {
-            content_length: 4096,
-            cumulative_size: 4096,
-            ..object_metadata(ETAG_V1)
-        };
-        for &(start, end) in extents {
-            manager
-                .create_configured_disk_cache_manager()
-                .store_range_witnessed(
-                    key,
-                    start,
-                    end,
-                    &vec![b'D'; (end - start + 1) as usize],
-                    object.clone(),
-                    Duration::from_secs(3600),
-                    true,
-                )
-                .await
-                .expect("fill");
-        }
-        consolidate(&manager, key).await;
-        let meta = read_meta(&manager.get_new_metadata_file_path(key));
-        let mut stored: Vec<(u64, u64)> = meta.ranges.iter().map(|r| (r.start, r.end)).collect();
-        stored.sort();
-        assert_eq!(
-            stored,
-            extents.to_vec(),
-            "fixture: the .meta names the stored ranges"
-        );
-        for r in &meta.ranges {
-            std::fs::remove_file(dir.path().join("ranges").join(&r.file_path))
-                .expect("fixture: remove .bin");
-        }
-        assert!(
-            manager.promote_range_to_ram_cache_frame(
-                key,
-                ram,
-                vec![b'R'; (ram.1 - ram.0 + 1) as usize],
-                crate::compression::CompressionAlgorithm::None,
-                ETAG_V1.to_string(),
-                String::new(),
-                4096,
-            ),
-            "fixture: the RAM entry"
-        );
-        (dir, manager, rh)
-    }
-    async fn ram_hits(manager: &CacheManager) -> u64 {
-        manager
-            .ram_cache_stats()
-            .await
-            .expect("RAM stats")
-            .hit_count
-    }
-    async fn hit_updates_recorded(manager: &CacheManager) -> u64 {
-        manager
-            .get_cache_hit_update_buffer()
-            .await
-            .expect("hit buffer")
-            .get_stats()
-            .await
-            .updates_recorded
-    }
-    /// Waits (bounded) for the spawned record, asserts the hit buffer took exactly one update
-    /// per stored range, then flushes and asserts the journal's `AccessUpdate` entries for the
-    /// key name exactly the stored ranges, which is what the consolidator matches on.
-    async fn assert_ram_read_recorded(
-        manager: &CacheManager,
-        dir: &TempDir,
-        key: &str,
-        recorded_before: u64,
-        stored: &[(u64, u64)],
-        arm: &str,
-    ) {
-        let want = recorded_before + stored.len() as u64;
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while hit_updates_recorded(manager).await < want && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        // Settle, so a double record would show as an excess rather than race the read.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let took = hit_updates_recorded(manager).await - recorded_before;
-        assert_eq!(
-            took,
-            stored.len() as u64,
-            "RAM READ NOT RECORDED ({arm}): the hit buffer took {took} access updates within 5s \
-             for a read served from RAM; expected one per stored range {stored:?}"
-        );
-        manager
-            .get_cache_hit_update_buffer()
-            .await
-            .expect("hit buffer")
-            .force_flush()
-            .await
-            .expect("flush");
-        let mut named = Vec::new();
-        for entry in std::fs::read_dir(dir.path().join("metadata/_journals")).unwrap() {
-            let text = std::fs::read_to_string(entry.unwrap().path()).unwrap_or_default();
-            for line in text.lines() {
-                let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                    continue;
-                };
-                if v["operation"] == "AccessUpdate" && v["cache_key"] == key {
-                    named.push((
-                        v["range_spec"]["start"].as_u64().unwrap_or(u64::MAX),
-                        v["range_spec"]["end"].as_u64().unwrap_or(u64::MAX),
-                    ));
-                }
-            }
-        }
-        named.sort();
-        assert_eq!(
-            named,
-            stored.to_vec(),
-            "({arm}) the journal's AccessUpdate entries do not name the stored ranges"
-        );
-    }
-    /// The exact-match arm keys RAM by the request's bounds, here a slice (100-199) of the
-    /// stored 0-1023. The access must name 0-1023 or the consolidator cannot apply it.
-    // Multi-threaded: RAM lookups and promotion use `block_in_place`.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn ram_served_read_exact_arm_records_the_stored_range() {
-        let key = "test-bucket/range/exact.bin";
-        let (dir, manager, rh) = ram_access_fixture(key, &[(0, 1023)], (100, 199)).await;
-        let recorded_before = hit_updates_recorded(&manager).await;
-        let hits_before = ram_hits(&manager).await;
-        let mut config = Config::default();
-        config.cache.ram_cache_enabled = true;
-        let resolved = crate::bucket_settings::ResolvedSettings {
-            get_ttl: Duration::from_secs(3600),
-            ram_cache_eligible: true,
-            ..Default::default()
-        };
-        let preloaded = read_meta(&manager.get_new_metadata_file_path(key));
-        let response = HttpProxy::serve_range_from_cache(
-            Method::GET,
-            &RangeSpec {
-                start: 100,
-                end: 199,
-            },
-            &overlap_of(0, 1023, ETAG_V1),
-            key,
-            manager.clone(),
-            rh.clone(),
-            Arc::new(NoS3),
-            "s3.us-west-2.amazonaws.com",
-            &format!("/{}", key),
-            &HeaderMap::new(),
-            Arc::new(config),
-            Some(&preloaded),
-            &resolved,
-            None,
-            &None,
-        )
-        .await
-        .expect("Infallible");
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .map(|c| c.to_bytes().to_vec())
-            .unwrap_or_default();
-        assert_eq!(
-            body,
-            vec![b'R'; 100],
-            "precondition: the read was served from RAM (the disk copy is b'D' and its .bin is gone)"
-        );
-        assert_eq!(
-            ram_hits(&manager).await - hits_before,
-            1,
-            "precondition: one RAM hit"
-        );
-        assert_ram_read_recorded(
-            &manager,
-            &dir,
-            key,
-            recorded_before,
-            &[(0, 1023)],
-            "exact-match arm",
-        )
-        .await;
-    }
-    /// The page-widening RAM page arm: a Page (0-1023) held in RAM under its own bounds while
-    /// the `.meta` stores it as two extents. Each extent must be recorded.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn ram_served_read_page_arm_records_each_stored_extent() {
-        let key = "test-bucket/range/page.bin";
-        let (dir, manager, rh) = ram_access_fixture(key, &[(0, 511), (512, 1023)], (0, 1023)).await;
-        let recorded_before = hit_updates_recorded(&manager).await;
-        let hits_before = ram_hits(&manager).await;
-        let resolved = crate::bucket_settings::ResolvedSettings {
-            page_widening: true,
-            page_size: 1024,
-            get_ttl: Duration::from_secs(3600),
-            ram_cache_eligible: true,
-            ..Default::default()
-        };
-        let s3: Arc<dyn S3ClientApi + Send + Sync> = Arc::new(NoS3);
-        let uri: hyper::Uri = format!("/{}", key).parse().unwrap();
-        let mut served_from_cache = false;
-        let (data, _, _) = HttpProxy::fill_page(
-            key,
-            0,
-            1023,
-            &HashMap::new(),
-            None,
-            &manager,
-            &rh,
-            &s3,
-            "s3.us-west-2.amazonaws.com",
-            &uri,
-            &resolved,
-            &Arc::new(InFlightTracker::new()),
-            &None,
-            &None,
-            Duration::from_secs(1),
-            None,
-            1.0,
-            false,
-            None,
-            true,
-            &mut served_from_cache,
-        )
-        .await
-        .expect("fill_page");
-        assert!(
-            served_from_cache && data.to_vec() == vec![b'R'; 1024],
-            "precondition: the Page was served from RAM"
-        );
-        assert_eq!(
-            ram_hits(&manager).await - hits_before,
-            1,
-            "precondition: one RAM hit"
-        );
-        assert_ram_read_recorded(
-            &manager,
-            &dir,
-            key,
-            recorded_before,
-            &[(0, 511), (512, 1023)],
-            "page arm",
-        )
-        .await;
-    }
-    /// The page arm's exact-bounds branch. The Page (0-1023) equals a stored range and a
-    /// second stored range (512-1535) overlaps it; only the equal range is recorded. Red side:
-    /// the exact-bounds test in `cache::resolve_page_extents` removed, which records both.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn ram_served_read_page_arm_exact_bounds_records_only_the_equal_range() {
-        let key = "test-bucket/merge/page-exact.bin";
-        let (dir, manager, rh) =
-            ram_access_fixture(key, &[(0, 1023), (512, 1535)], (0, 1023)).await;
-        let recorded_before = hit_updates_recorded(&manager).await;
-        let hits_before = ram_hits(&manager).await;
-        let resolved = crate::bucket_settings::ResolvedSettings {
-            page_widening: true,
-            page_size: 1024,
-            get_ttl: Duration::from_secs(3600),
-            ram_cache_eligible: true,
-            ..Default::default()
-        };
-        let s3: Arc<dyn S3ClientApi + Send + Sync> = Arc::new(NoS3);
-        let uri: hyper::Uri = format!("/{}", key).parse().unwrap();
-        let mut served_from_cache = false;
-        let (data, _, _) = HttpProxy::fill_page(
-            key,
-            0,
-            1023,
-            &HashMap::new(),
-            None,
-            &manager,
-            &rh,
-            &s3,
-            "s3.us-west-2.amazonaws.com",
-            &uri,
-            &resolved,
-            &Arc::new(InFlightTracker::new()),
-            &None,
-            &None,
-            Duration::from_secs(1),
-            None,
-            1.0,
-            false,
-            None,
-            true,
-            &mut served_from_cache,
-        )
-        .await
-        .expect("fill_page");
-        assert!(
-            served_from_cache && data.to_vec() == vec![b'R'; 1024],
-            "precondition: the Page was served from RAM"
-        );
-        assert_eq!(
-            ram_hits(&manager).await - hits_before,
-            1,
-            "precondition: one RAM hit"
-        );
-        assert_ram_read_recorded(
-            &manager,
-            &dir,
-            key,
-            recorded_before,
-            &[(0, 1023)],
-            "page arm, exact bounds",
-        )
-        .await;
-    }
-    /// `load_range_data_tiered`'s RAM tier, which serves merged and multi-range reads.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn ram_served_read_tiered_load_records_the_stored_range() {
-        let key = "test-bucket/range/tiered.bin";
-        let (dir, manager, rh) = ram_access_fixture(key, &[(0, 1023)], (0, 1023)).await;
-        let recorded_before = hit_updates_recorded(&manager).await;
-        let hits_before = ram_hits(&manager).await;
-        let mut overlap = overlap_of(0, 1023, ETAG_V1);
-        let range = overlap.cached_ranges.remove(0);
-        let (data, is_ram_hit) = manager
-            .load_range_data_with_cache(key, &range, &rh)
-            .await
-            .expect("load");
-        assert!(
-            is_ram_hit && data.to_vec() == vec![b'R'; 1024],
-            "precondition: the range was served from RAM"
-        );
-        assert_eq!(
-            ram_hits(&manager).await - hits_before,
-            1,
-            "precondition: one RAM hit"
-        );
-        assert_ram_read_recorded(
-            &manager,
-            &dir,
-            key,
-            recorded_before,
-            &[(0, 1023)],
-            "tiered load",
-        )
-        .await;
-    }
     fn setup(dir: &Path) -> (Arc<CacheManager>, Arc<RangeHandler>) {
         for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
-        let manager = Arc::new(CacheManager::new_with_defaults(dir.to_path_buf(), false, 0));
+        let manager = Arc::new(CacheManager::new_with_defaults(dir.to_path_buf()));
         let dcm = Arc::new(tokio::sync::RwLock::new(
             manager.create_configured_disk_cache_manager(),
         ));
@@ -25919,7 +24584,6 @@ mod head_listing_one_read_tests {
     ) -> Served {
         let mut config = Config::default();
         config.cache.disk_streaming_threshold = 1024;
-        config.cache.ram_cache_enabled = false;
         let config = Arc::new(config);
         let resolved = crate::bucket_settings::ResolvedSettings::default();
         let s3: Arc<dyn S3ClientApi + Send + Sync> = Arc::new(NoS3);
@@ -26622,148 +25286,61 @@ mod head_listing_one_read_tests {
         assert_head_names_the_bytes("refill inside the mtime window, exact", &served);
     }
 
-    /// (e): `fill_page`'s RAM arm, called directly so nothing upstream of it (in production,
-    /// `handle_range_request`'s `get_metadata_cached`, which reads the `.meta` first) can
-    /// invalidate the RAM page before it runs. A page cached under v1, the shared `.meta` naming
-    /// v2, the verification interval passed and no `current_etag`: only `ram_verify` stands
-    /// between the stale page and the client. `overwritten = false` is the control: the `.meta`
-    /// names v1 and the page is served from RAM.
-    async fn ram_page_case(key: &str, overwritten: bool) -> (Option<Bytes>, bool) {
-        let dir = TempDir::new().unwrap();
-        for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
-            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
-        }
-        let mut manager =
-            CacheManager::new_with_defaults(dir.path().to_path_buf(), true, 64 * 1024 * 1024);
-        manager.set_ram_cache_verification_interval(Duration::from_millis(50));
-        let manager = Arc::new(manager);
-        let dcm = Arc::new(tokio::sync::RwLock::new(
-            manager.create_configured_disk_cache_manager(),
-        ));
-        let rh = Arc::new(RangeHandler::new(manager.clone(), dcm));
-        assert!(
-            manager.promote_range_to_ram_cache_frame(
-                key,
-                (0, 1023),
-                vec![b'Z'; 1024],
-                crate::compression::CompressionAlgorithm::None,
-                ETAG_V1.to_string(),
-                String::new(),
-                1u64 << 40,
-            ),
-            "precondition: the page is in RAM"
-        );
-        // R13.3: a RAM copy is served only while the `.meta` lists a servable extent covering
-        // it, so the document lists the page's extent with an identity, as a 3.0.x writer does.
-        let meta = crate::cache_types::NewCacheMetadata {
-            cache_key: key.to_string(),
-            object_metadata: object_metadata(if overwritten { ETAG_V2 } else { ETAG_V1 }),
-            ranges: vec![crate::cache_types::RangeSpec::new(
-                0,
-                1023,
-                format!("{}_0-1023.bin", key),
-                crate::compression::CompressionAlgorithm::None,
-                1024,
-                1024,
-            )
-            .with_file_identity(Some(crate::cache_types::RangeFileIdentity {
-                size: 1024,
-                mtime_ns: 1,
-            }))],
-            ..Default::default()
-        };
-        let path = manager.get_new_metadata_file_path(key);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let resolved = crate::bucket_settings::ResolvedSettings {
-            page_widening: true,
-            page_size: 1024,
-            get_ttl: Duration::from_secs(3600),
-            ram_cache_eligible: true,
-            ..Default::default()
-        };
-        let s3: Arc<dyn S3ClientApi + Send + Sync> = Arc::new(NoS3);
-        let uri: hyper::Uri = format!("/{}", key).parse().unwrap();
-        let mut served_from_cache = false;
-        let result = HttpProxy::fill_page(
-            key,
-            0,
-            1023,
-            &HashMap::new(),
-            None,
-            &manager,
-            &rh,
-            &s3,
-            "s3.us-west-2.amazonaws.com",
-            &uri,
-            &resolved,
-            &Arc::new(InFlightTracker::new()),
-            &None,
-            &None,
-            Duration::from_secs(1),
-            None,
-            1.0,
-            false,
-            None,
-            true,
-            &mut served_from_cache,
-        )
-        .await;
-        (result.ok().map(|(data, _, _)| data), served_from_cache)
+    /// How the `.meta` of [`disk_page_case`] lists the page's extent.
+    enum PageListing {
+        /// Nothing listed, as after a retire.
+        Unlisted,
+        /// Listed with no file identity.
+        IdentityLess,
+        /// Listed with the planted `.bin`'s identity.
+        Identified,
     }
-
-    /// A page in RAM under `label`, its bytes (`b'Z'`) standing for another
-    /// version's; the shared `.meta` names `label` and lists `listing` at the page's extent
-    /// (`None`: nothing listed, as after a retire). `revalidate` records a `304` first, which
-    /// re-anchors the live TTL. Returns what `fill_page` served past the verification interval.
-    async fn ram_retire_case(
+    /// A page's `.bin` on the cache volume, its bytes (`b'Z'`) standing for another version's;
+    /// the shared `.meta` names `label` and lists the extent as `listing` says. `revalidate`
+    /// records a `304` first, which re-anchors the live TTL. Returns what `fill_page` served,
+    /// with no S3 to fall back on.
+    async fn disk_page_case(
         key: &str,
         label: &str,
-        listing: Option<Option<crate::cache_types::RangeFileIdentity>>,
+        listing: PageListing,
         revalidate: bool,
     ) -> (Option<Bytes>, bool) {
         let dir = TempDir::new().unwrap();
         for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }
-        let mut manager =
-            CacheManager::new_with_defaults(dir.path().to_path_buf(), true, 64 * 1024 * 1024);
-        manager.set_ram_cache_verification_interval(Duration::from_millis(50));
-        let manager = Arc::new(manager);
+        let manager = Arc::new(CacheManager::new_with_defaults(dir.path().to_path_buf()));
         let dcm = Arc::new(tokio::sync::RwLock::new(
             manager.create_configured_disk_cache_manager(),
         ));
         let rh = Arc::new(RangeHandler::new(manager.clone(), dcm));
-        assert!(
-            manager.promote_range_to_ram_cache_frame(
-                key,
-                (0, 1023),
-                vec![b'Z'; 1024],
-                crate::compression::CompressionAlgorithm::None,
-                label.to_string(),
-                String::new(),
-                1u64 << 40,
-            ),
-            "precondition: the page is in RAM"
-        );
-        let ranges = listing
-            .map(|identity| {
+        let file_path = format!("{}_0-1023.bin", key);
+        let bin = dir.path().join("ranges").join(&file_path);
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, vec![b'Z'; 1024]).unwrap();
+        let identity = crate::cache_types::RangeFileIdentity::of(&std::fs::metadata(&bin).unwrap());
+        let ranges = match listing {
+            PageListing::Unlisted => Vec::new(),
+            PageListing::IdentityLess | PageListing::Identified => {
                 vec![crate::cache_types::RangeSpec::new(
                     0,
                     1023,
-                    format!("{}_0-1023.bin", key),
+                    file_path,
                     crate::compression::CompressionAlgorithm::None,
                     1024,
                     1024,
                 )
-                .with_file_identity(identity)]
-            })
-            .unwrap_or_default();
+                .with_file_identity(match listing {
+                    PageListing::Identified => identity,
+                    _ => None,
+                })]
+            }
+        };
         let meta = crate::cache_types::NewCacheMetadata {
             cache_key: key.to_string(),
             object_metadata: object_metadata(label),
             ranges,
+            expires_at: std::time::SystemTime::now() + Duration::from_secs(3600),
             ..Default::default()
         };
         let path = manager.get_new_metadata_file_path(key);
@@ -26780,12 +25357,10 @@ mod head_listing_one_read_tests {
                 .await
                 .expect("the 304 re-anchors the live TTL");
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let resolved = crate::bucket_settings::ResolvedSettings {
             page_widening: true,
             page_size: 1024,
             get_ttl: Duration::from_secs(3600),
-            ram_cache_eligible: true,
             ..Default::default()
         };
         let s3: Arc<dyn S3ClientApi + Send + Sync> = Arc::new(NoS3);
@@ -26809,76 +25384,76 @@ mod head_listing_one_read_tests {
             Duration::from_secs(1),
             None,
             1.0,
-            false,
             None,
-            true,
+            1024,
             &mut served_from_cache,
         )
         .await;
-        (result.ok().map(|(data, _, _)| data), served_from_cache)
+        (result.ok().map(|page| page.data), served_from_cache)
     }
 
-    fn served_the_ram_page(served: &Option<Bytes>) -> bool {
+    fn served_the_planted_page(served: &Option<Bytes>) -> bool {
         served
             .as_ref()
             .is_some_and(|d| !d.is_empty() && d.iter().all(|b| *b == b'Z'))
     }
 
-    /// The retire unlisted the extent and kept the ETag; the RAM copy must
-    /// not outlive it.
+    /// The retire unlisted the extent and kept the ETag; the page's `.bin` must not outlive it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn ram_page_is_not_served_once_the_meta_unlists_its_extent() {
-        let (served, from_cache) =
-            ram_retire_case("test-bucket/q2-retired.bin", ETAG_V1, None, false).await;
+    async fn disk_page_is_not_served_once_the_meta_unlists_its_extent() {
+        let (served, from_cache) = disk_page_case(
+            "test-bucket/q2-retired.bin",
+            ETAG_V1,
+            PageListing::Unlisted,
+            false,
+        )
+        .await;
         assert!(
-            !served_the_ram_page(&served),
-            "RAM PAGE OUTLIVED THE RETIRE: served from RAM (served_from_cache={}) \
-             under {} after the .meta stopped listing its extent",
+            !served_the_planted_page(&served),
+            "PAGE OUTLIVED THE RETIRE: served (served_from_cache={}) under {} after the .meta \
+             stopped listing its extent",
             from_cache,
             ETAG_V1
         );
     }
-
-    /// The inverted orientation: the `.meta` names the current version (v2) and
-    /// lists the extent with no identity over v1's bytes; a `304` re-anchors the live TTL. The
-    /// RAM copy must not be served (R13.1, R13.3).
+    /// Control for the two above: the same page, listed with its `.bin`'s identity, is served
+    /// from the cache volume. Without it the two negative tests would pass on a fixture that
+    /// could never serve.
     #[tokio::test(flavor = "multi_thread")]
-    async fn ram_page_under_an_identity_less_listing_is_not_served_after_a_304() {
-        let (served, from_cache) =
-            ram_retire_case("test-bucket/q2-inverted.bin", ETAG_V2, Some(None), true).await;
+    async fn disk_page_listed_with_its_identity_is_served() {
+        let (served, from_cache) = disk_page_case(
+            "test-bucket/q2-listed.bin",
+            ETAG_V1,
+            PageListing::Identified,
+            false,
+        )
+        .await;
         assert!(
-            !served_the_ram_page(&served),
-            "RAM PAGE SERVED (inverted orientation) UNDER AN IDENTITY-LESS LISTING after a 304 \
+            from_cache && served_the_planted_page(&served),
+            "control: the listed page must be served from the cache volume \
+             (served_from_cache={from_cache}, served {:?})",
+            served.as_ref().map(|d| d.len())
+        );
+    }
+
+    /// The inverted orientation: the `.meta` names the current version (v2) and lists the
+    /// extent with no identity over v1's bytes; a `304` re-anchors the live TTL. The page must
+    /// not be served (R13.1).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn disk_page_under_an_identity_less_listing_is_not_served_after_a_304() {
+        let (served, from_cache) = disk_page_case(
+            "test-bucket/q2-inverted.bin",
+            ETAG_V2,
+            PageListing::IdentityLess,
+            true,
+        )
+        .await;
+        assert!(
+            !served_the_planted_page(&served),
+            "PAGE SERVED (inverted orientation) UNDER AN IDENTITY-LESS LISTING after a 304 \
              (served_from_cache={}) under {}",
             from_cache,
             ETAG_V2
-        );
-    }
-
-    // Multi-threaded: RAM promotion uses `block_in_place`.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn fill_page_ram_arm_does_not_serve_an_overwritten_page_past_the_interval() {
-        let (served, from_cache) =
-            ram_page_case("test-bucket/case31/e-overwritten.bin", true).await;
-        let stale = served
-            .as_ref()
-            .is_some_and(|d| !d.is_empty() && d.iter().all(|b| *b == b'Z'));
-        assert!(
-            !stale,
-            "STALE RAM PAGE SERVED ((e)): the page cached under {} was served from RAM \
-             (served_from_cache={}) past the verification interval after the .meta named {}",
-            ETAG_V1, from_cache, ETAG_V2
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn fill_page_ram_arm_serves_a_page_the_meta_confirms() {
-        let (served, from_cache) = ram_page_case("test-bucket/case31/e-control.bin", false).await;
-        assert!(from_cache, "control: the RAM arm served the page");
-        assert_eq!(
-            served.as_deref(),
-            Some(&[b'Z'; 1024][..]),
-            "control: the RAM page's bytes"
         );
     }
 
@@ -26946,8 +25521,7 @@ mod head_listing_one_read_tests {
                 std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
             }
             let file_len = meta.ranges[0].compressed_size;
-            let mut config = Config::default();
-            config.cache.ram_cache_enabled = false;
+            let config = Config::default();
             let config = Arc::new(config);
             let resolved = crate::bucket_settings::ResolvedSettings::default();
             let overlap = overlap_of(0, EXTENT - 1, ETAG_V1);
@@ -27057,8 +25631,7 @@ mod head_listing_one_read_tests {
         );
         std::fs::write(&meta_path, serde_json::to_vec(&published).unwrap())
             .expect("publish the append-md5 entry");
-        let mut config = Config::default();
-        config.cache.ram_cache_enabled = false;
+        let config = Config::default();
         let range = RangeSpec {
             start: 1000,
             end: 2023,
@@ -27151,8 +25724,7 @@ mod head_listing_one_read_tests {
         .expect("v2 .bin over the path");
         std::fs::copy(foreign_manager.get_new_metadata_file_path(key), &local_meta)
             .expect("v2 .meta");
-        let mut config = Config::default();
-        config.cache.ram_cache_enabled = false;
+        let config = Config::default();
         let range = RangeSpec {
             start: 1000,
             end: 2023,
@@ -27392,10 +25964,9 @@ mod head_listing_one_read_tests {
     }
 
     /// `serve_range_from_cache` as `handle_range_request` calls it: default thresholds (1 MiB
-    /// streaming), the RAM tier off, and v1's document preloaded.
+    /// streaming), and v1's document preloaded.
     async fn serve_preloaded(fx: &SmallOverwrite, key: &str, range: RangeSpec, len: u64) -> Served {
-        let mut config = Config::default();
-        config.cache.ram_cache_enabled = false;
+        let config = Config::default();
         let response = HttpProxy::serve_range_from_cache(
             Method::GET,
             &range,
@@ -27509,8 +26080,7 @@ mod head_listing_one_read_tests {
     }
 
     async fn serve_full_object(fx: &SmallOverwrite, key: &str, len: u64) -> Served {
-        let mut config = Config::default();
-        config.cache.ram_cache_enabled = false;
+        let config = Config::default();
         let response = HttpProxy::serve_full_object_from_cache(
             Method::GET,
             &RangeSpec {
@@ -27528,6 +26098,7 @@ mod head_listing_one_read_tests {
             Arc::new(config),
             &crate::bucket_settings::ResolvedSettings::default(),
             &None,
+            None,
         )
         .await
         .expect("Infallible");
@@ -27676,11 +26247,7 @@ mod head_listing_one_read_tests {
             Arc::new(NoS3),
             "s3.us-west-2.amazonaws.com".to_string(),
             format!("/{}", key).parse().unwrap(),
-            Arc::new({
-                let mut config = Config::default();
-                config.cache.ram_cache_enabled = false;
-                config
-            }),
+            Arc::new(Config::default()),
             &crate::bucket_settings::ResolvedSettings::default(),
             current_etag,
             Arc::new(InFlightTracker::new()),
@@ -27791,6 +26358,8 @@ mod head_listing_one_read_tests {
         v: u8,
         etag: &'static str,
         total: u64,
+        /// Each request's `Range`, in arrival order.
+        requests: std::sync::Mutex<Vec<String>>,
     }
     #[async_trait]
     impl S3ClientApi for RangeS3 {
@@ -27801,6 +26370,7 @@ mod head_listing_one_read_tests {
                 .find(|(k, _)| k.eq_ignore_ascii_case("range"))
                 .map(|(_, v)| v.clone())
                 .expect("stub: a range request");
+            self.requests.lock().unwrap().push(range.clone());
             let (a, b) = range
                 .trim_start_matches("bytes=")
                 .split_once('-')
@@ -27882,8 +26452,7 @@ mod head_listing_one_read_tests {
         };
         let mut headers = HashMap::new();
         headers.insert("range".to_string(), "bytes=0-2047".to_string());
-        let mut config = Config::default();
-        config.cache.ram_cache_enabled = false;
+        let config = Config::default();
         let response = HttpProxy::forward_range_request_to_s3(
             Method::GET,
             format!("/{}", key).parse().unwrap(),
@@ -27901,6 +26470,7 @@ mod head_listing_one_read_tests {
                 v: V1,
                 etag: ETAG_V1,
                 total: 4096,
+                requests: Default::default(),
             }),
             Arc::new(config),
             Some(&fx.preloaded),
@@ -27929,6 +26499,316 @@ mod head_listing_one_read_tests {
             content_range, "bytes 0-2047/4096",
             "WRONG TOTAL (merge): the content-range total is not the length of v1, the version \
              the ETag names"
+        );
+    }
+
+    /// A partly cached range merged from v1's cached extent and a hole fetched from S3 (an
+    /// object of 4096 bytes), with no preloaded document, so the merge reads the `.meta` for
+    /// the total. `damage` runs at the seam after the merge, before that read. The total must
+    /// be 4096 and the body v1's bytes 0-2047 exactly.
+    async fn merge_total_after_a_failed_meta_read(
+        key: &str,
+        damage: impl FnOnce(&Path) + Send + 'static,
+        expect_damaged: fn(&Path) -> bool,
+    ) {
+        let fx = small_overwrite_fixture(key, 1024, 4096).await;
+        let lm = fx.local_meta.clone();
+        head_listing_seam::set(key, move || damage(&lm));
+        let s3 = Arc::new(RangeS3 {
+            v: V1,
+            etag: ETAG_V1,
+            total: 4096,
+            requests: Default::default(),
+        });
+        let overlap = crate::range_handler::RangeOverlap {
+            cached_ranges: overlap_of(0, 1023, ETAG_V1).cached_ranges,
+            missing_ranges: vec![RangeSpec {
+                start: 1024,
+                end: 2047,
+            }],
+            can_serve_from_cache: false,
+            stored_freshness: StoredFreshness::Fresh,
+        };
+        let mut headers = HashMap::new();
+        headers.insert("range".to_string(), "bytes=0-2047".to_string());
+        let response = HttpProxy::forward_range_request_to_s3(
+            Method::GET,
+            format!("/{}", key).parse().unwrap(),
+            "s3.us-west-2.amazonaws.com".to_string(),
+            headers,
+            key.to_string(),
+            RangeSpec {
+                start: 0,
+                end: 2047,
+            },
+            overlap,
+            fx.manager.clone(),
+            fx.rh.clone(),
+            s3.clone(),
+            Arc::new(Config::default()),
+            None,
+            &crate::bucket_settings::ResolvedSettings::default(),
+            &None,
+            None,
+            None,
+        )
+        .await
+        .expect("Infallible");
+        assert!(
+            head_listing_seam::fired(key),
+            "precondition: the merge never reached the seam"
+        );
+        assert!(
+            expect_damaged(&fx.local_meta),
+            "precondition: the .meta was readable at the total's read"
+        );
+        let content_range = response
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let served = served_of(response, 0).await;
+        let expected: Vec<u8> = (0u64..=2047).map(|o| ((o % 251) as u8) ^ V1).collect();
+        assert_eq!(served.status, StatusCode::PARTIAL_CONTENT, "merge status");
+        assert_eq!(version_of_etag(&served.etag), Some(V1), "merge head");
+        assert!(served.body == expected, "merge bytes are not v1's 0-2047");
+        assert_eq!(
+            content_range, "bytes 0-2047/4096",
+            "WRONG TOTAL (merge, failed .meta read): the content-range total is not the object's \
+             length"
+        );
+        assert_eq!(
+            *s3.requests.lock().unwrap(),
+            vec!["bytes=1024-2047".to_string()],
+            "FORWARDED, NOT MERGED: S3 saw more than the hole's fetch, so the total did not come \
+             from the hole's response"
+        );
+    }
+
+    /// The `.meta` is gone at the total's read (a peer's eviction or invalidation).
+    #[tokio::test]
+    async fn partial_cache_merge_with_its_meta_gone_states_the_objects_length() {
+        merge_total_after_a_failed_meta_read(
+            "test-bucket/case33/merge-total-gone.bin",
+            |lm| std::fs::remove_file(lm).expect("remove .meta"),
+            |lm| !lm.exists(),
+        )
+        .await;
+    }
+
+    /// The `.meta` read fails with an error other than not-found, as a stale file handle does:
+    /// a directory at the path, so the read gets `EISDIR`.
+    #[tokio::test]
+    async fn partial_cache_merge_with_an_unreadable_meta_states_the_objects_length() {
+        merge_total_after_a_failed_meta_read(
+            "test-bucket/case33/merge-total-unreadable.bin",
+            |lm| {
+                std::fs::remove_file(lm).expect("remove .meta");
+                std::fs::create_dir(lm).expect("directory at the .meta path");
+            },
+            |lm| {
+                lm.is_dir()
+                    && std::fs::read_to_string(lm)
+                        .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+            },
+        )
+        .await;
+    }
+
+    /// The hole responses' total is used only when every response that states one states the
+    /// same length and it reaches past the range; otherwise the merge forwards uncached.
+    #[test]
+    fn the_merge_takes_one_hole_total_that_covers_the_range() {
+        let hole = |cr: Option<&str>| {
+            let mut h = HashMap::new();
+            if let Some(cr) = cr {
+                h.insert("Content-Range".to_string(), cr.to_string());
+            }
+            (
+                RangeSpec {
+                    start: 1024,
+                    end: 2047,
+                },
+                Bytes::new(),
+                h,
+            )
+        };
+        let range = RangeSpec {
+            start: 0,
+            end: 2047,
+        };
+        assert_eq!(
+            HttpProxy::merge_total_from_gap_responses(
+                &[hole(Some("bytes 1024-2047/4096")), hole(None)],
+                &range
+            ),
+            Some(4096)
+        );
+        assert_eq!(
+            HttpProxy::merge_total_from_gap_responses(&[hole(None)], &range),
+            None
+        );
+        assert_eq!(
+            HttpProxy::merge_total_from_gap_responses(
+                &[
+                    hole(Some("bytes 1024-1535/4096")),
+                    hole(Some("bytes 1536-2047/8192"))
+                ],
+                &range
+            ),
+            None
+        );
+        assert_eq!(
+            HttpProxy::merge_total_from_gap_responses(
+                &[hole(Some("bytes 1024-1500/1501"))],
+                &range
+            ),
+            None
+        );
+    }
+
+    /// A HEAD with `Range` whose `.meta` read fails with an error other than not-found (a
+    /// directory at the path gives `EISDIR`, as a stale file handle gives `ESTALE`) is not
+    /// answered from cached headers.
+    #[tokio::test]
+    async fn a_ranged_head_is_not_fresh_when_the_meta_read_fails() {
+        let dir = TempDir::new().unwrap();
+        let (manager, _rh) = setup(dir.path());
+        let key = "test-bucket/case33/head-range-unreadable.bin";
+        std::fs::create_dir_all(manager.get_new_metadata_file_path(key)).unwrap();
+        let fresh =
+            HttpProxy::head_with_range_within_head_ttl(&manager, key, Duration::from_secs(3600))
+                .await;
+        assert!(
+            manager.get_metadata_cached(key).await.is_err(),
+            "PRECONDITION: the .meta read fails rather than reading as absent"
+        );
+        assert!(
+            !fresh,
+            "UNREADABLE .META: a ranged HEAD may be answered from cached headers of unknown age"
+        );
+    }
+
+    /// S3 answering a hole fetch of `bytes=1024-2047` with a buffer the test holds.
+    struct HeldHoleS3 {
+        body: Bytes,
+    }
+    #[async_trait]
+    impl S3ClientApi for HeldHoleS3 {
+        async fn forward_request(&self, _context: S3RequestContext) -> Result<S3Response> {
+            let mut headers = HashMap::new();
+            headers.insert("etag".to_string(), ETAG_V1.to_string());
+            headers.insert(
+                "content-range".to_string(),
+                "bytes 1024-2047/4096".to_string(),
+            );
+            headers.insert("content-length".to_string(), self.body.len().to_string());
+            Ok(S3Response {
+                status: StatusCode::PARTIAL_CONTENT,
+                headers,
+                body: Some(crate::s3_client::S3ResponseBody::Buffered(
+                    self.body.clone(),
+                )),
+                request_duration: Duration::from_millis(1),
+            })
+        }
+        fn extract_metadata_from_response(
+            &self,
+            headers: &HashMap<String, String>,
+        ) -> CacheMetadata {
+            NoS3.extract_metadata_from_response(headers)
+        }
+        fn extract_object_metadata_from_response(
+            &self,
+            _headers: &HashMap<String, String>,
+        ) -> ObjectMetadata {
+            ObjectMetadata::default()
+        }
+        fn get_connection_pool(
+            &self,
+        ) -> Arc<tokio::sync::RwLock<crate::connection_pool::ConnectionPoolManager>> {
+            NoS3.get_connection_pool()
+        }
+        async fn set_metrics_manager(
+            &self,
+            _metrics_manager: Arc<tokio::sync::RwLock<crate::metrics::MetricsManager>>,
+        ) {
+        }
+        async fn register_endpoint(&self, _endpoint: &str) {}
+        async fn refresh_dns(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The hole-fill store of a partly cached range is handed the fetched segment the merge
+    /// reads, a refcounted share at the same address, not a copy of it.
+    ///
+    /// Red side: `fetched_data.to_vec()` (the 3.0.8 copy) hands the store a second
+    /// allocation, at another address.
+    #[tokio::test]
+    async fn a_hole_fill_store_shares_the_fetched_segment() {
+        let key = "test-bucket/case33/hole-share.bin";
+        let fx = small_overwrite_fixture(key, 1024, 4096).await;
+        let body = Bytes::from(
+            (1024u64..=2047)
+                .map(|o| ((o % 251) as u8) ^ V1)
+                .collect::<Vec<u8>>(),
+        );
+        crate::disk_cache::store_input_seam::watch(key);
+        let overlap = crate::range_handler::RangeOverlap {
+            cached_ranges: overlap_of(0, 1023, ETAG_V1).cached_ranges,
+            missing_ranges: vec![RangeSpec {
+                start: 1024,
+                end: 2047,
+            }],
+            can_serve_from_cache: false,
+            stored_freshness: StoredFreshness::Fresh,
+        };
+        let mut headers = HashMap::new();
+        headers.insert("range".to_string(), "bytes=0-2047".to_string());
+        let response = HttpProxy::forward_range_request_to_s3(
+            Method::GET,
+            format!("/{}", key).parse().unwrap(),
+            "s3.us-west-2.amazonaws.com".to_string(),
+            headers,
+            key.to_string(),
+            RangeSpec {
+                start: 0,
+                end: 2047,
+            },
+            overlap,
+            fx.manager.clone(),
+            fx.rh.clone(),
+            Arc::new(HeldHoleS3 { body: body.clone() }),
+            Arc::new(Config::default()),
+            Some(&fx.preloaded),
+            &crate::bucket_settings::ResolvedSettings::default(),
+            &None,
+            None,
+            None,
+        )
+        .await
+        .expect("Infallible");
+        let served = served_of(response, 0).await;
+        assert_eq!(served.status, StatusCode::PARTIAL_CONTENT, "merge status");
+        assert_eq!(
+            &served.body[1024..],
+            &body[..],
+            "the hole's bytes are served"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while crate::disk_cache::store_input_seam::seen(key).is_empty()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            crate::disk_cache::store_input_seam::seen(key),
+            vec![(body.as_ptr() as usize, body.len())],
+            "THE HOLE-FILL STORE WAS HANDED A COPY OF THE FETCHED SEGMENT, NOT A SHARE OF IT \
+             (fetched at {:#x})",
+            body.as_ptr() as usize
         );
     }
 
@@ -28074,8 +26954,7 @@ mod head_listing_one_read_tests {
         );
         headers.insert("if-match".to_string(), ETAG_V1.to_string());
         headers.insert("x-proxy-injected-if-match".to_string(), "1".to_string());
-        let mut config = Config::default();
-        config.cache.ram_cache_enabled = false;
+        let config = Config::default();
         let response = HttpProxy::serve_range_from_cache_validated(
             method,
             format!("/{}", key).parse().unwrap(),
@@ -28575,8 +27454,7 @@ mod head_listing_one_read_tests {
         range: &RangeSpec,
         overlap: &crate::range_handler::RangeOverlap,
     ) -> EtaglessServed {
-        let mut config = Config::default();
-        config.cache.ram_cache_enabled = false;
+        let config = Config::default();
         let response = HttpProxy::serve_range_from_cache(
             Method::GET,
             range,
@@ -28637,8 +27515,7 @@ mod head_listing_one_read_tests {
         };
         let overlap = etagless_lookup(&fx, key, &full).await;
         fx.land_v2_at_the_seam(key);
-        let mut config = Config::default();
-        config.cache.ram_cache_enabled = false;
+        let config = Config::default();
         let response = HttpProxy::serve_full_object_from_cache(
             Method::GET,
             &full,
@@ -28653,6 +27530,7 @@ mod head_listing_one_read_tests {
             Arc::new(config),
             &crate::bucket_settings::ResolvedSettings::default(),
             &None,
+            None,
         )
         .await
         .expect("Infallible");
@@ -28709,6 +27587,107 @@ mod head_listing_one_read_tests {
                 respelled
             );
         }
+    }
+    /// A ranged HEAD answered by `serve_range_from_cache`'s HEAD arm after the object's
+    /// document became unreadable (`damage` runs on the `.meta` before the call; a peer's eviction
+    /// or invalidation, or a stale file handle, does the same between lookup and serve). The
+    /// length can then come only from S3: the answer must be S3's own `206`, with its
+    /// `Content-Range` total (8192) and ETag, and S3 must have seen the HEAD. A total of 0 is
+    /// the defect.
+    async fn ranged_head_without_a_readable_document(
+        key: &str,
+        damage: impl FnOnce(&Path),
+        expect_unreadable: fn(&Path) -> bool,
+    ) {
+        let fx = small_overwrite_fixture(key, 4096, 8192).await;
+        damage(&fx.local_meta);
+        assert!(
+            expect_unreadable(&fx.local_meta),
+            "precondition: the .meta was still readable at the HEAD arm"
+        );
+        assert!(
+            !matches!(fx.manager.get_metadata_from_disk(key).await, Ok(Some(_))),
+            "precondition: a document was still readable through the manager"
+        );
+        let s3 = OverwrittenS3::new(8192);
+        let range = RangeSpec {
+            start: 0,
+            end: 1023,
+        };
+        let response = HttpProxy::serve_range_from_cache(
+            Method::HEAD,
+            &range,
+            &overlap_of(0, 4095, ETAG_V1),
+            key,
+            fx.manager.clone(),
+            fx.rh.clone(),
+            s3.clone(),
+            "s3.us-west-2.amazonaws.com",
+            &format!("/{}", key),
+            &HeaderMap::new(),
+            Arc::new(Config::default()),
+            None,
+            &crate::bucket_settings::ResolvedSettings::default(),
+            None,
+            &None,
+        )
+        .await
+        .expect("Infallible");
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string()
+        };
+        assert_eq!(
+            header("content-range"),
+            "bytes 0-1023/8192",
+            "WRONG TOTAL (ranged HEAD, no readable document): the content-range total is not the \
+             object's length (status {})",
+            response.status()
+        );
+        assert_eq!(
+            response.status(),
+            StatusCode::PARTIAL_CONTENT,
+            "HEAD status"
+        );
+        assert_eq!(header("etag"), ETAG_V2, "the head is S3's own");
+        let calls = s3.calls();
+        assert!(
+            calls.len() == 1 && calls[0].method == Method::HEAD,
+            "NOT ANSWERED BY S3: upstream calls {:?}",
+            calls.iter().map(|c| c.method.clone()).collect::<Vec<_>>()
+        );
+    }
+    /// The `.meta` is gone at the HEAD arm's read (a peer's eviction or invalidation).
+    #[tokio::test]
+    async fn a_ranged_head_with_its_meta_gone_is_answered_by_s3() {
+        ranged_head_without_a_readable_document(
+            "test-bucket/case60/head-meta-gone.bin",
+            |lm| std::fs::remove_file(lm).expect("remove .meta"),
+            |lm| !lm.exists(),
+        )
+        .await;
+    }
+    /// The `.meta` read fails with an error other than not-found, as a stale file handle does:
+    /// a directory at the path, so the read gets `EISDIR`.
+    #[tokio::test]
+    async fn a_ranged_head_with_an_unreadable_meta_is_answered_by_s3() {
+        ranged_head_without_a_readable_document(
+            "test-bucket/case60/head-meta-unreadable.bin",
+            |lm| {
+                std::fs::remove_file(lm).expect("remove .meta");
+                std::fs::create_dir(lm).expect("directory at the .meta path");
+            },
+            |lm| {
+                lm.is_dir()
+                    && std::fs::read_to_string(lm)
+                        .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+            },
+        )
+        .await;
     }
 }
 
@@ -28827,18 +27806,10 @@ mod metadata_io_limits_wiring_tests {
 #[cfg(test)]
 mod streamed_hit_frames_tests {
     //! `StreamedHitFrames`, the body of a cache hit streamed from disk: how it ends on an
-    //! error, stops the read when dropped, and when it runs RAM promotion.
-    use super::{StreamedHitCompletion, StreamedHitFrames};
+    //! error and stops the read when dropped.
+    use super::StreamedHitFrames;
     use bytes::Bytes;
     use futures::StreamExt;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-
-    fn completion() -> (Arc<AtomicBool>, StreamedHitCompletion) {
-        let ran = Arc::new(AtomicBool::new(false));
-        let flag = ran.clone();
-        (ran, Box::new(move || flag.store(true, Ordering::SeqCst)))
-    }
 
     fn data(item: Option<Result<hyper::body::Frame<Bytes>, hyper::Error>>) -> Bytes {
         item.expect("a frame")
@@ -28851,38 +27822,30 @@ mod streamed_hit_frames_tests {
         crate::ProxyError::CacheError("injected read error".to_string())
     }
 
-    /// A mid-stream read error ends the body after the bytes before it, short of its length,
-    /// and promotion does not run.
+    /// A mid-stream read error ends the body after the bytes before it, short of its length.
     #[tokio::test]
-    async fn a_mid_stream_error_ends_the_body_short_and_skips_promotion() {
-        let (ran, on_complete) = completion();
+    async fn a_mid_stream_error_ends_the_body_short() {
         let inner = futures::stream::iter(vec![
             Ok(Bytes::from_static(b"abcd")),
             Err(read_error()),
             Ok(Bytes::from_static(b"efgh")),
         ]);
-        let mut body = StreamedHitFrames::new(inner, 8, "", Some(on_complete));
+        let mut body = StreamedHitFrames::new(inner, 8, "");
         assert_eq!(data(body.next().await), Bytes::from_static(b"abcd"));
         assert!(
             body.next().await.is_none(),
             "the body must end at the error"
         );
         assert!(body.next().await.is_none(), "and stay ended");
-        assert!(!ran.load(Ordering::SeqCst), "no promotion after an error");
     }
 
     /// Dropping the body, as hyper does when the client goes, stops the disk read: the
-    /// reader's next send fails. Promotion does not run.
+    /// reader's next send fails.
     #[tokio::test]
-    async fn dropping_the_body_stops_the_disk_read_and_skips_promotion() {
-        let (ran, on_complete) = completion();
+    async fn dropping_the_body_stops_the_disk_read() {
         let (tx, rx) = tokio::sync::mpsc::channel::<crate::Result<Bytes>>(1);
-        let mut body = StreamedHitFrames::new(
-            tokio_stream::wrappers::ReceiverStream::new(rx),
-            8,
-            "",
-            Some(on_complete),
-        );
+        let mut body =
+            StreamedHitFrames::new(tokio_stream::wrappers::ReceiverStream::new(rx), 8, "");
         tx.send(Ok(Bytes::from_static(b"abcd"))).await.unwrap();
         assert_eq!(data(body.next().await).len(), 4);
         drop(body);
@@ -28890,97 +27853,68 @@ mod streamed_hit_frames_tests {
             tx.send(Ok(Bytes::from_static(b"efgh"))).await.is_err(),
             "the reader's next send must fail once the body is dropped"
         );
-        assert!(
-            !ran.load(Ordering::SeqCst),
-            "no promotion after a disconnect"
-        );
     }
 
-    /// Promotion runs once the disk stream has ended clean, and before the frame that
-    /// completes the length is handed over: hyper drops a body whose `Content-Length` is met
-    /// without polling it again, so a promotion run only at the stream's end would never run.
+    /// A stream that ends clean delivers every frame, the last one after the stream's end has
+    /// been seen, and then ends.
     #[tokio::test]
-    async fn promotion_runs_before_the_last_frame_of_a_complete_stream() {
-        let (ran, on_complete) = completion();
+    async fn a_complete_stream_delivers_every_frame_then_ends() {
         let inner = futures::stream::iter(vec![
             Ok(Bytes::from_static(b"abcd")),
             Ok(Bytes::from_static(b"efgh")),
         ]);
-        let mut body = StreamedHitFrames::new(inner, 8, "", Some(on_complete));
+        let mut body = StreamedHitFrames::new(inner, 8, "");
         assert_eq!(data(body.next().await).len(), 4);
-        assert!(
-            !ran.load(Ordering::SeqCst),
-            "no promotion before the stream completes"
-        );
         assert_eq!(data(body.next().await), Bytes::from_static(b"efgh"));
-        assert!(
-            ran.load(Ordering::SeqCst),
-            "promotion must have run by the time the last frame is handed over"
-        );
         assert!(body.next().await.is_none());
     }
 
     /// An error after the last byte drops the held chunk, so the body ends short of its
-    /// `Content-Length` and the response is never completed (R15.3), and promotion does not
-    /// run.
+    /// `Content-Length` and the response is never completed (R15.3).
     #[tokio::test]
-    async fn an_error_after_the_last_byte_drops_it_and_skips_promotion() {
-        let (ran, on_complete) = completion();
+    async fn an_error_after_the_last_byte_drops_it() {
         let inner = futures::stream::iter(vec![Ok(Bytes::from_static(b"abcd")), Err(read_error())]);
-        let mut body = StreamedHitFrames::new(inner, 4, "", Some(on_complete));
+        let mut body = StreamedHitFrames::new(inner, 4, "");
         assert!(
             body.next().await.is_none(),
             "the chunk held when the stream failed must not be delivered"
         );
-        assert!(!ran.load(Ordering::SeqCst), "no promotion after an error");
     }
     /// A disk stream that yields bytes past the response's length (a file that decodes longer
     /// than its listing) drops the held chunk the same way (R15.3).
     #[tokio::test]
-    async fn bytes_past_the_length_drop_the_last_chunk_and_skips_promotion() {
-        let (ran, on_complete) = completion();
+    async fn bytes_past_the_length_drop_the_last_chunk() {
         let inner = futures::stream::iter(vec![
             Ok(Bytes::from_static(b"abcd")),
             Ok(Bytes::from_static(b"e")),
         ]);
-        let mut body = StreamedHitFrames::new(inner, 4, "", Some(on_complete));
+        let mut body = StreamedHitFrames::new(inner, 4, "");
         assert!(
             body.next().await.is_none(),
             "the chunk held when the stream overran must not be delivered"
         );
-        assert!(!ran.load(Ordering::SeqCst), "no promotion after an overrun");
     }
     /// A chunk longer than the bytes remaining (a file that decodes longer than its listing,
-    /// in one read) is never held or delivered, and promotion does not run (R15.3).
+    /// in one read) is never held or delivered (R15.3).
     #[tokio::test]
-    async fn an_over_long_last_chunk_is_not_delivered_and_skips_promotion() {
-        let (ran, on_complete) = completion();
+    async fn an_over_long_last_chunk_is_not_delivered() {
         let inner = futures::stream::iter(vec![Ok(Bytes::from_static(b"abcde"))]);
-        let mut body = StreamedHitFrames::new(inner, 4, "", Some(on_complete));
+        let mut body = StreamedHitFrames::new(inner, 4, "");
         assert!(
             body.next().await.is_none(),
             "SA1: A CHUNK LONGER THAN THE BYTES REMAINING WAS DELIVERED"
         );
-        assert!(
-            !ran.load(Ordering::SeqCst),
-            "SA1: PROMOTION RAN AFTER AN OVER-LONG CHUNK"
-        );
     }
     /// A stream that ends clean short of the response's length (a file that decodes shorter
-    /// than its listing) ends the body short, and promotion does not run.
+    /// than its listing) ends the body short.
     #[tokio::test]
-    async fn a_stream_that_ends_short_skips_promotion() {
-        let (ran, on_complete) = completion();
+    async fn a_stream_that_ends_short_ends_the_body_short() {
         let inner = futures::stream::iter(vec![Ok(Bytes::from_static(b"abc"))]);
-        let mut body = StreamedHitFrames::new(inner, 4, "", Some(on_complete));
+        let mut body = StreamedHitFrames::new(inner, 4, "");
         assert_eq!(data(body.next().await), Bytes::from_static(b"abc"));
         assert!(
             body.next().await.is_none(),
             "the body must end at the stream's end"
-        );
-        assert!(
-            !ran.load(Ordering::SeqCst),
-            "SA1: PROMOTION RAN AFTER A STREAM THAT ENDED SHORT OF ITS LENGTH"
         );
     }
 }

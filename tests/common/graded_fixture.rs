@@ -47,7 +47,10 @@
 // via `#[path]`) and by `tests/`. Neither uses the whole surface, so `dead_code`
 // fires on whichever items the current target does not touch. This is a deliberate
 // public-API surface for fixture tooling, not unreachable code.
-#![allow(dead_code)]
+#![expect(
+    dead_code,
+    reason = "tests and an example share this module, and none of them uses all of it"
+)]
 
 use s3_proxy::cache_types::{
     CompressionInfo, NewCacheMetadata, ObjectMetadata, RangeSpec, UploadState,

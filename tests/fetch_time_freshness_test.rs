@@ -2,8 +2,7 @@
 //!
 //! Each test drives a real `HttpProxy` in front of a mock origin and counts the requests that
 //! reach the origin. A cached range read again after `get_ttl` has passed must go to the origin,
-//! whether the range has been folded into a `.meta` since, is still a pending journal `Add`, or
-//! has been promoted to RAM as a widened page.
+//! whether the range has been folded into a `.meta` since or is still a pending journal `Add`.
 #[path = "common/proxy_rig.rs"]
 mod proxy_rig;
 
@@ -205,139 +204,43 @@ async fn c_widened_journal_page_inside_its_ttl_is_served() {
         "a widened page pending in the journal inside get_ttl 3600 s went to the origin"
     );
 }
-
-/// Seed a widened page on disk, read it once more so it is promoted to RAM, and wait until RAM
-/// holds it. Returns the object's bytes.
-async fn seed_ram_page(rig: &Rig, path: &str) -> bytes::Bytes {
-    let data = rig.mock.put(path, OBJECT_LEN);
-    let (_, body) = rig.get(path, &[("range", "bytes=10-99".to_string())]).await;
-    assert_eq!(&body[..], &data[10..=99]);
-    rig.wait_meta(path).await;
-    let before = rig.mock.hits(path);
-    let (_, body) = rig
-        .get(path, &[("range", "bytes=200-299".to_string())])
-        .await;
-    assert_eq!(&body[..], &data[200..=299]);
-    assert_eq!(
-        rig.mock.hits(path),
-        before,
-        "the second read of a fresh widened page went to the origin"
-    );
-    let key = Rig::cache_key(path);
-    let until = tokio::time::Instant::now() + proxy_rig::STEP;
-    while rig
-        .cache_manager
-        .get_range_from_ram_cache_hit(&key, 0, 1023, Duration::from_secs(3600))
-        .is_none()
-    {
-        assert!(
-            tokio::time::Instant::now() < until,
-            "the widened page was not promoted to RAM within {:?}",
-            proxy_rig::STEP
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+/// A `cache_rules.json` that still sets the removed `ram_cache_eligible` beside a
+/// `get_ttl: "0s"` rule keeps that rule: a repeat GET of a key under it goes to the origin,
+/// while a key under no rule is served from the cache. A rules file that failed to parse would
+/// drop the rule and serve both keys from the cache under the global `get_ttl`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rules_file_setting_ram_cache_eligible_keeps_its_get_ttl_zero_rule() {
+    let rig = Rig::new(RigOptions::default()).await;
+    std::fs::write(
+        rig.dir.path().join("cache_rules.json"),
+        r#"{"rules":[{"pattern":"test-bucket/zero/**","get_ttl":"0s","ram_cache_eligible":true}]}"#,
+    )
+    .unwrap();
+    let zero = "/test-bucket/zero/object.bin";
+    let other = "/test-bucket/other/object.bin";
+    let zero_data = rig.mock.put(zero, OBJECT_LEN);
+    let other_data = rig.mock.put(other, OBJECT_LEN);
+    for (path, data) in [(zero, &zero_data), (other, &other_data)] {
+        let (_, body) = rig.get(path, &[]).await;
+        assert_eq!(&body[..], &data[..], "first GET of {path}");
     }
-    data
-}
-
-/// A widened page promoted to RAM from the journal, before any `.meta` lists it, is not served
-/// from RAM 1.5 s after its fetch with `get_ttl` 1 s.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn f_widened_ram_page_from_the_journal_past_its_ttl_is_fetched_again() {
-    let rig = Rig::new(RigOptions {
-        consolidate: false,
-        ram_cache: true,
-        ..RigOptions::default()
-    })
-    .await;
-    write_widening_rule(&rig, "1s");
-    let path = "/test-bucket/widened-ram-journal-ttl.bin";
-    let data = rig.mock.put(path, OBJECT_LEN);
-    let (_, body) = rig.get(path, &[("range", "bytes=10-99".to_string())]).await;
-    assert_eq!(&body[..], &data[10..=99]);
-    wait_pending(&rig, path, 0, 1023).await;
-    let before = rig.mock.hits(path);
-    let (_, body) = rig
-        .get(path, &[("range", "bytes=200-299".to_string())])
-        .await;
-    assert_eq!(&body[..], &data[200..=299]);
-    assert_eq!(
-        rig.mock.hits(path),
-        before,
-        "the second read of a fresh journal-pending widened page went to the origin"
-    );
-    let key = Rig::cache_key(path);
-    let until = tokio::time::Instant::now() + proxy_rig::STEP;
-    while rig
-        .cache_manager
-        .get_range_from_ram_cache_hit(&key, 0, 1023, Duration::from_secs(3600))
-        .is_none()
-    {
-        assert!(
-            tokio::time::Instant::now() < until,
-            "the journal-pending widened page was not promoted to RAM within {:?}",
-            proxy_rig::STEP
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    rig.wait_meta(other).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (zero_before, other_before) = (rig.mock.hits(zero), rig.mock.hits(other));
+    for (path, data) in [(zero, &zero_data), (other, &other_data)] {
+        let (_, body) = rig.get(path, &[]).await;
+        assert_eq!(&body[..], &data[..], "repeat GET of {path}");
     }
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let before = rig.mock.hits(path);
-    let (_, body) = rig
-        .get(path, &[("range", "bytes=300-399".to_string())])
-        .await;
-    assert_eq!(&body[..], &data[300..=399]);
-    let after = rig.mock.hits(path);
-    assert!(
-        after > before,
-        "a widened page promoted to RAM from the journal, 1.5 s after its fetch with get_ttl \
-         1 s, was served from the cache (origin hits {before} before the read, {after} after)"
-    );
-}
-
-/// A widened page in RAM, 1.5 s after its fetch with `get_ttl` 1 s, is not served from RAM.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d_widened_ram_page_past_its_ttl_is_fetched_again() {
-    let rig = Rig::new(RigOptions {
-        ram_cache: true,
-        ..RigOptions::default()
-    })
-    .await;
-    write_widening_rule(&rig, "1s");
-    let path = "/test-bucket/widened-ram-ttl.bin";
-    let data = seed_ram_page(&rig, path).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let before = rig.mock.hits(path);
-    let (_, body) = rig
-        .get(path, &[("range", "bytes=300-399".to_string())])
-        .await;
-    assert_eq!(&body[..], &data[300..=399]);
-    let after = rig.mock.hits(path);
-    assert!(
-        after > before,
-        "a widened page in RAM 1.5 s after its fetch with get_ttl 1 s was served from the cache \
-         (origin hits {before} before the read, {after} after)"
-    );
-}
-
-/// Control for `d`: inside a long `get_ttl` the RAM page is still served.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e_widened_ram_page_inside_its_ttl_is_served() {
-    let rig = Rig::new(RigOptions {
-        ram_cache: true,
-        ..RigOptions::default()
-    })
-    .await;
-    write_widening_rule(&rig, "3600s");
-    let path = "/test-bucket/widened-ram-long-ttl.bin";
-    let data = seed_ram_page(&rig, path).await;
-    let before = rig.mock.hits(path);
-    let (_, body) = rig
-        .get(path, &[("range", "bytes=300-399".to_string())])
-        .await;
-    assert_eq!(&body[..], &data[300..=399]);
     assert_eq!(
-        rig.mock.hits(path),
-        before,
-        "a widened page in RAM inside get_ttl 3600 s went to the origin"
+        rig.mock.hits(other),
+        other_before,
+        "control: the key under no rule is served from the cache"
+    );
+    assert!(
+        rig.mock.hits(zero) > zero_before,
+        "the get_ttl \"0s\" key was served from the cache without asking the origin: the rule \
+         beside ram_cache_eligible did not apply (origin requests {} before the repeat, {} after)",
+        zero_before,
+        rig.mock.hits(zero)
     );
 }

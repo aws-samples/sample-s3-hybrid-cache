@@ -11,7 +11,7 @@ use tempfile::TempDir;
 async fn test_stream_range_data_8mib_uncompressed() {
     let temp_dir = TempDir::new().unwrap();
     let mut cache_manager =
-        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
     cache_manager.initialize().await.unwrap();
 
     let cache_key = "test-bucket/large-object.bin";
@@ -121,7 +121,7 @@ async fn test_stream_range_data_8mib_uncompressed() {
 async fn test_stream_range_data_compressed() {
     let temp_dir = TempDir::new().unwrap();
     let mut cache_manager =
-        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, true, 1_048_576); // compression enabled
+        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, true, 1_048_576); // compression enabled
     cache_manager.initialize().await.unwrap();
 
     let cache_key = "test-bucket/compressed-object.txt";
@@ -211,7 +211,7 @@ async fn test_stream_range_data_compressed() {
 async fn test_stream_range_data_missing_file() {
     let temp_dir = TempDir::new().unwrap();
     let cache_manager =
-        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+        DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
     cache_manager.initialize().await.unwrap();
 
     // Create a fake RangeSpec pointing to a non-existent file

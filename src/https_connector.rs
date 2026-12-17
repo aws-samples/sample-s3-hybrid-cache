@@ -760,10 +760,13 @@ impl Service<Uri> for CustomHttpsConnector {
                         (ip, h, metrics_key)
                     }
                     None => {
-                        warn!(
-                            "[HTTPS_CONNECTOR] No hostname mapping found for IP {}, TLS SNI may fail",
-                            ip
-                        );
+                        // A plaintext target does no handshake, so there is no SNI to lose.
+                        if !matches!(transport_mode, Some(TransportMode::Plaintext)) {
+                            warn!(
+                                "[HTTPS_CONNECTOR] No hostname mapping found for IP {}, TLS SNI may fail",
+                                ip
+                            );
+                        }
                         (ip, ip.to_string(), metrics_key)
                     }
                 }
@@ -1882,6 +1885,80 @@ mod bracketed_authority_tests {
                 .dns_lookups_started_for_test(&bracketed),
             0,
             "the bracketed string must never reach the name lookup"
+        );
+    }
+
+    /// A `tracing` writer that collects what the captured WARN events print.
+    #[derive(Clone)]
+    struct WarnBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for WarnBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    /// Dial `127.0.0.1:<port>` (an IP-literal authority with no hostname mapping in the pool)
+    /// under an upstream override of `scheme`, and return the captured WARN text.
+    async fn warns_when_dialling(scheme: UpstreamScheme) -> String {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = ConnectionPoolConfig::default();
+        let pool_manager = Arc::new(tokio::sync::RwLock::new(
+            ConnectionPoolManager::new_with_config(config.clone()).unwrap(),
+        ));
+        let overrides: std::collections::HashMap<String, UpstreamOverrideConfig> = [(
+            format!("127.0.0.1:{port}"),
+            UpstreamOverrideConfig {
+                scheme,
+                validate_tls: false,
+            },
+        )]
+        .into_iter()
+        .collect();
+        let mut connector = CustomHttpsConnector::new(
+            Arc::clone(&pool_manager),
+            Arc::new(rustls::RootCertStore::empty()),
+            config,
+            Arc::new(IpHealthTracker::new(3)),
+            Arc::new(UpstreamOverrides::from_config(&overrides)),
+        );
+        let buffer = WarnBuffer(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let uri: Uri = format!("http://127.0.0.1:{port}/bucket/key")
+            .parse()
+            .unwrap();
+        // The TLS case ends in a failed handshake (the listener never answers), which is
+        // beside the point; the WARN under test is emitted before the connect.
+        let _ = tokio::time::timeout(Duration::from_secs(2), connector.call(uri)).await;
+        drop(guard);
+        let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        drop(listener);
+        text
+    }
+    /// RED SIDE (defect: the WARN is unconditional): a plaintext target logs the SNI WARN
+    /// on the base. The TLS arm is the control that the WARN is still emitted where an SNI
+    /// is sent, so the plaintext assertion cannot pass because capture is broken.
+    #[tokio::test]
+    async fn the_sni_warning_is_for_tls_targets_only() {
+        let plaintext = warns_when_dialling(UpstreamScheme::Http).await;
+        let tls = warns_when_dialling(UpstreamScheme::Https).await;
+        assert!(
+            tls.contains("No hostname mapping found"),
+            "a TLS target keeps the WARN: {tls:?}"
+        );
+        assert!(
+            !plaintext.contains("No hostname mapping found"),
+            "a plaintext target has no SNI to lose: {plaintext:?}"
         );
     }
 }

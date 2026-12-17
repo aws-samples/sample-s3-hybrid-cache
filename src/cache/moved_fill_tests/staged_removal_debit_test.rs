@@ -394,7 +394,7 @@ async fn a_graduation_is_debited_at_the_next_cycle_without_a_fold() {
         let before = derived(&m).await;
         let bytes = census(dir, std::slice::from_ref(&keys[0]));
         let graduations = m.get_write_cache_graduations_total().await;
-        let graduated = m.refresh_write_cache_ttl(&keys[0]).await;
+        let graduated = m.refresh_write_cache_ttl(&keys[0], None).await;
         let consolidator = m.get_journal_consolidator().await.expect("consolidator");
         let _ = consolidator.run_consolidation_cycle().await;
         let figure = derived(&m).await;
@@ -551,7 +551,7 @@ async fn a_pass_after_graduations_sizes_without_the_graduated_bytes() {
         let before = derived(&m).await;
         assert!(before > trigger, "fixture: over the trigger");
         for key in &keys[..2] {
-            let _ = m.refresh_write_cache_ttl(key).await;
+            let _ = m.refresh_write_cache_ttl(key, None).await;
         }
         let consolidator = m.get_journal_consolidator().await.expect("consolidator");
         let _ = consolidator.run_consolidation_cycle().await;
@@ -650,7 +650,7 @@ async fn a_graduation_is_in_the_graduating_proxys_own_figure_before_its_cycle_fl
         let keys = stage(&m, 3).await;
         let before = derived(&m).await;
         let bytes = census(dir, std::slice::from_ref(&keys[0]));
-        let graduated = m.refresh_write_cache_ttl(&keys[0]).await;
+        let graduated = m.refresh_write_cache_ttl(&keys[0], None).await;
         let figure = derived(&m).await;
         println!(
             "T4i own unflushed debit: before={before} bytes={bytes} figure={figure} \

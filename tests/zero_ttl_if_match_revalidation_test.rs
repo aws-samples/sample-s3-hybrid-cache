@@ -25,6 +25,7 @@
 //! [`NEW_FILL`] so that bytes relayed from S3 are told apart from the cached
 //! [`OLD_FILL`] bytes.
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::time::Duration;

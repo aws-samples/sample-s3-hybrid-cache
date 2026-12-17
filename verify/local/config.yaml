@@ -1,0 +1,40 @@
+# The proxy's configuration in the local test environment (compose.yaml mounts it read-only). Every field
+# not set here takes its default. The proxy reads it at startup, so a change takes `docker restart s3-proxy`.
+server:
+  mode: "proxy_only"
+  proxy_port: 3128
+
+cache:
+  cache_dir: "/var/lib/s3-proxy/cache"
+  max_cache_size: 8589934592  # 8 GiB, above T59's 5 GiB fixture
+  # The fleet's value: a cached range below it is served from one buffer (up to 8 MiB) rather than streamed from disk,
+  # the path T59e checks.
+  disk_streaming_threshold: 268435456
+  write_cache_enabled: true
+  write_cache_max_object_size: 1073741824  # 1 GiB, so the suite's 256 MiB and 512 MiB uploads are cached
+
+logging:
+  access_log_dir: "/var/lib/s3-proxy/logs/access"
+  app_log_dir: "/var/lib/s3-proxy/logs/app"
+  local_state_dir: "/var/lib/s3-proxy/state"
+  access_log_enabled: true
+
+connection_pool:
+  upstream_overrides:
+    # The RustFS origin, as both the proxy and this machine reach it (the proxy shares its network namespace).
+    # Plaintext, as in docs/GETTING_STARTED.md's local recipe; without this entry the proxy dials it with
+    # verified TLS on 443 and the origin groups fail.
+    "127.0.0.1:9000":
+      scheme: http
+    # The RustFS server standing in for S3 (proxy.endpoint_url in verify.conf).
+    "198.18.71.10:3128":
+      scheme: http
+
+# Inside a container 127.0.0.1 is the container's own loopback, so the monitoring listeners bind every
+# address there; compose.yaml publishes each of them on this machine's 127.0.0.1 only.
+health:
+  bind_address: "0.0.0.0"
+metrics:
+  bind_address: "0.0.0.0"
+dashboard:
+  bind_address: "0.0.0.0"

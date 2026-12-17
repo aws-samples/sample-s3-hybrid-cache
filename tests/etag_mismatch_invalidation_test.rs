@@ -7,6 +7,7 @@
 //! - Task 6.1: ETag comparison in find_cached_ranges
 //! - Task 6.2: Method to invalidate stale ranges
 
+#[path = "common/common.rs"]
 mod common;
 
 use s3_proxy::cache::{CacheEvictionAlgorithm, CacheManager};
@@ -28,8 +29,6 @@ async fn test_etag_mismatch_detection_in_find_cached_ranges() -> Result<()> {
     // Create cache manager
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         cache_dir.clone(),
-        false, // RAM cache disabled
-        0,
         1024 * 1024 * 1024, // 1GB max cache size
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -50,14 +49,12 @@ async fn test_etag_mismatch_detection_in_find_cached_ranges() -> Result<()> {
         1_048_576,                          // compression_batch_size
         false,                              // evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     ));
 
     let disk_cache_manager = Arc::new(tokio::sync::RwLock::new(DiskCacheManager::new(
         cache_dir.clone(),
         true,
-        1024,
         false,
         1_048_576,
     )));

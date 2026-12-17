@@ -26,11 +26,7 @@ fn setup(cache_dir: &Path) -> Arc<tokio::sync::RwLock<DiskCacheManager>> {
     for sub in ["metadata/_journals", "size_tracking", "locks", "ranges"] {
         std::fs::create_dir_all(cache_dir.join(sub)).unwrap();
     }
-    let manager = Arc::new(CacheManager::new_with_defaults(
-        cache_dir.to_path_buf(),
-        false,
-        0,
-    ));
+    let manager = Arc::new(CacheManager::new_with_defaults(cache_dir.to_path_buf()));
     Arc::new(tokio::sync::RwLock::new(
         manager.create_configured_disk_cache_manager(),
     ))

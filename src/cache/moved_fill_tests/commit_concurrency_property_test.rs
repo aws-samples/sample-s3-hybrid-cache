@@ -96,7 +96,6 @@ async fn setup(cache_dir: &Path) -> (Arc<DiskCacheManager>, Arc<JournalConsolida
     let mut cache_manager = DiskCacheManager::new(
         cache_dir.clone(),
         false, // compression_enabled — off, so delta == RANGE_SIZE per commit
-        1024,  // compression_threshold (unused when disabled)
         false, // write_cache_enabled
         1_048_576,
     );

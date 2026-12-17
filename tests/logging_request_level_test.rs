@@ -4,6 +4,7 @@
 //! subscriber, and the application-log checks read the file it writes, so no other test may
 //! share this process. The subscriber is installed once, at debug level, by the first test
 //! that builds a logger; every test uses the same application-log directory.
+#[path = "common/common.rs"]
 mod common;
 
 use std::net::SocketAddr;
@@ -135,7 +136,6 @@ fn test_config(cache_dir: PathBuf) -> Arc<Config> {
     let mut config = Config::default();
     config.cache.cache_dir = cache_dir;
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = true;
     config.cache.bucket_settings_staleness_threshold = Duration::ZERO;
     config.cache.max_cache_size = 64 * 1024 * 1024;
     config.cache.read_cache_enabled = true;
@@ -193,8 +193,6 @@ async fn start(
 async fn make_cache_infra(config: &Arc<Config>) -> (Arc<CacheManager>, Arc<RangeHandler>) {
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         config.cache.cache_dir.clone(),
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -215,7 +213,6 @@ async fn make_cache_infra(config: &Arc<Config>) -> (Arc<CacheManager>, Arc<Range
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     ));
 
@@ -373,10 +370,10 @@ async fn a_backslash_before_a_quote_in_a_path_is_written_escaped() {
     );
     assert_eq!(record_fields(&line).len(), RECORD_FIELDS, "record: {line}");
 }
-/// A presigned range read served from the RAM tier writes its path to the application log at
+/// A presigned range read served from the cache writes its path to the application log at
 /// debug level; the signature must not appear there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_presigned_range_hit_from_ram_leaves_no_signature_in_the_application_log() {
+async fn a_presigned_range_hit_leaves_no_signature_in_the_application_log() {
     let tmp = TempDir::new().unwrap();
     let logs = TempDir::new().unwrap();
     let logger = logger_in(logs.path());
@@ -393,23 +390,23 @@ async fn a_presigned_range_hit_from_ram_leaves_no_signature_in_the_application_l
     let path = format!(
         "/ramlog/object.bin?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIDFIXTURE%2F20260101%2Fus-west-2%2Fs3%2Faws4_request&X-Amz-Date={now}&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Signature=needle0123abc" // gitleaks:allow
     );
-    let mut reached_ram = false;
+    let mut reached_hit = false;
     for _ in 0..40 {
         let status = raw_get(server.addr, &path, &["Range: bytes=0-99"]).await;
         assert!(
             status == 200 || status == 206,
             "presigned range read: {status}"
         );
-        if app_log_text().contains("source=ram") {
-            reached_ram = true;
+        if app_log_text().contains("source=disk_buffered") {
+            reached_hit = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let text = app_log_text();
     assert!(
-        reached_ram,
-        "the RAM serve path was never reached, so this test measures nothing"
+        reached_hit,
+        "the buffered cache-hit serve path was never reached, so this test measures nothing"
     );
     assert!(
         !text.contains("needle0123abc"),

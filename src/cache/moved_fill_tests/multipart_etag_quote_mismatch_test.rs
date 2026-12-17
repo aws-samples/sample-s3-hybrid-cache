@@ -61,7 +61,7 @@ fn object_metadata(etag: &str) -> ObjectMetadata {
 }
 
 async fn disk_instance(cache_dir: &Path) -> DiskCacheManager {
-    let manager = DiskCacheManager::new(cache_dir.to_path_buf(), false, 1024, false, 1_048_576);
+    let manager = DiskCacheManager::new(cache_dir.to_path_buf(), false, false, 1_048_576);
     manager
         .initialize()
         .await
@@ -83,7 +83,7 @@ impl Fixture {
     async fn new() -> Self {
         let dir = TempDir::new().unwrap();
         let cache_dir = dir.path().to_path_buf();
-        let manager = Arc::new(CacheManager::new_with_defaults(cache_dir.clone(), false, 0));
+        let manager = Arc::new(CacheManager::new_with_defaults(cache_dir.clone()));
         let reader_disk = Arc::new(RwLock::new(disk_instance(&cache_dir).await));
         let range_handler = RangeHandler::new(manager.clone(), reader_disk);
         let writer = disk_instance(&cache_dir).await;

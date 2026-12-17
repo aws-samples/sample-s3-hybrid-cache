@@ -43,7 +43,10 @@ pub struct OtlpExporter {
 /// all callbacks.
 ///
 /// Spec: per-bucket-metrics. Requirements: 4.1, 4.2, 4.3, 4.4, 4.5
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "the fields only keep the SDK callbacks registered until drop; nothing reads them"
+)]
 struct PerBucketInstruments {
     bytes_downloaded: ObservableCounter<u64>, // mirrors S3 BytesDownloaded
     bytes_uploaded: ObservableCounter<u64>,   // mirrors S3 BytesUploaded
@@ -60,7 +63,6 @@ struct Instruments {
     cache_read_cache_size: Gauge<u64>,
     cache_read_cache_size_inverted_secs: Gauge<u64>,
     cache_write_cache_size: Gauge<u64>,
-    cache_ram_cache_size: Gauge<u64>,
     // -- cache: hits/misses/evictions --
     cache_hits: Gauge<u64>,
     cache_misses: Gauge<u64>,
@@ -68,16 +70,6 @@ struct Instruments {
     cache_s3_requests_saved: Gauge<u64>,
     // -- cache: bytes saved --
     bytes_served_from_cache: Gauge<u64>,
-    // -- cache per-tier: RAM --
-    ram_cache_hits: Gauge<u64>,
-    ram_cache_misses: Gauge<u64>,
-    ram_cache_evictions: Gauge<u64>,
-    // Admissions declined for `ram_cache_eligible: false`: tells a closed gate from an
-    // ineffective tier, which `ram_cache_hits`/`ram_cache_misses` alone cannot.
-    ram_cache_eligibility_skips_total: Gauge<u64>,
-    // A level: entries resident in the RAM tier, so an OTLP-only deployment can see one-entry-
-    // per-extent residency and an invalidation-driven drop that `ram_cache_evictions` misses.
-    ram_cache_entries: Gauge<u64>,
     // -- cache per-tier: metadata --
     metadata_cache_hits: Gauge<u64>,
     metadata_cache_misses: Gauge<u64>,
@@ -108,6 +100,8 @@ struct Instruments {
     cache_volume_stall_breaker_open: Gauge<u64>,
     cache_volume_stall_breaker_trips_total: Gauge<u64>,
     cache_tee_abandoned_total_put: Gauge<u64>,
+    cache_get_miss_commit_backlog_full_total: Gauge<u64>,
+    cache_buffered_fill_backlog_full_total: Gauge<u64>,
     cache_metadata_heal_overwrite_total: Gauge<u64>,
     cache_upstream_idle_abort_total_mid_stream: Gauge<u64>,
     cache_upstream_idle_abort_total_pre_stream: Gauge<u64>,
@@ -260,6 +254,8 @@ struct Instruments {
     // all — could not see the pass failing through any other instrument: the duration and the scan
     // age both go stale silently, and staleness is indistinguishable from an idle cache.
     cache_st_size_folds_declined_overlap_total: Gauge<u64>,
+    cache_shard_state_reaped_total: Gauge<u64>,
+    cache_empty_shard_dirs_removed_total: Gauge<u64>,
     cache_st_size_fold_last_duration_secs: Gauge<u64>,
     cache_st_size_fold_oldest_shard_scan_age_secs: Gauge<u64>,
     cache_shard_sum_bytes: Gauge<u64>,
@@ -408,7 +404,7 @@ struct Instruments {
     //
     // The section shipped `/metrics`-only, so an OTLP-only deployment could not see any of the
     // four figures — including `flush_errors_total`, the one the section exists to alarm on: the
-    // entries it counts carry the TTL refreshes and access counts eviction ranks candidates by, so
+    // entries it counts carry the access counts and access times eviction ranks candidates by, so
     // losing them silently skews eviction toward objects that are in fact hot.
     //
     // `entries_flushed_total` is the one to read first when `flush_errors_total` is flat: a flush
@@ -419,7 +415,7 @@ struct Instruments {
     cache_hit_buffer_updates_recorded_total: Gauge<u64>,
     cache_hit_buffer_entries_flushed_total: Gauge<u64>,
     cache_hit_buffer_flush_errors_total: Gauge<u64>,
-    cache_hit_buffer_ram_records_dropped_total: Gauge<u64>,
+    cache_hit_buffer_updates_dropped_total: Gauge<u64>,
     // -- fill_visibility: streamed fills servable before consolidation --
     //
     // Per-instance, and `Option`: recorded only when a cache manager is wired in, so an absent
@@ -445,8 +441,8 @@ struct Instruments {
     //
     // Monotone since process start: `rejected_total`, `aborted_accumulations_total`, and
     // `peak_reserved_bytes` (a high-water mark). Levels: `reserved_bytes`. Configuration in force:
-    // `ceiling_bytes` and `ram_cache_max_bytes`, exported for the reason `cache.tail_max_entries`
-    // is — a numerator without its denominator cannot be read as saturation. All six are gauges,
+    // `ceiling_bytes`, exported for the reason `cache.tail_max_entries` is — a numerator without
+    // its denominator cannot be read as saturation. All five are gauges,
     // like every `_total` on this exporter: the export records a cumulative snapshot, and an OTLP
     // counter takes increments.
     inflight_memory_reserved_bytes: Gauge<u64>,
@@ -458,7 +454,6 @@ struct Instruments {
     // sample of `reserved_bytes` can miss a brief reservation.
     inflight_memory_granted_total: Gauge<u64>,
     inflight_memory_granted_bytes_total: Gauge<u64>,
-    inflight_memory_ram_cache_max_bytes: Gauge<u64>,
     inflight_memory_buffered_serve_sliced_streams_total: Gauge<u64>,
     inflight_memory_buffered_serve_degraded_chained_stream_total: Gauge<u64>,
     inflight_memory_buffered_serve_degraded_forward_gap_total: Gauge<u64>,
@@ -473,6 +468,7 @@ struct Instruments {
     inflight_memory_buffered_serve_size_gt_8mib_total: Gauge<u64>,
     inflight_memory_buffered_serve_peak_materialised_bytes: Gauge<u64>,
     inflight_memory_buffered_serve_full_object_total: Gauge<u64>,
+    inflight_memory_page_widening_served_unwidened_total: Gauge<u64>,
     // -- atomic_metadata: the metadata slot lock, corrupt range files, discarded journal credits --
     //
     // All nine of the section's fields. The four slot-lock figures are
@@ -535,8 +531,6 @@ struct Instruments {
     page_cache_page_hits: Gauge<u64>,
     page_cache_skipped_signed_range: Gauge<u64>,
     page_cache_fallbacks: Gauge<u64>,
-    page_cache_ram_page_promotions: Gauge<u64>,
-    page_cache_ram_page_promotion_skipped: Gauge<u64>,
     // -- cache_rules --
     cache_rules_reloads_total: Gauge<u64>,
     cache_rules_reload_failures_total: Gauge<u64>,
@@ -703,7 +697,6 @@ impl OtlpExporter {
             cache_read_cache_size: g_u64!("cache.read_cache_size"),
             cache_read_cache_size_inverted_secs: g_u64!("cache.read_cache_size_inverted_secs"),
             cache_write_cache_size: g_u64!("cache.write_cache_size"),
-            cache_ram_cache_size: g_u64!("cache.ram_cache_size"),
             // cache: hits/misses/evictions
             cache_hits: g_u64!("cache.cache_hits"),
             cache_misses: g_u64!("cache.cache_misses"),
@@ -711,12 +704,6 @@ impl OtlpExporter {
             cache_s3_requests_saved: g_u64!("cache.s3_requests_saved"),
             // cache: bytes saved
             bytes_served_from_cache: g_u64!("cache.bytes_served_from_cache"),
-            // cache per-tier: RAM
-            ram_cache_hits: g_u64!("cache.ram_cache_hits"),
-            ram_cache_misses: g_u64!("cache.ram_cache_misses"),
-            ram_cache_evictions: g_u64!("cache.ram_cache_evictions"),
-            ram_cache_eligibility_skips_total: g_u64!("cache.ram_cache_eligibility_skips_total"),
-            ram_cache_entries: g_u64!("cache.ram_cache_entries"),
             // cache per-tier: metadata
             metadata_cache_hits: g_u64!("cache.metadata_cache_hits"),
             metadata_cache_misses: g_u64!("cache.metadata_cache_misses"),
@@ -727,7 +714,6 @@ impl OtlpExporter {
             // `every_metadata_cache_field_has_an_otlp_instrument` carry no exclusion list, which
             // matters because an exclusion list is exactly where the next unexported field lands
             // silently. `cache.max_cache_size_limit` is the precedent: a capacity, exported.
-            // `cache.ram_cache_max_size` remains unexported and is a separate pre-existing gap.
             metadata_cache_max_entries: g_u64!("cache.metadata_cache_max_entries"),
             metadata_cache_evictions: g_u64!("cache.metadata_cache_evictions"),
             metadata_cache_stale_refreshes: g_u64!("cache.metadata_cache_stale_refreshes"),
@@ -770,6 +756,12 @@ impl OtlpExporter {
                 "cache.volume_stall_breaker_trips_total"
             ),
             cache_tee_abandoned_total_put: g_u64!("cache.tee_abandoned_total_put"),
+            cache_get_miss_commit_backlog_full_total: g_u64!(
+                "cache.get_miss_commit_backlog_full_total"
+            ),
+            cache_buffered_fill_backlog_full_total: g_u64!(
+                "cache.buffered_fill_backlog_full_total"
+            ),
             cache_metadata_heal_overwrite_total: g_u64!("cache.metadata_heal_overwrite_total"),
             cache_upstream_idle_abort_total_mid_stream: g_u64!(
                 "cache.upstream_idle_abort_total_mid_stream"
@@ -996,6 +988,8 @@ impl OtlpExporter {
             cache_st_size_folds_declined_overlap_total: g_u64!(
                 "cache.st_size_folds_declined_overlap_total"
             ),
+            cache_shard_state_reaped_total: g_u64!("cache.shard_state_reaped_total"),
+            cache_empty_shard_dirs_removed_total: g_u64!("cache.empty_shard_dirs_removed_total"),
             cache_st_size_fold_last_duration_secs: g_u64!("cache.st_size_fold_last_duration_secs"),
             cache_st_size_fold_oldest_shard_scan_age_secs: g_u64!(
                 "cache.st_size_fold_oldest_shard_scan_age_secs"
@@ -1154,8 +1148,8 @@ impl OtlpExporter {
                 "cache_hit_buffer.entries_flushed_total"
             ),
             cache_hit_buffer_flush_errors_total: g_u64!("cache_hit_buffer.flush_errors_total"),
-            cache_hit_buffer_ram_records_dropped_total: g_u64!(
-                "cache_hit_buffer.ram_records_dropped_total"
+            cache_hit_buffer_updates_dropped_total: g_u64!(
+                "cache_hit_buffer.updates_dropped_total"
             ),
             // fill_visibility
             fill_visibility_entries: g_u64!("fill_visibility.entries"),
@@ -1184,7 +1178,6 @@ impl OtlpExporter {
             ),
             inflight_memory_granted_total: g_u64!("inflight_memory.granted_total"),
             inflight_memory_granted_bytes_total: g_u64!("inflight_memory.granted_bytes_total"),
-            inflight_memory_ram_cache_max_bytes: g_u64!("inflight_memory.ram_cache_max_bytes"),
             inflight_memory_buffered_serve_sliced_streams_total: g_u64!(
                 "inflight_memory.buffered_serve_sliced_streams_total"
             ),
@@ -1226,6 +1219,9 @@ impl OtlpExporter {
             ),
             inflight_memory_buffered_serve_full_object_total: g_u64!(
                 "inflight_memory.buffered_serve_full_object_total"
+            ),
+            inflight_memory_page_widening_served_unwidened_total: g_u64!(
+                "inflight_memory.page_widening_served_unwidened_total"
             ),
             // atomic_metadata (the four live slot-lock figures only; see the struct comment)
             atomic_metadata_lock_acquisitions_successful: g_u64!(
@@ -1285,8 +1281,6 @@ impl OtlpExporter {
             page_cache_page_hits: g_u64!("page_cache.page_hits"),
             page_cache_skipped_signed_range: g_u64!("page_cache.skipped_signed_range"),
             page_cache_fallbacks: g_u64!("page_cache.fallbacks"),
-            page_cache_ram_page_promotions: g_u64!("page_cache.ram_page_promotions"),
-            page_cache_ram_page_promotion_skipped: g_u64!("page_cache.ram_page_promotion_skipped"),
             // cache_rules
             cache_rules_reloads_total: g_u64!("cache_rules.reloads_total"),
             cache_rules_reload_failures_total: g_u64!("cache_rules.reload_failures_total"),
@@ -1331,7 +1325,6 @@ impl OtlpExporter {
             i.cache_read_cache_size_inverted_secs
                 .record(c.read_cache_size_inverted_secs, a);
             i.cache_write_cache_size.record(c.write_cache_size, a);
-            i.cache_ram_cache_size.record(c.ram_cache_size, a);
             // Skipped rather than recorded as 0 when unknown: an age of 0 reads as fresh.
             if let Some(v) = c.in_progress_part_bytes_age_secs {
                 i.cache_in_progress_part_bytes_age_secs.record(v, a);
@@ -1347,13 +1340,6 @@ impl OtlpExporter {
                 .record(c.cache_hits + c.metadata_cache_hits, a);
             i.bytes_served_from_cache
                 .record(c.bytes_served_from_cache, a);
-            // RAM tier
-            i.ram_cache_hits.record(c.ram_cache_hits, a);
-            i.ram_cache_misses.record(c.ram_cache_misses, a);
-            i.ram_cache_evictions.record(c.ram_cache_evictions, a);
-            i.ram_cache_eligibility_skips_total
-                .record(c.ram_cache_eligibility_skips_total, a);
-            i.ram_cache_entries.record(c.ram_cache_entries, a);
             // metadata tier
             i.metadata_cache_hits.record(c.metadata_cache_hits, a);
             i.metadata_cache_misses.record(c.metadata_cache_misses, a);
@@ -1409,6 +1395,10 @@ impl OtlpExporter {
                 .record(c.volume_stall_breaker_trips_total, a);
             i.cache_tee_abandoned_total_put
                 .record(c.tee_abandoned_total_put, a);
+            i.cache_get_miss_commit_backlog_full_total
+                .record(c.get_miss_commit_backlog_full_total, a);
+            i.cache_buffered_fill_backlog_full_total
+                .record(c.buffered_fill_backlog_full_total, a);
             i.cache_metadata_heal_overwrite_total
                 .record(c.metadata_heal_overwrite_total, a);
             i.cache_upstream_idle_abort_total_mid_stream
@@ -1732,8 +1722,8 @@ impl OtlpExporter {
                 .record(chb.entries_flushed_total, a);
             i.cache_hit_buffer_flush_errors_total
                 .record(chb.flush_errors_total, a);
-            i.cache_hit_buffer_ram_records_dropped_total
-                .record(chb.ram_records_dropped_total, a);
+            i.cache_hit_buffer_updates_dropped_total
+                .record(chb.updates_dropped_total, a);
         }
         // fill_visibility: same `Option` convention as `cache_hit_buffer` above — a gap, not
         // zeroes, when no cache manager is wired in.
@@ -1870,8 +1860,6 @@ impl OtlpExporter {
         i.inflight_memory_granted_total.record(im.granted_total, a);
         i.inflight_memory_granted_bytes_total
             .record(im.granted_bytes_total, a);
-        i.inflight_memory_ram_cache_max_bytes
-            .record(im.ram_cache_max_bytes, a);
         i.inflight_memory_buffered_serve_sliced_streams_total
             .record(im.buffered_serve_sliced_streams_total, a);
         i.inflight_memory_buffered_serve_degraded_chained_stream_total
@@ -1903,6 +1891,8 @@ impl OtlpExporter {
             .record(im.buffered_serve_peak_materialised_bytes, a);
         i.inflight_memory_buffered_serve_full_object_total
             .record(im.buffered_serve_full_object_total, a);
+        i.inflight_memory_page_widening_served_unwidened_total
+            .record(im.page_widening_served_unwidened_total, a);
         // atomic_metadata: an `Option`, so an absent section leaves a gap rather than four zeroes
         // — the convention every optional section on this exporter follows. Always `Some` in the
         // shipped collector, so in practice the gap does not occur.
@@ -1981,10 +1971,6 @@ impl OtlpExporter {
         i.page_cache_skipped_signed_range
             .record(pc.skipped_signed_range, a);
         i.page_cache_fallbacks.record(pc.fallbacks, a);
-        i.page_cache_ram_page_promotions
-            .record(pc.ram_page_promotions, a);
-        i.page_cache_ram_page_promotion_skipped
-            .record(pc.ram_page_promotion_skipped, a);
         // cache_rules
         if let Some(cr) = &metrics.cache_rules {
             i.cache_rules_reloads_total.record(cr.reloads_total, a);
@@ -2064,6 +2050,12 @@ impl OtlpExporter {
             // the only machine-readable signal for that, since the declined path logs at `debug`.
             i.cache_st_size_folds_declined_overlap_total
                 .record(c.st_size_fold.st_size_folds_declined_overlap_total, a);
+            // Process counters, always recorded: zero is the true reading of a process whose
+            // passes have found nothing to reap or remove.
+            i.cache_shard_state_reaped_total
+                .record(c.st_size_fold.shard_state_reaped_total, a);
+            i.cache_empty_shard_dirs_removed_total
+                .record(c.st_size_fold.empty_shard_dirs_removed_total, a);
             // Whole seconds, and `0` covers both "no pass has completed" and "a pass finished
             // inside a second" — so a zero here is not evidence that nothing ran. Read the decline
             // counter above to tell those apart.
@@ -2877,8 +2869,6 @@ mod tests {
                 page_hits: 0,
                 skipped_signed_range: 0,
                 fallbacks: 0,
-                ram_page_promotions: 0,
-                ram_page_promotion_skipped: 0,
             })
             .unwrap(),
         );
@@ -2992,12 +2982,11 @@ mod tests {
     /// precisely where the next unexported field lands silently — the eviction guard above records
     /// a three-field residual that grew to twenty-three because nothing failed — and a capacity is
     /// not a reason to exclude in any case, since `cache.max_cache_size_limit` is a capacity and is
-    /// exported. `cache.ram_cache_max_size` is still unexported; that is a separate pre-existing
-    /// gap in the RAM tier, outside this guard's prefix and not addressed here.
+    /// exported.
     ///
     /// **The population also covers `pub metadata_read_*`**, the `.meta` reader's own fault
     /// counters (`metadata_read_stale_handles_total`, `metadata_read_stale_handle_misses_total`).
-    /// They are not the RAM tier, but they are the same metadata read path's health signal and an
+    /// They are not the metadata cache, but they are the same metadata read path's health signal and an
     /// OTLP-only deployment has no other route to a shared-volume stale-handle fault.
     ///
     /// # RED SIDE
@@ -3454,7 +3443,6 @@ mod tests {
                 read_cache_size: 3072,
                 read_cache_size_inverted_secs: 1800,
                 write_cache_size: 1024,
-                ram_cache_size: 512,
                 in_progress_part_bytes: Some(64),
                 in_progress_part_bytes_age_secs: Some(3),
                 in_progress_part_bytes_drift_bytes: Some(-128),
@@ -3506,7 +3494,6 @@ mod tests {
                     eviction_backlog_projected_bytes: Some(150),
                 },
                 cache_hit_rate_percent: 50.0,
-                ram_cache_hit_rate_percent: 25.0,
                 total_requests: 10,
                 cache_hits: 5,
                 cache_misses: 5,
@@ -3520,6 +3507,8 @@ mod tests {
                 tee_backpressure_events_total_put: 0,
                 tee_backpressure_wait_ms_total_put: 0,
                 tee_abandoned_total_put: 0,
+                get_miss_commit_backlog_full_total: 0,
+                buffered_fill_backlog_full_total: 0,
                 metadata_heal_overwrite_total: 0,
                 upstream_idle_abort_total_mid_stream: 0,
                 upstream_idle_abort_total_pre_stream: 0,
@@ -3557,12 +3546,6 @@ mod tests {
                 cache_part_evictions: 0,
                 cache_part_errors: 0,
                 incomplete_uploads_evicted: 0,
-                ram_cache_hits: 0,
-                ram_cache_misses: 0,
-                ram_cache_evictions: 0,
-                ram_cache_max_size: 0,
-                ram_cache_entries: 0,
-                ram_cache_eligibility_skips_total: 0,
                 metadata_cache_hits: 0,
                 metadata_cache_misses: 0,
                 metadata_cache_entries: 0,
@@ -3629,7 +3612,7 @@ mod tests {
                 updates_recorded_total: 1_204,
                 entries_flushed_total: 1_159,
                 flush_errors_total: 3,
-                ram_records_dropped_total: 7,
+                updates_dropped_total: 0,
             }),
             fill_visibility: Some(crate::metrics::FillVisibilityMetrics {
                 entries: 2,
@@ -3694,8 +3677,6 @@ mod tests {
                 page_hits: 2,
                 skipped_signed_range: 1,
                 fallbacks: 1,
-                ram_page_promotions: 2,
-                ram_page_promotion_skipped: 1,
             },
             request_metrics: RequestMetrics {
                 total_requests: 10,

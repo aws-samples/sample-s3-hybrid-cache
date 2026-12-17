@@ -616,7 +616,13 @@ async fn resolve_existing(
     };
     // `mut` is used only under the `cfg(test)` PUBLISH_IGNORES_BYTES lever; non-test builds
     // never mutate it.
-    #[allow(unused_mut)]
+    #[cfg_attr(
+        not(test),
+        expect(
+            unused_mut,
+            reason = "mutated only by the cfg(test) lever below, so unused outside the test build"
+        )
+    )]
     let mut identical = existing == bytes;
     #[cfg(test)]
     if PUBLISH_IGNORES_BYTES {
@@ -3186,8 +3192,6 @@ mod driver_tests {
         }
         let m = Arc::new(CacheManager::new_with_shared_storage(
             cache_dir.to_path_buf(),
-            false,
-            0,
             max,
             CacheEvictionAlgorithm::TinyLFU,
             1024,
@@ -3208,7 +3212,6 @@ mod driver_tests {
             1_048_576,
             false,
             Duration::from_secs(10),
-            64,
             Duration::from_secs(5),
         ));
         let _ = m.create_configured_disk_cache_manager();

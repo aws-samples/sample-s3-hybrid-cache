@@ -158,7 +158,6 @@ fn populated_metrics() -> SystemMetrics {
             read_cache_size: 3072,
             read_cache_size_inverted_secs: 1800,
             write_cache_size: 1024,
-            ram_cache_size: 512,
             in_progress_part_bytes: Some(64),
             in_progress_part_bytes_age_secs: Some(3),
             in_progress_part_bytes_drift_bytes: Some(-128),
@@ -199,7 +198,6 @@ fn populated_metrics() -> SystemMetrics {
                 eviction_backlog_projected_bytes: Some(150),
             },
             cache_hit_rate_percent: 50.0,
-            ram_cache_hit_rate_percent: 25.0,
             total_requests: 10,
             cache_hits: 5,
             cache_misses: 5,
@@ -213,6 +211,8 @@ fn populated_metrics() -> SystemMetrics {
             tee_backpressure_events_total_put: 0,
             tee_backpressure_wait_ms_total_put: 0,
             tee_abandoned_total_put: 0,
+            get_miss_commit_backlog_full_total: 0,
+            buffered_fill_backlog_full_total: 0,
             metadata_heal_overwrite_total: 0,
             upstream_idle_abort_total_mid_stream: 0,
             upstream_idle_abort_total_pre_stream: 0,
@@ -250,12 +250,6 @@ fn populated_metrics() -> SystemMetrics {
             cache_part_evictions: 0,
             cache_part_errors: 0,
             incomplete_uploads_evicted: 0,
-            ram_cache_hits: 0,
-            ram_cache_misses: 0,
-            ram_cache_evictions: 0,
-            ram_cache_max_size: 0,
-            ram_cache_entries: 0,
-            ram_cache_eligibility_skips_total: 0,
             metadata_cache_hits: 0,
             metadata_cache_misses: 0,
             metadata_cache_entries: 0,
@@ -313,7 +307,7 @@ fn populated_metrics() -> SystemMetrics {
             updates_recorded_total: 1_204,
             entries_flushed_total: 1_159,
             flush_errors_total: 3,
-            ram_records_dropped_total: 7,
+            updates_dropped_total: 0,
         }),
         fill_visibility: None,
         // Every figure a DIFFERENT value, so each key's assertion reads its own field.
@@ -369,8 +363,6 @@ fn populated_metrics() -> SystemMetrics {
             page_hits: 0,
             skipped_signed_range: 0,
             fallbacks: 0,
-            ram_page_promotions: 0,
-            ram_page_promotion_skipped: 0,
         },
         request_metrics: RequestMetrics {
             total_requests: 10,
@@ -918,7 +910,7 @@ fn the_rate_gauges_carry_their_unknowns_and_their_sign_on_the_wire() {
 /// `#[serde(flatten)]` — which would scatter five generically-named counters across the root — reds
 /// this test instead of silently changing every name.
 #[test]
-fn the_cache_hit_buffer_section_reaches_the_wire_with_its_five_figures() {
+fn the_cache_hit_buffer_section_reaches_the_wire_with_its_four_figures() {
     let value = wire(&populated_metrics());
     let section = value
         .get("cache_hit_buffer")
@@ -933,7 +925,6 @@ fn the_cache_hit_buffer_section_reaches_the_wire_with_its_five_figures() {
         ("updates_recorded_total", 1_204),
         ("entries_flushed_total", 1_159),
         ("flush_errors_total", 3),
-        ("ram_records_dropped_total", 7),
     ] {
         let got = section.get(key).and_then(|v| v.as_u64());
         assert_eq!(
@@ -950,7 +941,7 @@ fn the_cache_hit_buffer_section_reaches_the_wire_with_its_five_figures() {
     }
 }
 
-/// The absent buffer serialises as `null`, not as five zeroes.
+/// The absent buffer serialises as `null`, not as four zeroes.
 ///
 /// This is the half that makes the section interpretable at all. A wired-but-idle buffer reports
 /// zeroes legitimately — an empty queue and no traffic yet — so if "no buffer at all" also reported
@@ -1102,6 +1093,68 @@ fn the_orphan_rotation_gauges_are_null_before_the_first_pass() {
             value["orphan_reclaim"].get(key),
             Some(&serde_json::Value::Null),
             "`orphan_reclaim.{key}` must serialise as an explicit null"
+        );
+    }
+}
+
+/// The RAM range cache's figures are gone from `/metrics`, and the metadata cache's remain.
+/// A dashboard graphing a removed name stops receiving it; this pins which names those are.
+#[test]
+fn the_removed_ram_range_figures_are_absent_and_the_metadata_cache_figures_remain() {
+    let value = wire(&populated_metrics());
+    let section = |name: &str| {
+        value
+            .get(name)
+            .and_then(|s| s.as_object())
+            .unwrap_or_else(|| panic!("`{name}` must be an object on the wire"))
+            .clone()
+    };
+    let removed: [(&str, &[&str]); 4] = [
+        (
+            "cache",
+            &[
+                "ram_cache_size",
+                "ram_cache_hit_rate_percent",
+                "ram_cache_hits",
+                "ram_cache_misses",
+                "ram_cache_evictions",
+                "ram_cache_max_size",
+                "ram_cache_entries",
+                "ram_cache_eligibility_skips_total",
+            ],
+        ),
+        ("cache_hit_buffer", &["ram_records_dropped_total"]),
+        (
+            "page_cache",
+            &["ram_page_promotions", "ram_page_promotion_skipped"],
+        ),
+        ("inflight_memory", &["ram_cache_max_bytes"]),
+    ];
+    for (name, keys) in removed {
+        let s = section(name);
+        for key in keys {
+            assert!(
+                !s.contains_key(*key),
+                "`{name}.{key}` belongs to the removed RAM range cache and must not be on the wire"
+            );
+        }
+    }
+    let cache = section("cache");
+    for key in [
+        "metadata_cache_hits",
+        "metadata_cache_misses",
+        "metadata_cache_entries",
+        "metadata_cache_max_entries",
+        "metadata_cache_evictions",
+        "metadata_cache_stale_refreshes",
+        "metadata_cache_head_hits",
+        "metadata_cache_head_misses",
+        "metadata_cache_head_disk_hits",
+        "metadata_cache_disk_hits",
+    ] {
+        assert!(
+            cache.contains_key(key),
+            "the metadata cache's `cache.{key}` must stay on the wire"
         );
     }
 }

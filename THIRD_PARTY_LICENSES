@@ -115,7 +115,7 @@
 ** parking_lot v0.12.5 - https://github.com/Amanieu/parking_lot (MIT OR Apache-2.0)
 ** parking_lot_core v0.9.12 - https://github.com/Amanieu/parking_lot (MIT OR Apache-2.0)
 ** percent-encoding v2.3.2 - https://github.com/servo/rust-url/ (MIT OR Apache-2.0)
-** pin-project-lite v0.2.17 - https://github.com/taiki-e/pin-project-lite (Apache-2.0 OR MIT)
+** pin-project-lite v0.2.19 - https://github.com/taiki-e/pin-project-lite (Apache-2.0 OR MIT)
 ** pin-utils v0.1.0 - https://github.com/rust-lang-nursery/pin-utils (MIT OR Apache-2.0)
 ** portable-atomic v1.13.1 - https://github.com/taiki-e/portable-atomic (Apache-2.0 OR MIT)
 ** powerfmt v0.2.0 - https://github.com/jhpratt/powerfmt (MIT OR Apache-2.0)
@@ -153,7 +153,7 @@
 ** serde v1.0.228 - https://github.com/serde-rs/serde (MIT OR Apache-2.0)
 ** serde_core v1.0.228 - https://github.com/serde-rs/serde (MIT OR Apache-2.0)
 ** serde_derive v1.0.228 - https://github.com/serde-rs/serde (MIT OR Apache-2.0)
-** serde_json v1.0.146 - https://github.com/serde-rs/json (MIT OR Apache-2.0)
+** serde_json v1.0.157 - https://github.com/serde-rs/json (MIT OR Apache-2.0)
 ** serde_yaml_ng v0.9.36 - https://github.com/acatton/serde-yaml-ng (MIT OR Apache-2.0)
 ** sharded-slab v0.1.7 - https://github.com/hawkw/sharded-slab (MIT)
 ** shlex v1.3.0 - https://github.com/comex/rust-shlex (MIT OR Apache-2.0)
@@ -267,6 +267,7 @@
 ** zerocopy v0.8.31 - https://github.com/google/zerocopy (BSD-2-Clause OR Apache-2.0 OR MIT)
 ** zerocopy-derive v0.8.31 - https://github.com/google/zerocopy (BSD-2-Clause OR Apache-2.0 OR MIT)
 ** zeroize v1.8.2 - https://github.com/RustCrypto/utils (Apache-2.0 OR MIT)
+** zmij v1.0.23 - https://github.com/dtolnay/zmij (MIT)
 
 
 Permission is hereby granted, free of charge, to any person obtaining a copy

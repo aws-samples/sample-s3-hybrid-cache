@@ -3,6 +3,7 @@
 //! This test verifies that PUT-cached objects can serve range requests
 //! and that TTL transitions happen correctly.
 
+#[path = "common/common.rs"]
 mod common;
 
 use s3_proxy::cache::{CacheEvictionAlgorithm, CacheManager};
@@ -26,8 +27,6 @@ async fn test_range_request_from_write_cache() {
     let get_ttl = Duration::from_secs(3600); // 1 hour
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         cache_dir.clone(),
-        false, // RAM cache disabled for simplicity
-        0,
         1024 * 1024 * 1024, // 1GB max cache size
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -48,7 +47,6 @@ async fn test_range_request_from_write_cache() {
         1_048_576,                          // compression_batch_size
         false,                              // evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     ));
 
@@ -56,7 +54,6 @@ async fn test_range_request_from_write_cache() {
     let disk_cache_manager = Arc::new(tokio::sync::RwLock::new(DiskCacheManager::new(
         cache_dir.clone(),
         true,
-        1024,
         false,
         1_048_576,
     )));
@@ -152,8 +149,8 @@ async fn test_range_request_from_write_cache() {
 
     // Load the cached range data (this loads the full cached range 0-51)
     let cached_range = &overlap.cached_ranges[0];
-    let (cached_data, _is_ram_hit) = cache_manager
-        .load_range_data_with_cache(cache_key, cached_range, &range_handler)
+    let cached_data = cache_manager
+        .load_range_data(cache_key, cached_range, &range_handler)
         .await
         .unwrap();
 
@@ -190,8 +187,8 @@ async fn test_range_request_from_write_cache() {
     );
 
     let cached_range2 = &overlap2.cached_ranges[0];
-    let (cached_data2, _is_ram_hit) = cache_manager
-        .load_range_data_with_cache(cache_key, cached_range2, &range_handler)
+    let cached_data2 = cache_manager
+        .load_range_data(cache_key, cached_range2, &range_handler)
         .await
         .unwrap();
 
@@ -225,8 +222,8 @@ async fn test_range_request_from_write_cache() {
     );
 
     let cached_range3 = &overlap3.cached_ranges[0];
-    let (cached_data3, _is_ram_hit) = cache_manager
-        .load_range_data_with_cache(cache_key, cached_range3, &range_handler)
+    let cached_data3 = cache_manager
+        .load_range_data(cache_key, cached_range3, &range_handler)
         .await
         .unwrap();
 
@@ -256,8 +253,6 @@ async fn test_full_object_range_from_write_cache() {
     // Create cache manager
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         cache_dir.clone(),
-        false,
-        0,
         1024 * 1024 * 1024, // 1GB max cache size
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -278,7 +273,6 @@ async fn test_full_object_range_from_write_cache() {
         1_048_576,                          // compression_batch_size
         false,                              // evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     ));
 
@@ -286,7 +280,6 @@ async fn test_full_object_range_from_write_cache() {
     let disk_cache_manager = Arc::new(tokio::sync::RwLock::new(DiskCacheManager::new(
         cache_dir.clone(),
         true,
-        1024,
         false,
         1_048_576,
     )));
@@ -350,8 +343,8 @@ async fn test_full_object_range_from_write_cache() {
     assert_eq!(overlap.missing_ranges.len(), 0);
 
     let cached_range = &overlap.cached_ranges[0];
-    let (range_data, _is_ram_hit) = cache_manager
-        .load_range_data_with_cache(cache_key, cached_range, &range_handler)
+    let range_data = cache_manager
+        .load_range_data(cache_key, cached_range, &range_handler)
         .await
         .unwrap();
 

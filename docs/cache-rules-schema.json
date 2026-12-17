@@ -42,7 +42,7 @@
         },
         "get_ttl": {
           "type": "string",
-          "description": "How long a cached GET response is served without contacting S3. A duration such as \"0s\", \"30s\", \"5m\", \"1h\" or \"7d\"; a number without a unit is seconds (see docs/CONFIGURATION.md, Duration format). \"0s\" keeps the object on disk but revalidates it with S3 on every request, and keeps its ranges out of the RAM cache (ram_cache_eligible is forced false).",
+          "description": "How long a cached GET response is served without contacting S3. A duration such as \"0s\", \"30s\", \"5m\", \"1h\" or \"7d\"; a number without a unit is seconds (see docs/CONFIGURATION.md, Duration format). \"0s\" keeps the object on disk but revalidates it with S3 on every request.",
           "pattern": "^\\s*[0-9]+(\\.[0-9]+)?\\s*(ms|millis|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?)?\\s*$",
           "examples": [
             "0s",
@@ -76,7 +76,7 @@
         },
         "read_cache_enabled": {
           "type": "boolean",
-          "description": "Whether GET responses for matching keys are cached. false streams them from S3 without caching them on disk or in RAM, and forces ram_cache_eligible to false. The write cache is set separately. Default: the global cache.read_cache_enabled (true)."
+          "description": "Whether GET responses for matching keys are cached. false streams them from S3 without caching them. The write cache is set separately. Default: the global cache.read_cache_enabled (true)."
         },
         "write_cache_enabled": {
           "type": "boolean",
@@ -87,8 +87,7 @@
           "description": "Whether cached data for matching keys is LZ4-compressed. This overrides the built-in extension denylist in either direction: true compresses a denylisted extension, and false skips a compressible one. The denylist covers formats that are already compressed, such as images, video, archives, documents and executables; docs/COMPRESSION.md has the full list. Default: the global compression.enabled."
         },
         "ram_cache_eligible": {
-          "type": "boolean",
-          "description": "Whether range data for matching keys may be stored in the RAM cache. false keeps the RAM cache for other keys. Forced to false when get_ttl is \"0s\" or read_cache_enabled is false. Default: true."
+          "description": "Accepted with any value and ignored: the rule's other fields still apply, and the proxy logs one warning naming the key. Delete it from the rules file."
         },
         "evaluate_conditions_from_cache": {
           "type": "boolean",
@@ -96,13 +95,13 @@
         },
         "page_widening": {
           "type": "boolean",
-          "description": "Turns on page-aligned range caching for matching keys. An eligible small range GET (shorter than page_size, with an unsigned Range header and no partNumber) is widened to a fixed-size, page-aligned fetch, and the whole page is cached on disk and in RAM. It is off by default, and only a rule can turn it on, because widening fetches more bytes than the client asked for. Widening helps when reads fall within one page, such as Parquet or ORC footer and column-chunk reads, and adds transfer when reads are scattered. See docs/CACHE_READ_PATHS.md, Page-aligned range caching. Default: false."
+          "description": "Turns on page-aligned range caching for matching keys. An eligible small range GET (shorter than page_size, with an unsigned Range header and no partNumber) is widened to a fixed-size, page-aligned fetch, and the whole page is cached on disk. It is off by default, and only a rule can turn it on, because widening fetches more bytes than the client asked for. Widening helps when reads fall within one page, such as Parquet or ORC footer and column-chunk reads, and adds transfer when reads are scattered. See docs/CACHE_READ_PATHS.md, Page-aligned range caching. Default: false."
         },
         "page_size": {
           "type": "integer",
           "minimum": 1,
           "maximum": 67108864,
-          "description": "Page size in bytes for page-aligned range caching; applies only where page_widening is true. Pages sit on a fixed grid that starts at offset 0. Must be greater than 0 and at most 67108864 (64 MiB, the RAM cache's admission ceiling); a rule that turns on page_widening with a page_size outside that range fails validation. Default: 16777216 (16 MiB).",
+          "description": "Page size in bytes for page-aligned range caching; applies only where page_widening is true. Pages sit on a fixed grid that starts at offset 0. Must be greater than 0 and at most 67108864 (64 MiB); a rule that turns on page_widening with a page_size outside that range fails validation. Default: 16777216 (16 MiB).",
           "examples": [
             16777216,
             33554432,

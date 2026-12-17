@@ -1,8 +1,8 @@
 # Hybrid Cache for Amazon S3
 
-A transparent S3 caching proxy with RAM and shared-disk cache tiers, streamed responses, S3-style access logs, and OTLP metrics export.
+A transparent S3 caching proxy with a shared disk cache, a RAM metadata cache, streamed responses, S3-style access logs, and OTLP metrics export.
 
-Read the introductory blog post: [Introducing Hybrid Cache for Amazon S3: An Intelligent Caching Proxy](https://repost.aws/articles/ARaWiUYarLQSanDgHfMAfbsA)
+Read the introductory blog post: [Introducing Hybrid Cache for Amazon S3: A Transparent Caching Proxy](https://repost.aws/articles/ARaWiUYarLQSanDgHfMAfbsA)
 
 >Important: Hybrid Cache for Amazon S3 is sample code provided for demonstration and educational purposes. It is not intended for production use without thorough testing, security review, and validation for your specific use case and environment. You are responsible for evaluating whether this solution meets your requirements before deploying it.
 
@@ -33,8 +33,8 @@ Hybrid Cache for Amazon S3 provides a caching layer that serves repeat reads loc
 
 **Accelerate Repeated Requests**
 - Cache frequently accessed objects to eliminate redundant S3 round-trips
-- Read-after-write consistency through the write cache: objects are available from cache as soon as the upload completes
-- RAM caching serves hot data and metadata, including HEAD responses, from memory
+- Read-after-write consistency through the write cache: reads through the proxy that took an upload get the new object, served from cache as soon as the upload completes
+- Hot object data is read from the cache volume and kept in memory by the operating system's page cache; HEAD responses and object metadata come from the RAM metadata cache
 - Cached HEAD responses answer metadata lookups from tools such as Mountpoint for Amazon S3 without an S3 round trip
 - Hedged upstream requests: opt in per key pattern to race a second fetch against a slow original on cache misses, and serve whichever returns first. It suits workloads sensitive to upstream tail latency such as analytics column-chunk reads. Off by default
 - Download bandwidth QoS: cap the aggregate bandwidth of streamed cache-miss downloads and distribute it fairly among callers (by User-Agent app ID) or buckets with deficit round-robin scheduling. Disabled by default
@@ -58,7 +58,7 @@ Hybrid Cache for Amazon S3 provides a caching layer that serves repeat reads loc
 - Resumable downloads: if a transfer is interrupted, the client can resume and the proxy serves already-cached ranges locally while fetching only the remainder from S3
 
 **Configure Cache Behavior Per Key Pattern**
-- Set TTLs, read/write caching, compression, RAM-cache eligibility, page-aligned range caching, hedged upstream requests, and local conditional-request evaluation for keys matching a glob pattern
+- Set TTLs, read/write caching, compression, page-aligned range caching, hedged upstream requests, and local conditional-request evaluation for keys matching a glob pattern
 - Update `cache_rules.json` without restarting the proxy
 
 **Designed for On-Premises Deployments**
@@ -80,6 +80,7 @@ The [documentation index](docs/README.md) lists every guide and reference page. 
 - [Getting started](docs/GETTING_STARTED.md): install the proxy, run it, and route clients to it
 - [Configuration reference](docs/CONFIGURATION.md): every configuration field, with its default
 - [Security](SECURITY.md): the security model, and the risks it leaves with you
+- [Verification suite](docs/VERIFICATION.md): check a test deployment end to end after a change or an upgrade
 
 ## Quick start
 
@@ -130,7 +131,7 @@ aws s3 cp s3://your-bucket/key ./local \
 
 **On EC2 (or any host with IPs you don't want proxied)**, also set `NO_PROXY=169.254.169.254` so IMDS credential retrieval bypasses the proxy. Add other hosts to `NO_PROXY` as needed.
 
-**Deployment**: the prebuilt release binary, or `target/release/s3-proxy` from a build, is a single portable binary for the same architecture and Linux, with glibc 2.34 or newer for the release binary or at least the build host's for your own build ([Binary portability](docs/GETTING_STARTED.md#binary-portability)). Upgrading replaces the binary and restarts the proxy; existing configuration keeps working. Before upgrading a fleet to 3.0.0, read [Upgrading to 3.0.0](docs/UPGRADING.md#upgrading-to-300). A fleet on a release older than 2.8 first upgrades to a 2.8 release.
+**Deployment**: the prebuilt release binary, or `target/release/s3-proxy` from a build, is a single portable binary for the same architecture and Linux, with glibc 2.34 or newer for the release binary or at least the build host's for your own build ([Binary portability](docs/GETTING_STARTED.md#binary-portability)). Upgrading replaces the binary and restarts the proxy; existing configuration keeps working. Before upgrading a fleet to 3.0.0, read [Upgrading to 3.0.0](docs/UPGRADING.md#upgrading-to-300). A fleet on a release older than 2.8 first upgrades to a 2.8 release. To check a test deployment end to end after a change or an upgrade, run the verification suite; see [verification](docs/VERIFICATION.md).
 
 **Next steps**: [Getting started](docs/GETTING_STARTED.md) covers installation and configuration in full.
 
@@ -157,10 +158,10 @@ aws s3 cp s3://your-bucket/key ./local \
 │           └────────────┬───────────┘                        │              │
 │                        ▼                                    │              │
 │           ┌───────────────────────────┐                     │              │
-│           │        RAM Cache          │                     │              │
-│           │  - Metadata + ranges      │                     │              │
-│           │  - Compression            │                     │              │
-│           │  - Eviction               │                     │              │
+│           │    RAM Metadata Cache     │                     │              │
+│           │  - Object metadata        │                     │              │
+│           │  - HEAD answers           │                     │              │
+│           │  - LRU eviction           │                     │              │
 │           └─────────────┬─────────────┘                     │              │
 └─────────────────────────┼───────────────────────────────────┼──────────────┘
                           │                                   │
@@ -247,7 +248,7 @@ See [this article](https://repost.aws/articles/ARRnpZ4QYrS9CtnYyTleS5bg/storage-
 | Direct to S3 (no proxy) | 1,736 ms | 4,247 ms | 4,929 ms | 3.8 Gbps | 0 |
 | Via proxy (cache starts cold) | 570 ms | 1,373 ms | 2,433 ms | 17.1 Gbps | 0 |
 
-Against a cross-Region bucket the proxy is 3× faster at p50 and delivers 4.5× the aggregate throughput of direct S3 access, with zero errors across 10,000 requests per run. The download coordinator collapses the 100 concurrent first-touch requests for each file into a single S3 fetch, and the other 99 wait and serve from the freshly cached copy. Every subsequent read is served from the sharded RAM/disk cache without the ~116 ms cross-Region round-trip. Even though the cache starts empty, only ~1% of requests (one per file) actually reach S3; the rest are cache hits.
+Against a cross-Region bucket the proxy is 3× faster at p50 and delivers 4.5× the aggregate throughput of direct S3 access, with zero errors across 10,000 requests per run. The download coordinator collapses the 100 concurrent first-touch requests for each file into a single S3 fetch, and the other 99 wait and serve from the freshly cached copy. Every subsequent read is served from the cache without the ~116 ms cross-Region round-trip. Even though the cache starts empty, only ~1% of requests (one per file) actually reach S3; the rest are cache hits.
 
 ### Write-order file cost
 
@@ -262,9 +263,6 @@ One proxy and one client (both `c6in.16xlarge`, 100 Gbps NIC), same Availability
 | Direct S3 (no proxy) | 4.6 GiB/s |
 | Cache miss (proxy → S3 → client + disk write) | 3.6 GiB/s |
 | Cache hit, disk (io2, 100K IOPS) | 4.2 GiB/s |
-| Cache hit, RAM | 7.1 GiB/s |
-
-RAM cache-hit throughput scales approximately linearly with connection count (0.31 GiB/s at 1 connection, 2.5 GiB/s at 10, and 7.1 GiB/s at 50). It then tapers as the single client's NIC saturates while the proxy still has headroom. RAM hits use a sharded cache, zero-copy `Arc<Bytes>` reads, and shared read locks, so concurrent hits do not serialize.
 
 Cache-miss throughput is proxy-limited (S3 fetch + TLS + LZ4 compression + cache write). Disk cache hits scale well with concurrency and are not the bottleneck at this scale.
 

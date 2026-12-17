@@ -9,8 +9,6 @@ async fn test_get_write_cache_capacity_default() -> Result<()> {
     let temp_dir = TempDir::new().unwrap();
     let cache_manager = CacheManager::new_with_shared_storage(
         temp_dir.path().to_path_buf(),
-        false,
-        0,
         1024 * 1024 * 1024, // 1GB max cache size
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -31,7 +29,6 @@ async fn test_get_write_cache_capacity_default() -> Result<()> {
         1_048_576,                          // compression_batch_size
         false,                              // evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     );
 
@@ -48,8 +45,6 @@ async fn test_get_write_cache_capacity_with_total_size() -> Result<()> {
     let temp_dir = TempDir::new().unwrap();
     let cache_manager = CacheManager::new_with_shared_storage(
         temp_dir.path().to_path_buf(),
-        false,
-        0,
         10 * 1024 * 1024 * 1024, // 10GB max cache size
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -70,7 +65,6 @@ async fn test_get_write_cache_capacity_with_total_size() -> Result<()> {
         1_048_576,                          // compression_batch_size
         false,                              // evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     );
     let _disk_cache = cache_manager.create_configured_disk_cache_manager();
@@ -90,8 +84,6 @@ async fn test_get_write_cache_capacity_different_percentages() -> Result<()> {
     // Test with 5%
     let cache_manager = CacheManager::new_with_shared_storage(
         temp_dir.path().to_path_buf(),
-        false,
-        0,
         1024 * 1024 * 1024, // 1GB max cache size
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -112,7 +104,6 @@ async fn test_get_write_cache_capacity_different_percentages() -> Result<()> {
         1_048_576,                          // compression_batch_size
         false,                              // evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     );
     // Capacity is derived from `max_cache_size_limit`, which the constructor's
@@ -132,8 +123,6 @@ async fn test_get_write_cache_capacity_consistency() -> Result<()> {
     let temp_dir = TempDir::new().unwrap();
     let cache_manager = CacheManager::new_with_shared_storage(
         temp_dir.path().to_path_buf(),
-        false,
-        0,
         5 * 1024 * 1024 * 1024, // 5GB max cache size
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -154,7 +143,6 @@ async fn test_get_write_cache_capacity_consistency() -> Result<()> {
         1_048_576,                          // compression_batch_size
         false,                              // evaluate_conditions_from_cache,
         std::time::Duration::from_secs(10), // ram_cache_flush_interval (Req 19)
-        64,                                 // ram_cache_shard_count
         std::time::Duration::from_secs(5),  // upstream_first_byte_timeout
     );
     let _disk_cache = cache_manager.create_configured_disk_cache_manager();

@@ -33,7 +33,7 @@ async fn ram_snapshot_etag(fixture: &Fixture, key: &str) -> Option<String> {
     fixture
         .cache_manager
         .get_metadata_cache()
-        .peek(key)
+        .get(key)
         .await
         .map(|m| m.object_metadata.etag)
 }

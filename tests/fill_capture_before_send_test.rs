@@ -6,6 +6,7 @@
 //! observable from the S3 side: when the stub receives the request, the marker already exists.
 //! Each test drives the real `HttpProxy::handle_request` for one shape against a stub that
 //! records, at every upstream call, whether the key's marker was on disk.
+#[path = "common/common.rs"]
 mod common;
 
 use std::collections::HashMap;

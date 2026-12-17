@@ -98,7 +98,7 @@ fn prop_incremental_write_round_trip() {
         rt.block_on(async {
             let temp_dir = tempfile::TempDir::new().unwrap();
             let cache_manager =
-                DiskCacheManager::new(temp_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+                DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
             cache_manager.initialize().await.unwrap();
 
             let cache_key = "test-bucket/prop-test-incremental";
@@ -248,7 +248,7 @@ fn prop_incremental_write_equivalence_to_single_shot() {
             // --- Incremental write ---
             let incr_dir = tempfile::TempDir::new().unwrap();
             let incr_cache =
-                DiskCacheManager::new(incr_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+                DiskCacheManager::new(incr_dir.path().to_path_buf(), true, false, 1_048_576);
             incr_cache.initialize().await.unwrap();
 
             let cache_key = "test-bucket/prop-test-equivalence";
@@ -299,7 +299,7 @@ fn prop_incremental_write_equivalence_to_single_shot() {
             // --- Single-shot write ---
             let shot_dir = tempfile::TempDir::new().unwrap();
             let mut shot_cache =
-                DiskCacheManager::new(shot_dir.path().to_path_buf(), true, 1024, false, 1_048_576);
+                DiskCacheManager::new(shot_dir.path().to_path_buf(), true, false, 1_048_576);
             shot_cache.initialize().await.unwrap();
 
             if let Err(e) = shot_cache
@@ -343,7 +343,7 @@ fn prop_incremental_write_equivalence_to_single_shot() {
 
             // --- Decompress both ---
             let compression_handler =
-                crate::compression::CompressionHandler::new(0, true);
+                crate::compression::CompressionHandler::new(true);
 
             let incr_decompressed = match compression_handler.decompress_with_algorithm(
                 &incr_compressed,

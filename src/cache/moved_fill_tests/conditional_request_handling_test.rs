@@ -6,65 +6,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::TempDir;
 
-/// Test helper function to detect conditional headers (mirrors the private method)
-fn has_conditional_headers(headers: &HashMap<String, String>) -> bool {
-    headers.contains_key("if-match")
-        || headers.contains_key("if-none-match")
-        || headers.contains_key("if-modified-since")
-        || headers.contains_key("if-unmodified-since")
-}
-
-/// Test that conditional requests are properly detected and forwarded
-#[tokio::test]
-async fn test_conditional_request_detection() {
-    // Test If-Match header
-    let mut headers = HashMap::new();
-    headers.insert("if-match".to_string(), "\"etag123\"".to_string());
-    assert!(has_conditional_headers(&headers));
-
-    // Test If-None-Match header
-    let mut headers = HashMap::new();
-    headers.insert("if-none-match".to_string(), "\"etag123\"".to_string());
-    assert!(has_conditional_headers(&headers));
-
-    // Test If-Modified-Since header
-    let mut headers = HashMap::new();
-    headers.insert(
-        "if-modified-since".to_string(),
-        "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
-    );
-    assert!(has_conditional_headers(&headers));
-
-    // Test If-Unmodified-Since header
-    let mut headers = HashMap::new();
-    headers.insert(
-        "if-unmodified-since".to_string(),
-        "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
-    );
-    assert!(has_conditional_headers(&headers));
-
-    // Test multiple conditional headers
-    let mut headers = HashMap::new();
-    headers.insert("if-match".to_string(), "\"etag123\"".to_string());
-    headers.insert(
-        "if-modified-since".to_string(),
-        "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
-    );
-    assert!(has_conditional_headers(&headers));
-
-    // Test no conditional headers
-    let mut headers = HashMap::new();
-    headers.insert(
-        "authorization".to_string(),
-        "AWS4-HMAC-SHA256 ...".to_string(),
-    );
-    headers.insert("content-type".to_string(), "application/json".to_string());
-    assert!(!has_conditional_headers(&headers));
-
-    // Test empty headers
-    let headers = HashMap::new();
-    assert!(!has_conditional_headers(&headers));
-}
 /// Test cache TTL refresh functionality
 #[tokio::test]
 async fn test_cache_ttl_refresh() -> Result<(), Box<dyn std::error::Error>> {
@@ -74,8 +15,6 @@ async fn test_cache_ttl_refresh() -> Result<(), Box<dyn std::error::Error>> {
     // Create cache manager
     let cache_manager = Arc::new(CacheManager::new_with_all_ttls(
         cache_dir,
-        false,       // RAM cache disabled for simplicity
-        1024 * 1024, // 1MB max size
         CacheEvictionAlgorithm::TinyLFU,
         1024,                                 // compression threshold
         true,                                 // compression enabled
@@ -151,8 +90,6 @@ async fn test_cache_invalidation() -> Result<(), Box<dyn std::error::Error>> {
     // Create cache manager
     let cache_manager = Arc::new(CacheManager::new_with_all_ttls(
         cache_dir,
-        false,       // RAM cache disabled for simplicity
-        1024 * 1024, // 1MB max size
         CacheEvictionAlgorithm::TinyLFU,
         1024,                                 // compression threshold
         true,                                 // compression enabled

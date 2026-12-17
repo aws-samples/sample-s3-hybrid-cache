@@ -5,6 +5,7 @@
 //! - Slow-but-steady transfer (bytes every < timeout) completes and caches.
 //! - Backpressure (slow cache writer) does NOT trigger idle abort.
 
+#[path = "common/common.rs"]
 mod common;
 
 use async_trait::async_trait;
@@ -129,8 +130,6 @@ async fn make_test_cache(config: &Config) -> (TempDir, Arc<CacheManager>, Arc<Ra
     let cache_dir = temp_dir.path().to_path_buf();
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         cache_dir,
-        config.cache.ram_cache_enabled,
-        config.cache.max_ram_cache_size,
         config.cache.max_cache_size,
         CacheEvictionAlgorithm::TinyLFU,
         1024,
@@ -151,7 +150,6 @@ async fn make_test_cache(config: &Config) -> (TempDir, Arc<CacheManager>, Arc<Ra
         config.cache.compression_batch_size,
         config.cache.evaluate_conditions_from_cache,
         Duration::from_secs(10),
-        64,
         Duration::from_secs(5),
     ));
     let disk_cache_manager = Arc::new(tokio::sync::RwLock::new(

@@ -26,8 +26,6 @@ async fn create_test_cache_manager() -> (
 
     let cache_manager = Arc::new(CacheManager::new_with_all_ttls(
         cache_dir.clone(),
-        false, // RAM cache disabled for these tests
-        0,
         crate::cache::CacheEvictionAlgorithm::TinyLFU,
         1024,                                 // compression threshold
         true,                                 // compression enabled
@@ -41,7 +39,7 @@ async fn create_test_cache_manager() -> (
     let _disk_cache = cache_manager.create_configured_disk_cache_manager();
 
     let disk_cache_manager = Arc::new(tokio::sync::RwLock::new(DiskCacheManager::new(
-        cache_dir, true, 1024, false, 1_048_576,
+        cache_dir, true, false, 1_048_576,
     )));
 
     (cache_manager, disk_cache_manager, temp_dir)

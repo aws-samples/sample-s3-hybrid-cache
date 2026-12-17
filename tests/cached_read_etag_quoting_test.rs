@@ -30,6 +30,7 @@
 //! DIFFERENT quoted ETag: a request that reached S3 would show that value instead, and
 //! would pass a bare "is it quoted?" check while measuring nothing about the cache.
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::collections::HashMap;

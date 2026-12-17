@@ -26,10 +26,8 @@ async fn test_dashboard_with_cache_states() {
     // Create cache manager with simplified constructor
     let cache_manager = Arc::new(CacheManager::new(
         cache_dir.clone(),
-        true,       // ram_cache_enabled
-        256 * 1024, // max_ram_cache_size (256KB)
-        4096,       // compression_threshold
-        true,       // compression_enabled
+        4096, // compression_threshold
+        true, // compression_enabled
     ));
 
     // Create metrics manager
@@ -253,7 +251,7 @@ async fn simulate_cache_stats_request(
     // In a real implementation, this would make an HTTP request to /api/cache-stats
     // For testing, we'll simulate the response
 
-    let mock_response = r#"{"timestamp":"2023-01-01T00:00:00Z","ram_cache":{"hit_rate":0.75,"hits":100,"misses":25,"size_bytes":1024,"size_human":"1.0 KB","evictions":5},"disk_cache":{"hit_rate":0.85,"hits":200,"misses":30,"size_bytes":2048,"size_human":"2.0 KB","evictions":10},"overall":{"total_requests":355,"cache_effectiveness":0.82,"uptime_seconds":3600}}"#;
+    let mock_response = r#"{"timestamp":"2023-01-01T00:00:00Z","disk_cache":{"hit_rate":0.85,"hits":200,"misses":30,"size_bytes":2048,"size_human":"2.0 KB","evictions":10},"overall":{"total_requests":355,"cache_effectiveness":0.82,"uptime_seconds":3600}}"#;
 
     Ok(mock_response.to_string())
 }

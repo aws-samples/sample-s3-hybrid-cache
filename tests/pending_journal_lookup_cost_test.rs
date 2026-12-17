@@ -125,7 +125,7 @@ fn pending_add(cache_key: &str, start: u64) -> JournalEntry {
 async fn manager_over_large_journal() -> (DiskCacheManager, usize, TempDir) {
     let dir = TempDir::new().unwrap();
     let cache_dir = dir.path().to_path_buf();
-    let mut manager = DiskCacheManager::new(cache_dir.clone(), false, 1024, false, 1_048_576);
+    let mut manager = DiskCacheManager::new(cache_dir.clone(), false, false, 1_048_576);
     manager.initialize().await.unwrap();
     manager.set_hybrid_metadata_writer(Arc::new(Mutex::new(HybridMetadataWriter::new(Arc::new(
         JournalManager::new(cache_dir.clone(), INSTANCE.to_string()),

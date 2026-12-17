@@ -11,8 +11,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Every release up to and including 2.8.4 is in the [pre-3.0.0 changelog](changelog-pre-v3.md),
 which is closed. Look there for the history of any 0.x, 1.x or 2.x release.
 
-## [3.0.8] - 2026-12-03
+## [3.1.0] - 2026-12-17
 
+3.1.0 caches Multi-Region Access Point (MRAP) requests, and serves hot object data from the operating system's page cache in place of the RAM range cache, which it removes. It caches more of a large download's ranges on the first read from an NFS cache volume, bounds the cache writes that outlive their responses, and counts more buffered reads against `server.max_inflight_buffer_bytes`. It also publishes the verification suite.
+
+**Upgrade impact:** Operators who serve Multi-Region Access Point (MRAP) traffic through the proxy, set `cache.ram_cache_enabled`, `server.max_inflight_buffer_bytes` or `endpoint_overrides`, or use `page_widening` rules should read [Upgrading to 3.1.0](docs/UPGRADING.md#upgrading-to-310) before upgrading. So should operators who size memory or `server.max_concurrent_requests`, or graph `cache.ram_cache_*` or `cache_hit_buffer` metrics.
+
+### Fixed
+
+- Previously, in 2.4.0 to 3.0.8, a `page_widening` read of a newly cached object could answer without its `ETag` and other object headers. A client whose requests do not sign `Range`, such as a presigned-URL or anonymous reader, could then write one file from two versions of an object overwritten during its download. The read now carries the headers stored with its bytes.
+- Previously, in 2.5.0 to 3.0.8, `server.max_inflight_buffer_bytes` did not count partly cached ranges or `page_widening` reads, so they could hold memory past the ceiling. They now count until sent: a partly cached range that would pass the ceiling gets `503 SlowDown`, and a `page_widening` read whose Page would not fit is served without widening.
+- Previously, in every release up to 3.0.8, a request whose host differed from an `endpoint_overrides` key only in letter case or a trailing dot was resolved through DNS instead of from the override. Matching now ignores both, and every spelling of a hostname shares one IP rotation and one connection-pool metrics key, in lower case without the dot.
+- Previously, in 2.5.0 to 3.0.8, an AbortMultipartUpload whose answer from S3 was cut short left the upload's staged parts on the cache volume until the incomplete-upload sweep. They are now removed at once.
+- Previously, in every release up to 3.0.8, when an S3-compatible origin answered a fetch of a partly cached range's missing part from the wrong offset, the proxy served and cached those bytes. It now neither serves nor caches them.
+- Previously, in every release up to 3.0.8, the cache size figures missed some range-file removals and re-caches, and drifted from the bytes on disk until a validation scan. Each removal and re-cache is now counted once.
+- Previously, in 3.0.1 to 3.0.8, a range file the journal consolidator removed for a fill it could not verify stayed counted in `total_cache_size` until a validation scan. It is now subtracted.
+- Previously, in 3.0.0 to 3.0.8, a write-cache record file under `metadata/_write_ledger/` that a proxy could not `stat` was left out of its shard's write-cache figure without a warning. The shard now keeps its previous figure until the file can be read, and the proxy logs a warning.
+- Previously, in every release up to 3.0.8, a write-cache credit file that a stopped proxy left for a removed bucket was never deleted. A later proxy start now deletes it.
+- Previously, in 3.0.7 and 3.0.8, a cache shard whose data was removed kept its figure in `cache.shard_sum_bytes`. It now reads 0, and the proxies delete the shard's `metadata/_shard_state` records once its `metadata/_write_ledger` entries are gone (`cache.shard_state_reaped_total`).
+- Previously, in 3.0.0 to 3.0.8, a proxy stopped while GET-miss fills waited for its journal left their range files unrecorded. A key with no cached metadata was then not cached again for 10 minutes. The fills now remove their files when the proxy stops on `SIGTERM` or `SIGINT`.
+- Previously, in every release up to 3.0.8, a cache hit could wait in the RAM metadata cache behind requests that were queued but not yet running. It now waits only for lookups in progress.
+- Previously, in 3.0.0 to 3.0.8, [`fill_visibility.dropped_folded_total`](docs/METRICS_REFERENCE.md#fill_visibility) stayed at 0, because fills dropped once consolidation had recorded them were counted in `dropped_invalidated_total`. They now count in `dropped_folded_total` only.
+- Previously, in every release up to 3.0.8, a partly cached range read while its metadata was removed or unreadable could give its own length as the object's in `Content-Range`; it now gives the object's.
+- Previously, in every release up to 3.0.8, if a PUT or DELETE could not read the object's cached metadata, the old object stayed servable until its TTL. The proxy that handled the write now retries the removal, and answers that object's reads from S3 until it lands.
+- Previously, in every release up to 3.0.8, a ranged `HEAD` for a cached object could state the object's length as 0 in `Content-Range`. This happened when the object's metadata was removed or unreadable between the lookup and the answer. The proxy now answers that `HEAD` from S3.
+
+- Previously, in 2.4.0 to 3.0.8, a `page_widening` read of `bytes=0-18446744073709551615`, the largest last byte a `Range` can name, was widened to Pages when the proxy did not yet know the object's size. The proxy made two extra S3 requests and cached the object's first Page, then held S3's whole answer to the client's range in memory before sending its first byte. It now forwards that range to S3 uncached and streams the answer, as it does for `bytes=0-`.
+### Changed
+
+- Multi-Region Access Point (MRAP) requests are now cached like requests to any other S3 hostname, so a deployment with a non-zero TTL starts caching them with no configuration change. 3.0.0 to 3.0.8 forwarded them uncached. See [MRAP alias usage](docs/GETTING_STARTED.md#mrap-alias-usage).
+- A GET miss streamed from S3 now frees its `server.max_concurrent_requests` slot when its response ends instead of when its cache write does. Its cache write holds a slot in a GET-miss commit backlog of 600, or `server.max_concurrent_requests` if lower. While every slot is held, further misses are served uncached (`cache.get_miss_commit_backlog_full_total`).
+- The cache write of a range fetched into memory, such as a partly cached range's missing parts, takes a slot of the same backlog. With none free, the range is served uncached (`cache.buffered_fill_backlog_full_total`).
+- GET-miss cache fills that finish together on one proxy share one journal append, taking the journal's lock once for the group instead of once for each fill.
+- A `page_widening` read, a partly cached range, and a GET with no `Range` or a `partNumber` GET answered from the cache now hold their `server.max_concurrent_requests` slot until the last byte is sent. 3.0.8 freed it as the response began.
+- Loading the cache rules logs a warning for each rule whose `page_size` exceeds a non-zero `server.max_inflight_buffer_bytes`, and again only when the set of such rules changes. Such a rule widens only reads of a known-size object whose Pages fit, and serves the others unwidened (`inflight_memory.page_widening_served_unwidened_total`).
+- During large ranged downloads from an NFS cache volume, fewer range cache writes are dropped, because each proxy grants a contended metadata lock to its own waiters in arrival order.
+- Each proxy writes cache-hit statistics to its journal every 30 seconds instead of every 5, at its own offset, chosen when it starts. A hot range therefore costs one journal line per 30 seconds per proxy. An update for a new range while 20,000 distinct ranges wait to be written is dropped, counted in `cache_hit_buffer.updates_dropped_total`.
+- A cached full-object GET, or a ranged GET of an object not cached whole, opens its `.meta` one time fewer, because the write-cache check reuses the copy the GET already read.
+- An `endpoint_overrides` suffix key of dots alone, such as `*.`, is now ignored with a startup warning, because with trailing dots ignored it matches no hostname. A bare `*` key still matches every hostname that no other key matches.
+- Each proxy removes directories under `ranges/` and `metadata/` that have been empty for an hour, counted in `cache.empty_shard_dirs_removed_total`.
+- A read cache eviction pass, the size recount's due check and the readiness check behind `write_cache.staged_authority_activation_blocker` read `metadata/_shard_state/st_size_aggregate.json` instead of every shard checkpoint while that file is current ([Re-grounding the size figures the triggers read](docs/EVICTION.md#re-grounding-the-size-figures-the-triggers-read)).
+- A write cache reclamation pass's recomputation after each chunk of removals reads the checkpoints of that chunk's shards only.
+- Updated `serde_json` to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650). This build does not enable the `raw_value` feature these advisories affect. No configuration change is needed.
+
+### Added
+
+- The verification suite, in `verify/`, checks a test deployment end to end. [Verification](docs/VERIFICATION.md) explains how to point it at a deployment, what each outcome means and how to run it against a local containerized environment; `verify/README.md` lists its groups.
+
+### Removed
+
+- Removed the RAM range cache, which kept cached object data in the proxy's memory where `cache.ram_cache_enabled` was `true`, as in `config/config.example.yaml`. Hot object data is read from the cache volume and kept in memory by the operating system's page cache. Its configuration fields, `RAM_CACHE_ENABLED`, `--ram-cache-enabled` and a cache rule's `ram_cache_eligible` still load, each with one warning, and its metrics leave `/metrics`, OTLP and the dashboard.
+
+## [3.0.8] - 2026-12-03
 3.0.8 lets large multipart uploads and copies finish through the proxy when S3 takes longer than the client's read timeout to complete them. It limits the connections one client can hold open, and when `connection_pool.dns_servers` is set it sends every upstream DNS lookup there, so it works where public DNS is unreachable. It also fixes three ways a client could read wrong bytes or an object's previous version, and lets proxies start together on one cache volume.
 
 **Upgrade impact:** Operators who set `connection_pool.dns_servers` or `endpoint_overrides`, serve buckets whose names start with `_` or `.`, or have clients holding many connections to one proxy should read [Upgrading to 3.0.8](docs/UPGRADING.md#upgrading-to-308) before upgrading. So should operators whose clients leave connections idle for over 75 seconds, or who read eviction figures on `/metrics`, the access log's bucket field or the proxy's `Referer` in S3 server access logs.

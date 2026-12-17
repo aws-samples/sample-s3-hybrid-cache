@@ -19,8 +19,9 @@
 //! explicitly.
 //!
 //! 1. GET #1, a whole-object miss that fills.
-//! 2. Wait on a POSITIVE condition: a `.bin` for the key exists on disk (the fill
-//!    has landed its data), bounded at 5 s.
+//! 2. Wait on POSITIVE conditions, each bounded at 5 s: a `.bin` for the key exists on
+//!    disk, then the key's journal entry, then the fill-visibility record GET #2 is served
+//!    from before consolidation.
 //! 3. GET #2 for the same key through the same instance.
 //!
 //! The predicate is the stub's captured upstream request count: a GET served from
@@ -358,13 +359,15 @@ async fn run_with(
     let upstream_after_first = upstream.count();
 
     let (bin_seen, bin_wait) = wait_for_bin(&fixture, object).await;
-    // Only the streaming fill journals; the buffered fill writes the `.meta` directly.
-    let journal_seen =
-        shape == BodyShape::Streaming && wait_for_journal_entry(&fixture, &key).await;
+    // Both shapes fill through the streamed path, because the shared stub streams its body too.
+    // That fill publishes the `.bin`, then appends the journal entry, then records the fill's
+    // visibility, and writes no `.meta` until a consolidation cycle folds the entry. Before
+    // consolidation GET #2 is a hit only through that record, so the `.bin` alone is not enough.
+    let journal_seen = wait_for_journal_entry(&fixture, &key).await;
     // The fill-visibility record lands after the journal append, in the same spawned task, so
     // the journal entry alone does not prove it is in place yet. Wait on it positively; bounded,
     // so a build without the tracker times out here and then fails on the predicate below.
-    let tracker_recorded = shape == BodyShape::Streaming && wait_for_recorded(&fixture, 1).await;
+    let tracker_recorded = wait_for_recorded(&fixture, 1).await;
     eprintln!(
         "{} shape={:?}: journal entry for key present before GET #2 = {}, tracker recorded = {}",
         object, shape, journal_seen, tracker_recorded
@@ -412,8 +415,8 @@ async fn run_with(
     outcome
 }
 
-/// Fleet-like config: the shipped defaults, so download coordination and the RAM
-/// tier are ON as they are on the fleet. Only `full_object_check_threshold` is
+/// Fleet-like config: the shipped defaults, so download coordination is ON as it is on
+/// the fleet. Only `full_object_check_threshold` is
 /// raised so an 8 MiB whole-object GET takes the full-object path.
 fn fleet_like_config() -> Arc<Config> {
     let mut config = Config::default();
@@ -423,7 +426,7 @@ fn fleet_like_config() -> Arc<Config> {
 
 /// The fleet's shape: no consolidation between the fill and the re-read.
 ///
-/// RAM tier and download coordination off (the harness's confound-free config),
+/// download coordination off (the harness's confound-free config),
 /// so the second GET's verdict comes from the disk/metadata path the fleet's
 /// first hits came from.
 #[tokio::test]
@@ -445,7 +448,7 @@ async fn get_miss_fill_is_servable_on_same_instance_before_consolidation() {
     );
 }
 
-/// Same, with shipped defaults (RAM tier and download coordination on).
+/// Same, with shipped defaults (download coordination on).
 #[tokio::test]
 async fn get_miss_fill_is_servable_on_same_instance_before_consolidation_fleet_like_config() {
     let o = run(
@@ -521,7 +524,7 @@ async fn streaming_get_miss_fill_is_servable_on_same_instance_before_consolidati
     );
 }
 
-/// STREAMING body, shipped defaults (download coordination and RAM tier on).
+/// STREAMING body, shipped defaults (download coordination on).
 /// Reproduced the defect exactly as the test above did; passes since the change for the same reason.
 #[tokio::test]
 async fn streaming_get_miss_fill_is_servable_on_same_instance_before_consolidation_fleet_like_config(
@@ -1342,7 +1345,6 @@ async fn a_get_ttl_zero_key_with_a_head_only_meta_is_not_a_local_hit() {
 async fn a_mode_b_if_match_serve_from_the_tracker_counts_a_hit() {
     let mut config = Config::default();
     config.cache.download_coordination.enabled = false;
-    config.cache.ram_cache_enabled = false;
     config.cache.full_object_check_threshold = (OBJECT_SIZE as u64) * 16;
     config.cache.evaluate_conditions_from_cache = true;
     let fixture = Fixture::new(Arc::new(config)).await;

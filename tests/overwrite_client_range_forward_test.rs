@@ -16,6 +16,7 @@
 //! (a write-through entry, which has no `Last-Modified` and so always revalidates); and a
 //! revalidation S3 answers with an error status, where nothing proves the version changed.
 
+#[path = "common/common.rs"]
 mod common;
 
 use std::time::Duration;

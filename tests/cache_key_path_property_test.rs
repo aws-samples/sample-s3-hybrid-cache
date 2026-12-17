@@ -106,7 +106,7 @@ fn cache_root() -> PathBuf {
 }
 
 fn manager() -> DiskCacheManager {
-    DiskCacheManager::new(cache_root(), false, 0, true, 1024 * 1024)
+    DiskCacheManager::new(cache_root(), false, true, 1024 * 1024)
 }
 
 /// The cache key forms the request path produces: `bucket/key`, `/bucket/key`, with a range or
