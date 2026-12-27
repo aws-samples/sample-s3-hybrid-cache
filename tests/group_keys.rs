@@ -37,8 +37,6 @@ mod cache_key_virtual_hosted_test;
 mod control_dir_bucket_names_test;
 #[path = "host_header_ipv6_integration_test.rs"]
 mod host_header_ipv6_integration_test;
-#[path = "origin_marker_test.rs"]
-mod origin_marker_test;
 #[path = "path_traversal_integration_test.rs"]
 mod path_traversal_integration_test;
 #[path = "s3_request_context_literal_guard_test.rs"]

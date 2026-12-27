@@ -245,6 +245,47 @@ const LEDGER_EXT: &str = "ledger";
 /// apart can tell "stable" from "the same observation twice".
 const LEDGER_COUNT_MAX_AGE_SECS: u64 = 300;
 
+/// Per ledger directory: how long each entry-count traversal stalls before it reads, and how many
+/// have stalled. Tests only: it is how a fixture makes the count slower than a collection interval.
+#[cfg(test)]
+static ENTRY_COUNT_TRAVERSAL_STALLS: std::sync::Mutex<
+    BTreeMap<PathBuf, (std::time::Duration, u64)>,
+> = std::sync::Mutex::new(BTreeMap::new());
+/// Make every entry-count traversal of the ledger at `ledger_dir` sleep `stall` before it reads.
+#[cfg(test)]
+pub(crate) fn set_entry_count_traversal_stall_for_tests(
+    ledger_dir: &Path,
+    stall: std::time::Duration,
+) {
+    ENTRY_COUNT_TRAVERSAL_STALLS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(ledger_dir.to_path_buf(), (stall, 0));
+}
+/// Entry-count traversals of `ledger_dir` that have reached the stall.
+#[cfg(test)]
+pub(crate) fn entry_count_traversals_stalled_for_tests(ledger_dir: &Path) -> u64 {
+    ENTRY_COUNT_TRAVERSAL_STALLS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(ledger_dir)
+        .map_or(0, |(_, n)| *n)
+}
+#[cfg(test)]
+async fn entry_count_traversal_stall_hook(ledger_dir: &Path) {
+    let stall = ENTRY_COUNT_TRAVERSAL_STALLS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_mut(ledger_dir)
+        .map(|(stall, n)| {
+            *n += 1;
+            *stall
+        });
+    if let Some(stall) = stall {
+        tokio::time::sleep(stall).await;
+    }
+}
+
 /// A whole-volume observation of the ledger's entry count, and when it was taken.
 ///
 /// Only a **successful** whole-volume count is ever stored. An observation that could not see
@@ -1579,7 +1620,7 @@ impl WriteLedger {
     /// This ledger's batching counters, for `/metrics` and the OTLP export.
     ///
     /// Plain atomic loads; no file is read and no lock is taken, so a scrape costs nothing.
-    pub(crate) fn stage_metrics(&self) -> WriteLedgerMetrics {
+    pub fn stage_metrics(&self) -> WriteLedgerMetrics {
         let s = &self.core.stages;
         WriteLedgerMetrics {
             append_batches_total: s.append_batches.load(AtomicOrdering::Relaxed),
@@ -2881,6 +2922,8 @@ impl WriteLedger {
     /// contributes its parseable entries, because this is a length gauge and not the authority
     /// read — `LedgerReadOutcome::malformed_lines` is where that class is expressed.
     async fn count_entries_by_traversal(&self) -> Option<u64> {
+        #[cfg(test)]
+        entry_count_traversal_stall_hook(&self.ledger_dir()).await;
         let files = match self.all_ledger_files().await {
             Ok(f) => f,
             Err(e) => {
@@ -3646,6 +3689,10 @@ pub(crate) async fn assess_staged_candidate(
         Ok(m) => m,
         Err(_) => return retire_none(StagedCandidateVerdict::Unreadable),
     };
+    if !metadata.is_stored_for(&candidate.cache_key) {
+        // Another key's document at this key's path: the candidate's own document is gone.
+        return retire_all(StagedCandidateVerdict::MetadataAbsent);
+    }
 
     // Graduated: the first read cleared the flag and the `Graduation` journal entry has
     // already debited these bytes from `write_cache_size`. Evicting here would be
@@ -4478,7 +4525,7 @@ mod tests {
     use std::time::Duration;
     use tempfile::TempDir;
 
-    /// W1040 (a): a `*.ledger` entry in a shard directory that cannot be `stat`ed makes the
+    /// A `*.ledger` entry in a shard directory that cannot be `stat`ed makes the
     /// shard's authority read incomplete, the shard's prefix read incomplete, and the
     /// whole-volume listings fail.
     ///
@@ -4558,7 +4605,7 @@ mod tests {
         );
     }
 
-    /// W1041: a `*.ledger` file removed after the `readdir` named it and before its `stat` is
+    /// A `*.ledger` file removed after the `readdir` named it and before its `stat` is
     /// gone, not unreadable: the listing is complete and names the files that remain.
     ///
     /// RED SIDE: every `stat` error counted as unreadable, so the listing was incomplete, the

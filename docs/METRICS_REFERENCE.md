@@ -52,6 +52,20 @@ six volume-derived `write_cache.ledger_repair_*` figures (`rotation_complete`,
 `volume_snapshot.age_secs` say when that collection ran. Both are `null` until the first
 collection after startup completes, and until then those figures read `null` rather than
 zero.
+The collection takes `write_cache.ledger_entries` and the six repair figures from a task of
+their own, which reads them every `metrics.collection_interval`, with their ages advanced to the
+collection. A slow count of the write ledger therefore does not delay the collection. Until that
+task's first reading lands, the collection publishes them as unreadable: `null`, and `false` for
+`ledger_repair_rotation_complete`.
+**How old the staged figure can be.** `write_cache.resident_bytes` and `cache.write_cache_size` come from this proxy's last
+recomputation of the staged figure. A scrape serves that recomputation for 5 s after it finished.
+After that, a scrape serves it once more and starts a recomputation in the background, so an
+upload or a removal shows on the first scrape after that recomputation finishes. On a proxy taking
+no writes, the metrics collection is the only scheduled recomputation, so the figure it publishes
+and exports to OTLP is at most one `metrics.collection_interval` plus one recomputation old.
+That holds while each collection finishes inside its interval. The
+eviction decisions that recompute the figure act on inputs less than 5 s plus one recomputation
+old; [What a pass reads](EVICTION.md#what-a-pass-reads) lists them.
 
 **The payload is all-or-nothing.** The body is one document serialized whole, so a response
 that outruns the consumer's timeout delivers no body at all: not a partial body, and not
@@ -223,7 +237,7 @@ The size fold is the maintenance pass that re-grounds the per-shard byte aggrega
 | `st_size_fold_last_duration_secs` | gauge | Seconds the last completed pass this proxy ran took. `0` before one completes, and also `0` for a pass that finished inside a second: whole seconds only, so a zero is not evidence that nothing ran. A proxy whose peers always fold first never runs a pass of its own and reads `0` indefinitely; read `st_size_fold_oldest_shard_scan_age_secs` for the volume | **this proxy only** |
 | `st_size_folds_declined_overlap_total` | counter | Scheduling ticks declined because a pass was already running. **Non-zero is not an error**: it is the never-overlap rule working, and it says the interval is shorter than this volume can sustain | **this proxy only** |
 | `shard_state_reaped_total` | counter | Records under `metadata/_shard_state/` this proxy's size fold deleted for shards with no cached data left: each such shard's checkpoint, its ledger-repair and orphan-rotation records, their claims, its tail partition, and its eviction claim once that claim's lease has lapsed ([Metadata cleanup](EVICTION.md#metadata-cleanup)). It rises after a bucket's data is removed | **this proxy only** |
-| `empty_shard_dirs_removed_total` | counter | Directories under `ranges/` and `metadata/` this proxy's size fold removed: leaf directories empty for at least an hour, and shard directories left empty | **this proxy only** |
+| `empty_shard_dirs_removed_total` | counter | Directories under `ranges/` and `metadata/` this proxy's size fold removed: directories empty for at least an hour, leaf directories and shard directories left empty | **this proxy only** |
 | `st_size_fold_oldest_shard_scan_age_secs` | gauge (nullable) | `max` over shards of `now − ` the shard's own scan timestamp, seconds: the age of the stalest shard contributing to the aggregate. **`null` means UNREADABLE or INCOMPLETE**, never zero: a shard's record could not be read, no shard has been folded yet, or at least one shard has no scan timestamp. A maximum over a subset of shards is indistinguishable from a fresher cache | fleet-wide |
 | `shard_sum_bytes` | gauge (nullable) | The sum of the per-shard byte aggregates the size fold installs, bytes: the shard documents' own total, published beside the accounted cache size so the two can be compared. It counts every range file under the shards, orphans included, so it can exceed the accounted size by the orphan bytes. It omits legacy flat range files at the `ranges/` root, which belong to no shard. **`null` means UNREADABLE or INCOMPLETE**, never zero and never a partial sum: no shard document exists, one could not be read, or at least one has no byte aggregate yet. Taken from the latest background collection. No decision reads it in this release | fleet-wide |
 | `shard_sum_drift_bytes` | gauge (nullable, signed) | `shard_sum_bytes` minus the accounted range-file size, bytes. That size is the persisted range-file total (`size_tracking/size_state.json` `total_size`), which is not published on its own. It equals `total_cache_size` at epoch `0`; at epoch `1` `total_cache_size` also includes the fold's in-progress part term, which no shard document counts, so the drift subtracts the persisted total rather than `total_cache_size` and an upload in progress does not move it. Positive means the shard documents hold more than the accounted size. Expected near zero once every shard has been folded, plus the bytes of orphaned range files the accounted size does not count. Between folds it also moves by the fills and removals since each shard's last fold. It reads low by the legacy flat range-file bytes at the `ranges/` root, if any, when the accounted size includes them. A scrape subtracts the live accounted size from the latest collection's sum, so between collections it also moves with the size. `null` exactly when `shard_sum_bytes` is. No decision reads it in this release | fleet-wide |
@@ -310,7 +324,8 @@ process's activity.
 > that relies on it needs no in-flight-upload caveat. It has one exception: after a same-key
 > re-PUT or a staged DELETE, the staged figure can exceed `total_cache_size` until the removing
 > proxy records the removal, normally within one `consolidation_interval`, and at most until the
-> fold next visits that shard (about 87,300 s). While it does, `read_cache_size` is held at its last
+> fold next visits that shard, within about 87,300 s of time with a proxy running. While it does,
+> `read_cache_size` is held at its last
 > consistent value, the excess is logged at `debug!`, `read_cache_size_inverted_secs` reports how long it has lasted, and the identity does not hold. An object
 > moves from `write_cache_size` to `read_cache_size` when it is first read, with no change
 > to the total.
@@ -523,7 +538,7 @@ A nested object, per-proxy, reset on restart.
 | `total_requests` | derived | `cache_hits + cache_misses`. Lookups, not HTTP requests |
 | `cache_hits` | counter | Cache lookups served from cache |
 | `cache_misses` | counter | Cache lookups that had to fetch |
-| `bytes_served_from_cache` | counter | Bytes served from cache, i.e. S3 transfer avoided |
+| `bytes_served_from_cache` | counter | Bytes served from cache, i.e. S3 transfer avoided. A GET hit adds the response body it sent. A HEAD hit adds 0, because a HEAD sends no body |
 | `evictions` | counter | Entries evicted |
 
 ### Range and metadata behavior
@@ -535,7 +550,7 @@ A nested object, per-proxy, reset on restart.
 | `range_load_duration_ms` | windowed | Mean range-load time |
 | `metadata_parse_duration_ms` | windowed | Mean `.meta` parse time |
 | `metadata_file_size_bytes` | gauge | Last observed `.meta` size |
-| `ttl_revalidations_total` | counter | Conditional GET/HEAD sent to S3 before serving cached bytes. Two causes, not one: TTL expiry, and a write-cached entry whose `Last-Modified` is not yet known. The second revalidates while the entry is still fresh by TTL, so this counter moves on the first read of every written object even under a generous `get_ttl`; see [Cache freshness](CACHE_FRESHNESS.md) |
+| `ttl_revalidations_total` | counter | Conditional GET/HEAD sent to S3 before serving cached bytes: for a whole object, a range, a `?partNumber=` part, and a HEAD of an entry a failed write expired. Two causes, not one: TTL expiry, and a write-cached entry whose `Last-Modified` is not yet known. The second revalidates while the entry is still fresh by TTL, so this counter moves on the first read of every written object even under a generous `get_ttl`; see [Cache freshness](CACHE_FRESHNESS.md) |
 | `ttl_revalidations_304_total` | counter | The revalidations in `ttl_revalidations_total` that S3 answered `304 Not Modified`. Per-proxy, reset on restart |
 | `ttl_revalidations_200_total` | counter | The revalidations in `ttl_revalidations_total` that S3 answered with the object's data: `200` for a whole object, `206` for a range. Any other answer moves neither counter. Per-proxy, reset on restart |
 | `read_cache_disabled_invalidations_total` | counter | Cached entries invalidated eagerly because a rule sets `read_cache_enabled: false` |
@@ -605,14 +620,27 @@ metadata or list operation, and these:
 - `part-scoped-head`: a `HEAD` naming a single part, which is always forwarded.
 - `response_header_override`: a GET or HEAD with a `response-*` query override, always forwarded.
 - `multi_range`: a `GET` whose `Range` names more than one range, forwarded to S3 uncached.
-- `unrecognised_query`: a GET or HEAD forwarded uncached because a query parameter is outside the
-  object-read allowlist.
+- `unrecognised_query`: a GET or HEAD forwarded uncached because a query parameter is neither on
+  the object-read list nor, for Amazon S3, a custom access log parameter (see [Caching](CACHING.md)).
+- `nonstandard_header`: a GET or HEAD to an origin other than Amazon S3, forwarded uncached because
+  it carries a header outside S3's request syntax and the common transport, SDK and browser
+  headers, or an `Accept-Encoding` that allows compression (see
+  [Operations that bypass cache](CACHING.md#operations-that-bypass-cache)).
+- `unshardable_cache_key`: a GET or HEAD of a bucket root, such as `GET /bucket`, forwarded uncached
+  when its query names nothing that bypasses first, such as no query or only custom access log
+  parameters.
+- `uncacheable_path_spelling`: a GET, HEAD or PUT, or a signed CreateMultipartUpload,
+  CompleteMultipartUpload or AbortMultipartUpload, whose path does not name one object on every
+  store, such as one holding a raw non-ASCII byte, forwarded uncached (see
+  [Request paths sent to the origin uncached](CACHING.md#request-paths-sent-to-the-origin-uncached)).
 - `invalid_part_number`: a `partNumber` that is not an integer from 1 to 10,000, forwarded so S3
   returns its own error.
 - `volume_stalled`: a GET or HEAD forwarded uncached while this proxy treated the cache volume as
   stalled. A `Cache-Control: no-cache` request is counted under its no-cache reason instead.
-- `write_stamp_pending`: a GET or HEAD forwarded uncached because this proxy acknowledged a write
-  of the key and the write's invalidation has not landed yet. Once this proxy can no longer track
+- `write_stamp_pending`: a GET or HEAD forwarded uncached because this proxy holds a pending record
+  for the key: it acknowledged a write of the key and the write's invalidation has not landed yet,
+  it learned that S3 deleted or replaced the object and has not yet recorded that, or it could not
+  read the key's cached metadata and has not yet compared it with S3's answer. Once this proxy can no longer track
   such keys one by one, every key of a cache directory counts here.
 - `metadata_unreadable`: a GET forwarded uncached because the key's `.meta` exists and could not be
   read, after retries, to check it for an MD5 trailer.
@@ -669,10 +697,10 @@ entries. The binding does not cover every case; see
 
 | Field | Kind | Meaning |
 |---|---|---|
-| `origin_marker_mismatch_bypasses_total` | counter | The request's origin differs from the one recorded in the marker. A single-origin deployment reads `0` forever. Non-zero means one bucket name is in use at two origins, and requests from the origin that did not claim the bucket are uncached. That is correct behavior and still a misconfiguration worth fixing, since it otherwise shows only as a lower hit rate |
+| `origin_marker_mismatch_bypasses_total` | counter | The request's origin differs from the one recorded in the marker. A single-origin deployment reads `0` forever. Non-zero means one bucket name is in use at two origins, and requests from the origin that did not claim the bucket are uncached. That is correct behavior and still a misconfiguration worth fixing, since it otherwise shows only as a lower hit rate. Also counts requests through an access point whose name and account were first requested through another Region, or whose `_region.json` cannot be read |
 | `origin_marker_unparseable_bypasses_total` | counter | A marker is present and could not be read. Neither reading of such a file is safe, so the proxy forwards uncached. Inspect the bucket's `_origin.json`; if it is corrupt, stop every proxy that shares the volume, remove the bucket's cached data as described in [Removing one bucket's cached data](CACHING.md#removing-one-buckets-cached-data), and start them again |
-| `origin_marker_unresolved_bypasses_total` | counter | Reading or claiming the marker did not finish within 250 ms for a PUT, UploadPart or multipart request, or within 5 s for any other request. The cache volume was slow to answer a bucket's first request in this process, and those requests went to S3 uncached rather than waiting. A write counted here still invalidates the key's cached copy. Not a second origin |
-| `uncacheable_aws_host_bypasses_total` | counter | The request's host is under an AWS partition domain but is not an S3 endpoint the proxy caches. Examples are an API Gateway or load balancer hostname, or a virtual-hosted form the cache key does not read the bucket from. Such requests are forwarded uncached and record no origin. Non-zero with no such traffic expected means a client is addressing S3 through one of these forms; [What counts as one origin](CACHING.md#what-counts-as-one-origin) lists them and the cacheable alternative |
+| `origin_marker_unresolved_bypasses_total` | counter | Reading or claiming the marker did not finish within 250 ms for a PUT, UploadPart or multipart request, or within 5 s for any other request. The cache volume was slow to answer a bucket's first request in this process, and those requests went to S3 uncached rather than waiting. A write counted here still invalidates the key's cached copy. Also counts requests through an access point hostname whose Region could not be recorded in `_region.json`; the next request tries again. Not a second origin |
+| `uncacheable_aws_host_bypasses_total` | counter | The request's host is under an AWS partition domain but is not an S3 endpoint the proxy caches, or its bucket is an S3 Object Lambda Access Point alias, a directory bucket, an S3 on Outposts access point alias or an S3 Tables bucket. Examples are an API Gateway or load balancer hostname, a virtual-hosted form the cache key does not read the bucket from, or a bucket name ending in `--ol-s3`. A bucket of the form `<name>-<account id>-s3alias`, where the account ID is 12 digits, counts here through every hostname but its access point's. Such requests are forwarded uncached and record no origin. Non-zero with no such traffic expected means a client is addressing S3 through one of these forms; [What counts as one origin](CACHING.md#what-counts-as-one-origin) lists them and the cacheable alternative |
 
 ### Write-order stamp retries
 
@@ -688,10 +716,11 @@ Eleven figures, all per-proxy:
 | Field | Kind | Meaning |
 |---|---|---|
 | `cache.write_stamp_retried_total` | counter | Acknowledged writes, and GET or HEAD responses that found a cached object changed at S3, whose write-order file could not be written and were handed to the background retry. Non-zero means the cache volume refused or timed out lock requests or refused to delete a `.meta` file, or removing a key from this proxy's RAM cache failed |
-| `cache.write_stamp_retry_landed_total` | counter | Keys whose write-order file the retry has since written. It moves once per key, and several failed writes of one key can share one retry, so it can stay below `write_stamp_retried_total` with nothing pending. Keys still pending are `write_stamp_retry_active_keys` plus `write_stamp_retry_overflow_keys` |
+| `cache.write_stamp_retry_landed_total` | counter | Keys whose write-order file the retry has since written. It moves once per key, and several failed writes of one key can share one retry, so it can stay below `write_stamp_retried_total` with nothing pending. Keys still pending include `write_stamp_retry_active_keys` plus `write_stamp_retry_overflow_keys`. The gauges omit keys held only in the local log or in memory past the queue, and keys whose cached copy is being removed after their retry let them go |
 | `cache.write_stamp_retry_overflow_keys` | gauge | Keys waiting now in memory for one of the 4,096 retry workers. The queue holds up to 128 MiB of keys, about 500,000 keys of 100 bytes; keys past it wait in the local log only and are reloaded as the queue drains |
-| `cache.write_stamp_retry_active_keys` | gauge | Keys a retry worker holds now, one per worker. Keys still pending a retry are this plus `write_stamp_retry_overflow_keys`. A worker that fails four times on one key while others are queued puts it back at the end of the queue and takes the next |
+| `cache.write_stamp_retry_active_keys` | gauge | Keys a retry worker holds now, one per worker. Keys a worker or the queue holds are this plus `write_stamp_retry_overflow_keys`; other pending keys are in neither gauge (see `write_stamp_retry_landed_total`). A worker that fails four times on one key while others are queued puts it back at the end of the queue and takes the next |
 | `cache.write_stamp_retry_abandoned_total` | counter | Times an acknowledged write's stamp retry was abandoned: no worker, no queue room and no local record, or a retry worker that ended early with no record. Each early end counts, so one write can count more than once. **Non-zero is a finding**: the proxy that took each write forwards the key's GET and HEAD to S3 (bypass reason `write_stamp_pending`) until the retry queue has drained and its stamp lands. Until then other proxies can serve the object the write replaced or deleted, and after a restart of that proxy any proxy can serve it until its TTL |
+| `cache.origin_change_stamp_deferred_total` | counter | Times the proxy could not at once record on the cache volume that S3 deleted or replaced an object, and found no free retry worker: half the workers were busy, it gave way to a waiting write, or its worker ended early. **Per-instance.** The key stays pending on this proxy until a worker records it: its GET and HEAD go to S3 (bypass reason `write_stamp_pending`) and its fills are not cached. Until then other proxies can serve the older object until its TTL. Also counts a key no retry worker could hold because such keys already held half of the memory the proxy sets aside for pending keys, and the proxy logs a WARN. If that key's removal is still running, it finishes in the background, and the key's GET and HEAD go to S3 until it does. If the removal failed, the key's reads can be served the older object from cache again until its TTL |
 | `cache.write_stamp_log_pending_keys` | gauge | Keys with a pending retry recorded in the local log now. Rises during a cache-volume outage and returns to `0` as the retries land |
 | `cache.write_stamp_log_replayed_total` | counter | Pending retries read back from the local log at startup and resumed |
 | `cache.write_stamp_log_torn_records_total` | counter | Unreadable lines skipped while reading the local log at startup, such as a final line cut short when the proxy stopped mid-write. A skipped line's retry is lost |
@@ -701,6 +730,21 @@ Eleven figures, all per-proxy:
 | `cache.volume_stall_breaker_open` | gauge | `1` while this proxy treats its cache volume as stalled: three write responses had a bounded cache wait time out within 10 seconds, with those writes' cache waits not all starting together. Until three probes of the volume in a row succeed, writes skip the cache with no added delay, and GET and HEAD are forwarded to S3 uncached. The exception is a HEAD answered from metadata this proxy loaded into memory within `metadata_cache.refresh_interval`. Per-proxy |
 | `cache.volume_stall_breaker_trips_total` | counter | Times this proxy has started treating its cache volume as stalled. Each start logs a WARN and each recovery an INFO, at most one of each a minute. Per-proxy |
 
+### Fills declined while the record of unpublished fills is full
+Each proxy keeps in memory, for up to 262,144 objects, the version each of its own recent fills stored, until a consolidation cycle has published the fill and no request in flight can still compare against it. This lets it drop an older version that S3 has replaced.
+| Field | Kind | Meaning |
+|---|---|---|
+| `cache.read_fills_declined_unpublished_record_full_total` | counter | GET and HEAD answers this proxy served from S3 without storing, because that record was full and did not hold the object. Per-proxy, reset on restart. The client's response is unaffected. A rising figure means consolidation is falling behind this proxy's fills, or the proxy cannot read its own journal files |
+### Answers that found the cached metadata unreadable
+When S3 answers a GET or HEAD and the proxy cannot read the object's cached metadata, it reads it once more. If that also fails, it keeps the cached copy and retries the read in the background, then compares it with S3's answer. Metadata that still does not parse after the proxy's retries is treated as absent, so the next cached copy replaces it. Until then, this proxy sends the object's GET and HEAD to S3 (bypass reason `write_stamp_pending`).
+| Field | Kind | Meaning |
+|---|---|---|
+| `cache.origin_answer_unread_document_total` | counter | GET and HEAD answers for which the proxy could not read the object's cached metadata, by `outcome`. Per-proxy, reset on restart. `reread`: a later read succeeded or found no metadata, and the answer was handled as usual. `pending`: the read was handed to the background retry. `kept`: a later read found the version S3 named, and the cached copy stays. `retry_removed`: a later read found another version, no metadata, or metadata that stays unparseable, and the cached copy was removed. `removed`: the cached copy was removed without a comparison. That happens when S3 answered `404`, when no retry could take the object and one more read failed, or when the retry ended before it could read. When acting on the answer takes longer than 1 second, the answer is counted as `step_timeout` in `cache.origin_answer_deferred_total` instead of `removed`. `corrupt`: the metadata still did not parse after the proxy's retries, so the answer was handled as for an object with no cached metadata. `unjudged`: S3's answer had no ETag. A rising `pending` means the cache volume is returning read errors |
+### Answers acted on in the background
+When the proxy cannot finish acting on S3's answer to a GET or HEAD within 1 second, it hands the answer to a background retry. That happens when another process holds the object's metadata lock or the cache volume is slow. It does the same for an object pending on this proxy that no retry holds in memory, for example one whose write it has recorded only in its local pending-stamp log. Until the retry finishes, this proxy sends the object's GET and HEAD to S3 (bypass reason `write_stamp_pending`).
+| Field | Kind | Meaning |
+|---|---|---|
+| `cache.origin_answer_deferred_total` | counter | GET and HEAD answers this proxy handed to a background retry, by `outcome`. Per-proxy, reset on restart. `step_timeout`: acting on the answer took longer than 1 second. `stamp_pending`: the object was pending on this proxy with no retry holding it in memory. That happens when its write is recorded only in the local pending-stamp log, when the proxy can no longer track pending objects one by one, or when a retry finished just before the answer arrived. It also happens while the proxy reads the bucket's origin marker for another request. `dropped`: no retry could take the object, when the answer was handed over or after its retry gave way to a write or stopped early. The proxy then started removing the cached copy in the background without a comparison, and sends the object's reads to S3 until the removal finishes. An object pending only while the proxy reads the bucket's origin marker for another request is compared in the background instead, and counted `step_timeout` or `stamp_pending`, then `kept`, `retry_removed` or `dropped`. A copy kept by that comparison while an answer naming another version arrived is then removed, and also counted `retry_removed`. `kept`: the retry found the version S3 named, and the cached copy stays. `retry_removed`: the retry found another version or no metadata, and removed the cached copy. An answer counted `step_timeout` or `stamp_pending` can be counted again when its retry ends, under `kept`, `retry_removed` or `dropped`, so the outcomes add up to more than the answers handed over. An answer of `404` is counted only when it is handed over. Answers for which the proxy could not read the cached metadata are counted in `cache.origin_answer_unread_document_total` instead, unless acting on them took longer than 1 second. A rising `step_timeout` means object metadata locks are held for long periods or the cache volume is slow |
 ### Part cache (multipart)
 
 Counters: `cache_part_hits`, `cache_part_misses`, `cache_part_stores`,
@@ -908,11 +952,11 @@ counted again under a second. The seven:
 | Field | Kind | What happened instead |
 |---|---|---|
 | `buffered_serve_degraded_chained_stream_total` | counter | Served by chaining slice streams over two or more contiguous cached extents. **The cache still answered the request** |
-| `buffered_serve_degraded_forward_gap_total` | counter | Forwarded to S3 uncached: a gap between the cached extents |
-| `buffered_serve_degraded_forward_partial_total` | counter | Forwarded uncached: one extent, and it does not contain the request |
-| `buffered_serve_degraded_forward_unresolved_total` | counter | Forwarded uncached: an extent's on-disk range could not be resolved |
-| `buffered_serve_degraded_forward_stream_failed_total` | counter | Forwarded uncached: an extent's stream could not be opened |
-| `buffered_serve_degraded_forward_partial_cache_merge_total` | counter | Forwarded uncached, before any segment was fetched: merging the cached and fetched segments would have been over the bound |
+| `buffered_serve_degraded_forward_gap_total` | counter | Refetched from S3 through the streamed cache-miss path and stored as one range: a gap between the cached extents |
+| `buffered_serve_degraded_forward_partial_total` | counter | Refetched through the streamed cache-miss path and stored: one extent, and it does not contain the request |
+| `buffered_serve_degraded_forward_unresolved_total` | counter | Refetched through the streamed cache-miss path and stored: an extent's on-disk range could not be resolved |
+| `buffered_serve_degraded_forward_stream_failed_total` | counter | Refetched through the streamed cache-miss path and stored: an extent's stream could not be opened |
+| `buffered_serve_degraded_forward_partial_cache_merge_total` | counter | Refetched through the streamed cache-miss path and stored as one range, before any segment was fetched: merging the cached and fetched segments would have been over the bound. A HEAD, or a GET with read caching off or a cache bypass header, is forwarded uncached instead |
 | `buffered_serve_degraded_merge_backstop_total` | counter | The range merge itself refused an over-bound merge. This is the backstop behind the checks above, reached by a request none of them stopped, so it normally reads 0. It does not re-count the requests `forward_partial_cache_merge` already counted, because that one forwards before the merge is attempted. A rising value means a shape the earlier checks let through |
 
 **Their sum is not every over-bound decision, and one term is missing from it.** A request over
@@ -986,7 +1030,7 @@ write cache.
 | `graduations_total` | counter | Entries that left the write cache by being read, which also requires the object's `Last-Modified` to be known: an entry read while it is still unknown stays staged until a revalidation learns it. **Per-proxy.** Read it alongside `staged_entries`: a flat gauge on its own cannot distinguish an idle proxy from a broken graduation path, and graduation is how the write cache is meant to drain. Together with `staging_evictions_total` it accounts for the two ways an entry leaves: graduation keeps the bytes on disk (they move to the read cache, so `resident_bytes` falls while `cache.total_cache_size` does not), and eviction reclaims them. Not the accounting authority: the size counter's decrement is taken by the proxy that graduated the entry, under the object's metadata lock |
 | `staging_evictions_total` | counter | Objects evicted from the write cache. Separate from `cache.evictions`, which counts read-cache eviction only |
 | `staging_eviction_bytes_total` | counter | Compressed bytes freed by write-cache eviction |
-| `ledger_entries` | gauge (nullable) | Write-ledger length: records across every ledger file under `metadata/_write_ledger/`, which holds one file per cache shard per proxy (`{bucket}/{XX}/{instance}.ledger`). **`null` means UNREADABLE, not zero**: a directory listing or file read that failed. `0` is the healthy drained value, so alarm on `null` separately from `0`. Counts the same population as `staged_entries` by a different route: that one is a per-proxy in-memory gauge, and this is a count of records on the cache volume. A **persistent** gap between them is the signal that appends are being lost or compaction is not keeping up. A transient gap is normal. Compaction visits the ledger a shard at a time and starts a full pass every 5 minutes. On a ledger too large for one pass (10 seconds by default), it resumes once a minute until the pass completes. That cadence is fleet-wide: the proxies share one rotation, so the fleet runs one pass per interval, not one per proxy. Not the accounting authority; `resident_bytes` is, and a ledger figure must never be reported as a cache size |
+| `ledger_entries` | gauge (nullable) | Write-ledger length: records across every ledger file under `metadata/_write_ledger/`, which holds one file per cache shard per proxy (`{bucket}/{XX}/{instance}.ledger`). **`null` means UNREADABLE, not zero**: a directory listing or file read that failed, or, after a restart, that the ledger task has not taken its first reading (see the paragraph on the ledger task near the top of this page). `0` is the healthy drained value, so alarm on `null` separately from `0`. Counts the same population as `staged_entries` by a different route: that one is a per-proxy in-memory gauge, and this is a count of records on the cache volume. A **persistent** gap between them is the signal that appends are being lost or compaction is not keeping up. A transient gap is normal. Compaction visits the ledger a shard at a time and starts a full pass every 5 minutes. On a ledger too large for one pass (10 seconds by default), it resumes once a minute until the pass completes. That cadence is fleet-wide: the proxies share one rotation, so the fleet runs one pass per interval, not one per proxy. Not the accounting authority; `resident_bytes` is, and a ledger figure must never be reported as a cache size |
 | `ledger_entries_age_secs` | gauge (nullable), seconds | How long ago `ledger_entries` was observed. The count is re-taken by a traversal of the ledger once it is older than 300 s, rather than on each scrape, so it is no older than about 300 s in the steady state. `null` exactly when `ledger_entries` is. It keeps counting up at scrape time, so a figure far past 300 s means the count is not being refreshed. Two scrapes showing the same `ledger_entries` with a growing age are the same observation reported twice, not a stable count |
 | `setup_abandoned_total_put` | counter | Streamed PUT and UploadPart write-cache setups abandoned because the setup did not finish within 5 s, or had not finished up to 500 ms after the request-body buffer filled. Setup covers opening the cache writer, reserving capacity, creating the temporary file and looking up the TTL. **Per-proxy.** Each is an upload forwarded to S3 uncached because the cache setup, which runs beside the upload, did not finish; the upload itself succeeds. A WARN is logged at most once a minute. Its counterpart once the body is streaming is `cache.tee_abandoned_total_put`. Read it beside the three `pending_lock_*` rows: a rise in both at once points at contention on the per-proxy pending-credit lock, a rise here alone points elsewhere, such as a slow cache volume |
 | `mpu_completion_ledger_declines_total` | counter | Completed multipart uploads left uncached because a write-ledger record could not be written before the object was published. **Per-proxy.** The upload itself succeeds on S3; a WARN names each one. A steady rise means the ledger directory (`metadata/_write_ledger/`) is failing and the write cache is effectively off for multipart uploads, while single-part PUTs keep caching |
@@ -1038,7 +1082,7 @@ value available.
 | `staged_fold_last_attempt_complete` | gauge (nullable), bool | Whether the last attempt completed. `false` is what puts the dashboard's figure-state badge into its retained state even while a complete older figure is still on display and inside its age bound, the one state no other field distinguishes. `null` when no attempt is recorded. **Fleet-scoped** |
 | `staged_fold_shard_budget_capped_total` | counter, passes | Fold passes that wanted to visit more shards than one pass is permitted. **Non-zero means this proxy alone cannot revisit every shard inside the staged figure's target age**, because the population exceeds `staged_fold_shards_reachable_per_instance`. Whether it rises depends on `staged_fold_shards` alone: above that figure every pass on every proxy is clipped however many proxies share the volume, so adding proxies does not stop it. Proxies claim shards from each other, so more proxies share the work; whether the fleet keeps up is `staged_fold_shards_beyond_max_age`. **Per-proxy** |
 | `staged_fold_shards_reachable_per_instance` | gauge, shards | The most shards one proxy's fold can revisit inside `staged_authority_max_age_secs`: its per-pass ceiling times the passes in that window. Fixed in the binary. Compare against `staged_fold_shards`; above it, this proxy's budget is capped and the WARN `Staged fold: this volume has more cache shards than one instance can revisit` fires. More proxies share the rotation, but each one's budget stays capped, so the counter and the WARN continue on every proxy after proxies are added; judge the remedy by `staged_fold_shards_beyond_max_age` |
-| `staged_fold_dirty_shards` | gauge, shards | Shards this proxy removed staged bytes from and has not yet re-folded. A DELETE, the first read of a written-through object, an overwrite, an expiry, a damaged-range repair, a staging eviction or a capacity eviction marks the shard. A visit of it that this proxy begins after the mark clears it. The next fold pass visits dirty shards ahead of stalest-first order. It visits them inside its shard budget as far as `staged_authority_max_age_secs` allows, and beyond the budget for the rest, up to 128 more per pass. That extra allowance shrinks once the budget passes 384 shards, and is zero at the per-pass ceiling of 512. A pass that visits any beyond its budget logs an INFO line, `Staged fold: visiting N dirty shard(s) beyond this pass's budget of B`. Process memory, `0` after a restart. **Per-proxy** |
+| `staged_fold_dirty_shards` | gauge, shards | Shards this proxy removed staged bytes from and has not yet re-folded. A DELETE, the first read of a written-through object, an overwrite, an expiry, a damaged-range repair, a staging eviction or a capacity eviction marks the shard. A visit of it that this proxy begins after the mark clears it. The next fold pass visits dirty shards ahead of stalest-first order. It visits them inside its shard budget as far as `staged_authority_max_age_secs` allows, and beyond the budget for the rest, up to 128 more per pass. That extra allowance shrinks once the budget passes 384 shards, and is zero at the per-pass ceiling of 512. A pass that visits any beyond its budget logs an INFO line, `Staged fold: visiting N dirty shard(s) beyond this pass's budget of B`. Process memory, `0` after a restart: a shard marked before a restart is re-folded when the rotation reaches it, within about 24 hours while a proxy runs. **Per-proxy** |
 | `staged_range_count` | gauge (nullable), ranges | Staged ranges: summed over shard figures, plus credits recorded after each shard's cut. **This is the figure the budget is enforced against** |
 | `staged_range_budget` | gauge, ranges | The fixed limit `staged_range_count` is compared against. Published so a dashboard can draw one against the other without hardcoding it; there is no configuration field to read |
 | `staged_range_budget_declines_total` | counter, objects | Write-cache admissions declined because the budget was reached, since process start. **Per-proxy** |
@@ -1348,6 +1392,8 @@ when a configured prefix matched, or the reserved `"__other__"` once
 
 Per-key counters: `bytes_served`, `bytes_saved`, `bytes_uploaded`, `get_requests`,
 `put_requests`.
+A request is counted under the bucket its cache key names, cached or not: the bucket in the `Host`
+for a virtual-hosted request, and the bucket S3 reads from the path otherwise.
 
 Two gotchas. The `"bucket/prefix"` join is lossy: you cannot split a key back apart
 without knowing the configured prefix list. And only object GET and PUT/UploadPart are
@@ -1398,7 +1444,7 @@ Nullable in type, always present in practice. Download coordination.
 | `waits_total` | counter | Requests that waited on an in-flight fetch |
 | `cache_hits_after_wait_total` | counter | Waiters served from cache after the wait |
 | `timeouts_total` | counter | Waiters that timed out |
-| `s3_fetches_saved_total` | counter | S3 fetches avoided by coalescing |
+| `s3_fetches_saved_total` | counter | Body fetches from S3 avoided by coalescing: one for each waiter served from the cache after the wait |
 | `average_wait_duration_ms` | derived | `sum / count` over all samples. A lifetime mean that never decays, unlike the windowed means elsewhere |
 | `fetcher_completions_success` | counter | Fetches by the request that other requests were waiting on, which completed and notified its waiters of success |
 | `fetcher_completions_error` | counter | Such fetches that notified their waiters of a failure instead. Recorded when the fetcher's conditional revalidation of a cached entry got `401`/`403`, an unexpected status, or a transport error. The application log names which, at debug level. A `401`/`403` here is a credentials problem, and the cached entry is kept |
@@ -1407,7 +1453,10 @@ Nullable in type, always present in practice. Download coordination.
 | `waiter_conditional_4xx` | counter | Auth or client error, returned to the client. The cached entry is kept, except after a `404`, which removes it |
 | `waiter_conditional_error` | counter | 5xx or transport error; degraded cache-serve fallback |
 
-`s3_fetches_saved_total` is the direct benefit figure. See
+`s3_fetches_saved_total` counts the body fetches coalescing avoided. A waiter that revalidates the
+cached copy still sends S3 one conditional request, counted in `waiter_conditional_*`, so the
+revalidations a proxy sends S3 are `cache.ttl_revalidations_total` plus the four
+`waiter_conditional_*` counters. See
 [Download coordination](CACHE_READ_PATHS.md#download-coordination).
 
 ---
@@ -1722,7 +1771,8 @@ coordination on the cache volume; see
   at `warn` with the file name. The request falls back to S3. A rising count with a flat
   `cache.corruption_missing_range_total` means the volume is returning damaged bytes rather
   than losing files: check the volume's integrity. A range file that decodes cleanly to a
-  length other than its metadata records is counted too. Every writer names a range file by
+  length other than its metadata records is counted too, and so is a range recorded as
+  uncompressed whose file is another length or starts as an LZ4 frame. Every writer names a range file by
   the bounds it holds, so an overwrite of the object cannot produce one. Read errors are not
   counted. Each damaged file is normally counted once per proxy, by the read that finds it: later
   reads of it on that proxy do not read it (see the heals below). Reads already in flight when
@@ -1838,6 +1888,7 @@ Reason keys:
 | `commit_failed` | The write-cache commit failed after the object was already streamed to S3 |
 | `capacity_unknown` | No cache-size figure had been read since the proxy started and the first read did not finish within 250 ms, so the write was forwarded uncached. The key's previous cached version is still invalidated |
 | `origin_marker_unresolved` | The bucket's origin marker could not be read or claimed within 250 ms, so the write was forwarded uncached. The key's previous cached version is still invalidated. Also counted in `cache.origin_marker_unresolved_bypasses_total` |
+| `access_point_region_mismatch` | The write went through an access point whose name and account were first requested through another Region, so it was forwarded uncached. The key's previous cached version is still invalidated. Also counted in `cache.origin_marker_mismatch_bypasses_total` |
 | `rules_unknown` | The cache rules could not be resolved within the write's wait: 250 ms, or what remained of the write's 1,000 ms cache-wait total if less. This happens when the first load of the rules since the proxy started has not finished. It also happens when a stale reload this write started has not finished and less than 100 ms of the write's cache-wait total remained. The write was forwarded uncached, and the key's previous cached version is still invalidated |
 | `volume_stalled` | This proxy treated the cache volume as stalled, so the write was forwarded uncached. The key's previous cached version is still invalidated, in the background |
 | `non_object_put` | A PUT that writes a subresource (`?tagging`, `?acl`, `?retention`, `?legal-hold`, `?renameObject`) or copies, renames or appends to an object. Its body is not the object, so it is forwarded uncached and the key's cached copy is invalidated |

@@ -7,7 +7,9 @@
 //! Page would pass it is served unwidened instead (`inflight_fallback_and_permit_test`). A merge
 //! whose complete refetch fetches the same range again counts it once. A widened fetch the origin
 //! answers `200` with the whole object, larger than the Page the read reserved, counts the
-//! excess until it is sent, or is answered `503 SlowDown` when the excess does not fit. Driven
+//! excess until it is sent, or is answered `503 SlowDown` when the excess does not fit. A
+//! widened suffix whose answer does not cover the client's suffix, or whose body is shorter than
+//! its `Content-Range`, drops that answer, uncached, before it fetches the client's own range. Driven
 //! through a real `HttpProxy` and `S3Client` in front of a loopback origin that counts the
 //! connections and the GET requests it receives. The origin answers `200` with the whole object
 //! to a GET whose `If-Range` is not its current ETag, as S3 does, or to every GET once told to
@@ -72,6 +74,8 @@ const WIDENING_RULE: &str =
 /// [`WIDENING_RULE`] with conditions evaluated from the cache, so an `If-Range` matching the
 /// cached ETag is widened and sent to the origin.
 const MODE_B_WIDENING_RULE: &str = r#"{"rules":[{"pattern":"**","page_widening":true,"page_size":16777216,"get_ttl":"1h","evaluate_conditions_from_cache":true}]}"#;
+/// The widened fetch of a size-unknown suffix under [`WIDENING_RULE`].
+const PAGE_SUFFIX: &str = "bytes=-16777216";
 /// The origin's ETag until [`Origin::replace`].
 const ETAG: &str = "\"bl-etag\"";
 
@@ -83,6 +87,11 @@ struct OriginState {
     etag: String,
     /// Answer every GET `200` with the whole object, as an origin that ignores `Range` may.
     ignore_range: bool,
+    /// `Some((len, claimed, delay))`: answer a GET of [`PAGE_SUFFIX`] `206` with the object's
+    /// first `len` bytes under `Content-Range: bytes 0-<claimed - 1>/<total>`, and hold every
+    /// other GET's answer back for `delay`. A `claimed` short of the object's end stops short of
+    /// the end the suffix asks for; a `claimed` past `len` claims more than the body holds.
+    uncovering_page_suffix: Option<(usize, usize, Duration)>,
     connections: usize,
     /// Connections accepted and not yet ended.
     live: usize,
@@ -166,23 +175,42 @@ impl Origin {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
         let _ = req.into_body().collect().await?;
-        let (object, etag, range) = {
+        let (object, etag, range, uncovering) = {
             let mut st = self.0.lock().unwrap();
             if method == Method::GET {
                 st.gets.push(range.clone());
             }
             // An `If-Range` that is not the current ETag turns the Range off (RFC 9110 13.1.5).
             let whole = st.ignore_range || if_range.is_some_and(|v| v != st.etag);
-            (st.object.clone(), st.etag.clone(), range.filter(|_| !whole))
+            (
+                st.object.clone(),
+                st.etag.clone(),
+                range.filter(|_| !whole),
+                st.uncovering_page_suffix,
+            )
         };
         let total = object.len();
-        let (status, body, content_range) = match range.as_deref().map(|r| parse_range(r, total)) {
-            Some(Some((start, end))) => (
+        let uncovering_len = uncovering
+            .filter(|_| range.as_deref() == Some(PAGE_SUFFIX))
+            .map(|(len, claimed, _)| (len, claimed));
+        if let (Some((_, _, delay)), None) = (uncovering, uncovering_len) {
+            if method == Method::GET {
+                tokio::time::sleep(delay).await;
+            }
+        }
+        let parsed = range.as_deref().map(|r| parse_range(r, total));
+        let (status, body, content_range) = match (uncovering_len, parsed) {
+            (Some((len, claimed)), _) => (
+                StatusCode::PARTIAL_CONTENT,
+                object.slice(..len),
+                Some(format!("bytes 0-{}/{}", claimed - 1, total)),
+            ),
+            (None, Some(Some((start, end)))) => (
                 StatusCode::PARTIAL_CONTENT,
                 object.slice(start..=end),
                 Some(format!("bytes {}-{}/{}", start, end, total)),
             ),
-            Some(None) => {
+            (None, Some(None)) => {
                 return Ok(Response::builder()
                     .status(StatusCode::RANGE_NOT_SATISFIABLE)
                     .header("content-range", format!("bytes */{}", total))
@@ -190,7 +218,7 @@ impl Origin {
                     .body(Full::new(Bytes::new()))
                     .unwrap())
             }
-            None => (StatusCode::OK, object, None),
+            (None, None) => (StatusCode::OK, object, None),
         };
         let mut builder = Response::builder()
             .status(status)
@@ -966,4 +994,117 @@ async fn a_range_to_the_last_u64_offset_of_an_unknown_size_is_never_held_under_a
     proxy
         .wait_reserved(0, "the read's reservations to end once the body was sent")
         .await;
+}
+/// A widened suffix whose `206` does not cover the client's suffix falls back to the client's
+/// own range: the widened answer is not cached, and its buffer ends before the fallback fetches.
+/// The origin answers [`PAGE_SUFFIX`] with the first 20 MiB of a 24 MiB object, 4 MiB more than
+/// the 16 MiB Page reserved, so the ledger counts those 4 MiB for as long as that buffer lives,
+/// and holds its answer to the fallback back for 2 s. Vacuity traps: the samples are the ledger's
+/// live `reserved_bytes` while the origin holds the fallback back, not its peak, which the
+/// widened answer raised before the fallback began; and the test asserts the origin received the
+/// widened suffix and then the client's own, so a widened answer that covered, with no fallback,
+/// cannot pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_widened_suffix_that_falls_back_drops_its_answer_uncached() {
+    let (proxy, samples, cached) = fall_back_from_widened_suffix(WIDENED).await;
+    assert_eq!(
+        (samples.clone(), cached),
+        (vec![16 * MIB as u64; 8], false),
+        "WHILE THE ORIGIN HELD THE FALLBACK BACK, reserved_bytes READ {samples:?} (THE PAGE IS 16777216, THE WIDENED ANSWER HOLDS 4194304 MORE), AND THE WIDENED 0-20971519 WAS CACHED: {cached}"
+    );
+    proxy
+        .wait_reserved(0, "the reservation to end once the fallback was sent")
+        .await;
+}
+/// A widened suffix whose `206` covers the client's suffix but whose body is shorter than its
+/// `Content-Range` falls back to the client's own range the same way. The origin answers
+/// [`PAGE_SUFFIX`] with the first 20 MiB of the 24 MiB object under `Content-Range: bytes
+/// 0-25165823/25165824`, so the slice of the client's last 1 MiB lies past the body's end. The
+/// vacuity traps are [`a_widened_suffix_that_falls_back_drops_its_answer_uncached`]'s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_widened_suffix_shorter_than_its_content_range_drops_its_answer_uncached() {
+    let (proxy, samples, cached) = fall_back_from_widened_suffix(24 * MIB).await;
+    assert_eq!(
+        (samples.clone(), cached),
+        (vec![16 * MIB as u64; 8], false),
+        "WHILE THE ORIGIN HELD THE FALLBACK BACK, reserved_bytes READ {samples:?} (THE PAGE IS 16777216, THE 20971520-BYTE ANSWER CLAIMING 0-25165823 HOLDS 4194304 MORE), AND IT WAS CACHED: {cached}"
+    );
+    proxy
+        .wait_reserved(0, "the reservation to end once the fallback was sent")
+        .await;
+}
+/// The bytes an uncovering widened answer holds: 4 MiB past the 16 MiB Page.
+const WIDENED: usize = 20 * MIB;
+/// GET the last 1 MiB of a 24 MiB object under [`WIDENING_RULE`] while the origin answers
+/// [`PAGE_SUFFIX`] with its first [`WIDENED`] bytes under `Content-Range: bytes
+/// 0-<claimed - 1>/<total>` and holds the fallback's answer back for 2 s. Returns the proxy, eight
+/// samples of the ledger's live `reserved_bytes` taken while the origin holds the fallback back,
+/// and whether any of the widened answer was cached. Asserts that the client got its own suffix
+/// and that the origin received the widened suffix and then the client's own.
+async fn fall_back_from_widened_suffix(claimed: usize) -> (Proxy, Vec<u64>, bool) {
+    let proxy = Proxy::new(64 * MIB as u64, 24 * MIB, Some(WIDENING_RULE)).await;
+    proxy.origin.0.lock().unwrap().uncovering_page_suffix =
+        Some((WIDENED, claimed, Duration::from_secs(2)));
+    let sampling = async {
+        let until = tokio::time::Instant::now() + STEP;
+        while proxy.origin.gets().len() < 2 {
+            assert!(
+                tokio::time::Instant::now() < until,
+                "fixture: the origin never received the fallback: {:?}",
+                proxy.origin.gets()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut samples = Vec::new();
+        for _ in 0..8 {
+            samples.push(proxy.ledger.reserved_bytes());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        samples
+    };
+    let ((status, _, body), samples) = tokio::join!(proxy.get("bytes=-1048576"), sampling);
+    assert_eq!(
+        (status, body == proxy.object.slice(23 * MIB..)),
+        (StatusCode::PARTIAL_CONTENT, true),
+        "fixture: the client was not answered with its own suffix"
+    );
+    assert_eq!(
+        proxy.origin.gets(),
+        vec![
+            Some(PAGE_SUFFIX.to_string()),
+            Some("bytes=-1048576".to_string())
+        ],
+        "fixture: the origin did not receive the widened suffix and then the fallback"
+    );
+    let cache_key = CacheManager::generate_cache_key(PATH, None);
+    let mut cached = false;
+    for _ in 0..30 {
+        let listed = proxy
+            .disk
+            .read()
+            .await
+            .find_cached_ranges(
+                &cache_key,
+                0,
+                WIDENED as u64 - 1,
+                None,
+                RangeLookupPurpose::FreshServe,
+            )
+            .await
+            .map(|o| !o.ranges.is_empty())
+            .unwrap_or(false);
+        let folded = proxy
+            .cache_manager
+            .get_metadata_from_disk(&cache_key)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.ranges.iter().any(|r| r.start < WIDENED as u64));
+        if listed || folded {
+            cached = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    (proxy, samples, cached)
 }

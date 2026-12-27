@@ -44,8 +44,8 @@ to bump per release and no fetch from GitHub during the build.
 ```dockerfile
 # syntax=docker/dockerfile:1
 
-# Use the Rust version pinned in rust-toolchain.toml.
-FROM rust:1.98-slim-bookworm AS builder
+# Use the Rust version pinned in rust-toolchain.toml, and update the digest with it.
+FROM rust:1.98-slim-bookworm@sha256:ff521445a372125ed4f76e1453a1f8098f2d05332d1601d30db1c1f62757e730 AS builder
 
 WORKDIR /build
 
@@ -78,7 +78,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 # see config/s3-proxy.service). The Debian release must be the builder's
 # (bookworm, 12) or newer, per the glibc rule in Binary Portability; debian12
 # matches it exactly.
-FROM gcr.io/distroless/cc-debian12:nonroot
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
 
 COPY --from=builder /build/s3-proxy /usr/bin/s3-proxy
 
@@ -104,10 +104,10 @@ How this Dockerfile differs from a typical one:
   [Privilege model](#privilege-model-ports-80-and-443-or-proxy_only).
 - **No `--bin s3-proxy` flag.** `cargo build --release` without `--examples` builds the library
   and the one binary, not the files under `examples/`.
-- **Base images named by tag.** A tag such as `nonroot` or `bookworm-slim` moves as its
-  publisher ships updates, so two builds can get different layers. For a reproducible build,
-  pin each `FROM` to a digest (`FROM gcr.io/distroless/cc-debian12:nonroot@sha256:<digest>`)
-  and update the digest deliberately.
+- **Base images pinned to a digest.** A tag such as `nonroot` or `bookworm-slim` moves as its
+  publisher ships updates. Each `FROM` therefore names the tag and the digest it resolved to, so
+  every build gets the same layers. Update the digests deliberately to take the publishers' fixes:
+  `docker buildx imagetools inspect <image>:<tag>` prints a tag's current digest.
 
 ### Base image choice
 
@@ -141,7 +141,7 @@ before copying a Dockerfile that includes one.
   switch the runtime stage to `debian:bookworm-slim` and install `curl`:
 
   ```dockerfile
-  FROM debian:bookworm-slim
+  FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
   RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
       && rm -rf /var/lib/apt/lists/*
   COPY --from=builder /build/s3-proxy /usr/bin/s3-proxy

@@ -190,7 +190,7 @@ If decoding fails, or the decoded length differs from the header, the proxy skip
 
 Deleting the upload directory when parts appear to be missing is unsafe. The parts declared missing may still be mid-write, on this proxy or another. Removing the directory pulls its lock files and any `.tmp` file out from under those writers, which then fail with `ENOENT` on rename or `ESTALE` on the lock. Those errors name missing files and stale handles, so they read like a fault on the cache volume when there is none.
 
-The paths that do clean up are the ones where the staged state itself is unusable rather than incomplete. They are an upload that fails to load, an empty part set, a recorded part whose `.bin` is gone, an ETag mismatch, an `AbortMultipartUpload`, and a successful finalization.
+The paths that do clean up are the ones where the staged state itself is unusable rather than incomplete. They are an upload that fails to load, an empty part set, a recorded part whose `.bin` is gone, an ETag mismatch, an `AbortMultipartUpload`, and a successful finalization. All but the successful finalization move the directory aside before removing it, so a part still being committed is discarded and cannot leave its files behind.
 
 ### What reaps abandoned staging
 

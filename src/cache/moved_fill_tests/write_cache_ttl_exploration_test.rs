@@ -14,10 +14,10 @@
 //!
 //! **Validates: Requirements 2.1, 2.2, 2.3**
 
+use crate::cache::{CacheEvictionAlgorithm, CacheManager};
+use crate::cache_types::ObjectExpirationResult;
+use crate::config::SharedStorageConfig;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
-use s3_proxy::cache::{CacheEvictionAlgorithm, CacheManager};
-use s3_proxy::cache_types::ObjectExpirationResult;
-use s3_proxy::config::SharedStorageConfig;
 use std::collections::HashMap;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -45,7 +45,7 @@ fn create_cache_manager_get_ttl_zero(
         10.0,
         true,
         Duration::from_secs(86400),
-        s3_proxy::config::MetadataCacheConfig::default(),
+        crate::config::MetadataCacheConfig::default(),
         95,
         80,
         true,
@@ -62,7 +62,7 @@ async fn store_write_cached_object(cache_manager: &CacheManager, cache_key: &str
     response_headers.insert("content-type".to_string(), "text/plain".to_string());
 
     cache_manager
-        .store_put_as_write_cached_range(
+        .put_guarded_for_test(
             cache_key,
             test_data,
             "\"etag-exploration-test\"".to_string(),
@@ -71,7 +71,7 @@ async fn store_write_cached_object(cache_manager: &CacheManager, cache_key: &str
             response_headers,
         )
         .await
-        .expect("store_put_as_write_cached_range should succeed");
+        .expect("store_put_as_write_cached_range_guarded should succeed");
 }
 
 // ============================================================================
@@ -81,7 +81,7 @@ async fn store_write_cached_object(cache_manager: &CacheManager, cache_key: &str
 /// Input space scoped to the bug condition:
 /// - `put_ttl` in [60s, 7200s] (object is stored with a future expires_at)
 /// - All inputs use `get_ttl=0` (the revalidation contract)
-/// - `is_write_cached=true` (set by store_put_as_write_cached_range)
+/// - `is_write_cached=true` (set by store_put_as_write_cached_range_guarded)
 #[derive(Debug, Clone)]
 struct BugConditionInput {
     /// put_ttl: the TTL set at write time (60s to 7200s)

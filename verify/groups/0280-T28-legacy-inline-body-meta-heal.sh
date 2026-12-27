@@ -74,22 +74,31 @@ LEGACYEOF
             "${WORKDIR}/t28-src.bin" "${WORKDIR}/t28-get.bin"
 
         # 4. Verify the .meta file has been healed to NewCacheMetadata format
-        # Poll for healed .meta (the guard-held-until-commit change means the
-        # background cache write may take a few seconds to commit)
+        # The GET's heal removes the legacy document and its fill's Add rebuilds the
+        # .meta at the next consolidation cycle after it, which can come late behind other
+        # work (10.4 s after the removal in one run). So wait, positively, for a document
+        # carrying object_metadata, for two consolidation_interval periods plus 20 s of
+        # slack (30 s at the 5 s default), polled every second.
+        T28_CI=$(dv_ci_secs)
+        T28_BOUND=$(( 2 * T28_CI + 20 ))
+        T28_T0=$(date +%s)
         T28_HEALED=""
-        for i in $(seq 1 10); do
+        while true; do
             T28_HEALED=$(cat "$T28_META_PATH" 2>/dev/null || echo "")
             if echo "$T28_HEALED" | python3 -c "import sys,json; d=json.load(sys.stdin); sys.exit(0 if 'object_metadata' in d else 1)" 2>/dev/null; then
                 break
             fi
+            (( $(date +%s) - T28_T0 >= T28_BOUND )) && break
             sleep 1
         done
+        T28_WAITED=$(( $(date +%s) - T28_T0 ))
+        T28_WAIT_DESC="after ${T28_WAITED}s (bound ${T28_BOUND}s = 2 x consolidation_interval ${T28_CI}s + 20)"
         T28_HAS_NEW=$(echo "$T28_HEALED" | python3 -c "import sys,json; d=json.load(sys.stdin); print('yes' if 'object_metadata' in d else 'no')" 2>/dev/null || echo "no")
         T28_HAS_LEGACY=$(echo "$T28_HEALED" | python3 -c "import sys,json; d=json.load(sys.stdin); print('yes' if 'is_put_cached' in d else 'no')" 2>/dev/null || echo "no")
         if [[ "$T28_HAS_NEW" == "yes" && "$T28_HAS_LEGACY" == "no" ]]; then
-            pass "T28b: .meta healed from legacy to NewCacheMetadata (object_metadata present, is_put_cached gone)${T28_RESEEDED}"
+            pass "T28b: .meta healed from legacy to NewCacheMetadata (object_metadata present, is_put_cached gone) ${T28_WAIT_DESC}${T28_RESEEDED}"
         else
-            fail "T28b: .meta NOT properly healed (has_object_metadata=$T28_HAS_NEW, has_is_put_cached=$T28_HAS_LEGACY, content: $(echo "$T28_HEALED" | head -c 200))${T28_RESEEDED}"
+            fail "T28b: .meta NOT properly healed ${T28_WAIT_DESC} (has_object_metadata=$T28_HAS_NEW, has_is_put_cached=$T28_HAS_LEGACY, content: $(echo "$T28_HEALED" | head -c 200))${T28_RESEEDED}"
         fi
 
         rm -f "${WORKDIR}/t28-src.bin" "${WORKDIR}/t28-get.bin"

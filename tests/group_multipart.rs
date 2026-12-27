@@ -25,10 +25,6 @@ mod signed_write_upstream_timeout_test;
 mod write_cut_short_answer_test;
 #[path = "write_response_passthrough_test.rs"]
 mod write_response_passthrough_test;
-#[path = "write_result_hold_test.rs"]
-mod write_result_hold_test;
-#[path = "write_result_ordering_test.rs"]
-mod write_result_ordering_test;
 #[path = "write_unframed_passthrough_test.rs"]
 mod write_unframed_passthrough_test;
 #[path = "write_unknown_outcome_test.rs"]

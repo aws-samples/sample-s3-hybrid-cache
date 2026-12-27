@@ -31,8 +31,6 @@ mod hit_record_coalescing_apply_test;
 mod idle_cycle_peer_delta_test;
 #[path = "inflight_ledger_integration_test.rs"]
 mod inflight_ledger_integration_test;
-#[path = "invalidate_meta_slot_lock_test.rs"]
-mod invalidate_meta_slot_lock_test;
 #[path = "journal_based_metadata_updates_test.rs"]
 mod journal_based_metadata_updates_test;
 #[path = "journal_size_tracking_property_test.rs"]

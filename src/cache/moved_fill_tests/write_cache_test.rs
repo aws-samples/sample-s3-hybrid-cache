@@ -6,19 +6,16 @@
 //! Note: For detailed unit tests of PUT storage, metadata, and TTL behavior,
 //! see write_cache_unit_test.rs
 
-#[path = "common/common.rs"]
-mod common;
+use super::common;
 use common::StoredObjectRead;
 
-use s3_proxy::{
-    cache::CacheManager, cache_types::CacheMetadata, config::SharedStorageConfig, Result,
-};
+use crate::{cache::CacheManager, cache_types::CacheMetadata, config::SharedStorageConfig, Result};
 use std::collections::HashMap;
 use tempfile::TempDir;
 
 /// Helper function to create test cache manager
 fn create_test_cache_manager(temp_dir: &TempDir) -> CacheManager {
-    use s3_proxy::cache::CacheEvictionAlgorithm;
+    use crate::cache::CacheEvictionAlgorithm;
     use std::time::Duration;
 
     CacheManager::new_with_shared_storage(
@@ -35,7 +32,7 @@ fn create_test_cache_manager(temp_dir: &TempDir) -> CacheManager {
         10.0,
         true,                       // write_cache_enabled: true - required for write cache tests
         Duration::from_secs(86400), // 1 day incomplete_upload_ttl
-        s3_proxy::config::MetadataCacheConfig::default(),
+        crate::config::MetadataCacheConfig::default(),
         95,                                 // eviction_trigger_percent
         80,                                 // eviction_target_percent
         true,                               // read_cache_enabled
@@ -119,7 +116,7 @@ async fn test_write_cache_ttl_expiration() -> Result<()> {
     let test_data = b"Test data";
     let metadata = create_test_metadata("expired-etag", test_data.len() as u64);
 
-    common::put_through_write_cache(
+    super::support::put_through_write_cache(
         &cache_manager,
         cache_key,
         test_data,
@@ -156,7 +153,7 @@ async fn test_write_cache_statistics() -> Result<()> {
     // Verify no entry exists before store
     assert!(cache_manager.read_stored_object(cache_key).await?.is_none());
 
-    common::put_through_write_cache(
+    super::support::put_through_write_cache(
         &cache_manager,
         cache_key,
         test_data,

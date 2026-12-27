@@ -1,4 +1,4 @@
-//! Strict journal evidence for orphan reclamation (R15, unit ORPHAN-U3).
+//! Strict journal evidence for orphan reclamation (R15).
 //!
 //! Answers one question: is an `Add` pending for `(cache_key, start, end)` in any
 //! instance's journal under `metadata/_journals/`? A `.bin` that no `.meta` lists may

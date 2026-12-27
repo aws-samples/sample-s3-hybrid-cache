@@ -133,6 +133,34 @@ async fn proxy() -> Proxy {
         cache_manager.create_configured_disk_cache_manager(),
     ));
     cache_manager.initialize().await.expect("cache init");
+    // A signed write waits at most `PUT_ROUTER_READ_BOUND` (250 ms) for its bucket's origin-marker
+    // claim, the bucket rules and the first PUT capacity snapshot, and past any of them it is
+    // forwarded uncached, which skips the write-cache arm the Complete test's reservation and the
+    // PUT test's staging guard rely on. Settle all three before serving, as `HttpProxy` startup
+    // takes the snapshot before it serves.
+    {
+        let warm_up_bound = std::time::Duration::from_secs(30);
+        for key in ["bucket/completed-key", "bucket/stalled-key"] {
+            assert_eq!(
+                cache_manager
+                    .origin_verdict_within(key, &origin_host, warm_up_bound)
+                    .await,
+                s3_proxy::origin_identity::OriginVerdict::Matches,
+                "fixture: the origin-marker claim for {key} settles as this origin's within \
+                 {warm_up_bound:?}"
+            );
+            cache_manager.resolve_settings(key).await;
+        }
+        cache_manager.start_put_usage_refresher().await;
+        let warm_up_deadline = std::time::Instant::now() + warm_up_bound;
+        while cache_manager.put_capacity_usage().await.is_none() {
+            assert!(
+                std::time::Instant::now() < warm_up_deadline,
+                "fixture: no PUT capacity snapshot within {warm_up_bound:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
     disk_cache_manager
         .write()
         .await

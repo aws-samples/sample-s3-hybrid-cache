@@ -288,7 +288,10 @@ impl MockS3 {
         let body = req.into_body().collect().await?.to_bytes();
         let bucket_root = format!("/{}", BUCKET);
 
-        if method == hyper::Method::POST && path == bucket_root && query == "delete" {
+        // S3 also acts on a DeleteObjects whose path doubles the slash before the bucket
+        // (measured, us-west-2: `200` with the object deleted).
+        let delete_root = path == bucket_root || path == format!("/{}", bucket_root);
+        if method == hyper::Method::POST && delete_root && query == "delete" {
             let xml = String::from_utf8_lossy(&body).to_string();
             let quiet = xml.contains("<Quiet>true</Quiet>");
             let (out, respond_after) = {
@@ -539,6 +542,8 @@ struct Harness {
     proxy: SocketAddr,
     /// The proxy's in-flight ledger.
     ledger: Arc<s3_proxy::inflight_ledger::InflightLedger>,
+    /// A second host for the mock, with its own origin identity (`harness_two_origins`).
+    second_host: Option<String>,
 }
 
 async fn harness() -> Harness {
@@ -548,10 +553,26 @@ async fn harness() -> Harness {
 /// The harness with `server.max_inflight_buffer_bytes` set to `ceiling` (0 disables the
 /// ledger, the default).
 async fn harness_with_ceiling(ceiling: u64) -> Harness {
+    harness_full(ceiling, None).await
+}
+/// The harness with the mock reached through the Amazon S3 path-style host
+/// `s3.us-west-2.amazonaws.com`, resolved to the mock through `endpoint_overrides`.
+async fn harness_aws() -> Harness {
+    harness_full(0, Some("s3.us-west-2.amazonaws.com")).await
+}
+async fn harness_full(ceiling: u64, aws_host: Option<&str>) -> Harness {
+    harness_inner(ceiling, aws_host, None).await
+}
+/// The harness with the mock also reachable through `second`, a host whose origin identity
+/// differs from `127.0.0.1`'s.
+async fn harness_two_origins(second: &str) -> Harness {
+    harness_inner(0, None, Some(second)).await
+}
+async fn harness_inner(ceiling: u64, aws_host: Option<&str>, second: Option<&str>) -> Harness {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mock = MockS3::default();
     let (mock_addr, mock_shutdown) = mock.clone().spawn().await;
-    let mock_host = format!("127.0.0.1:{}", mock_addr.port());
+    let mock_host = format!("{}:{}", aws_host.unwrap_or("127.0.0.1"), mock_addr.port());
 
     let dir = TempDir::new().unwrap();
     let mut config = Config::default();
@@ -563,6 +584,26 @@ async fn harness_with_ceiling(ceiling: u64) -> Harness {
     config.cache.head_ttl = Duration::from_secs(3600);
     config.cache.bucket_settings_staleness_threshold = Duration::ZERO;
     config.server.max_inflight_buffer_bytes = ceiling;
+    if let Some(name) = aws_host {
+        config
+            .connection_pool
+            .endpoint_overrides
+            .insert(name.to_string(), vec!["127.0.0.1".to_string()]);
+    }
+    let second_host = second.map(|name| format!("{}:{}", name, mock_addr.port()));
+    if let (Some(name), Some(host)) = (second, second_host.as_ref()) {
+        config
+            .connection_pool
+            .endpoint_overrides
+            .insert(name.to_string(), vec!["127.0.0.1".to_string()]);
+        config.connection_pool.upstream_overrides.insert(
+            host.clone(),
+            UpstreamOverrideConfig {
+                scheme: UpstreamScheme::Http,
+                validate_tls: true,
+            },
+        );
+    }
     config.connection_pool.upstream_overrides.insert(
         mock_host.clone(),
         UpstreamOverrideConfig {
@@ -681,6 +722,7 @@ async fn harness_with_ceiling(ceiling: u64) -> Harness {
         mock_host,
         proxy,
         ledger,
+        second_host,
     }
 }
 
@@ -756,6 +798,21 @@ impl Harness {
         panic!("{} never became a cache hit", raw);
     }
 
+    /// Whether a `.meta` on disk has a `cache_key` naming `encoded_path`.
+    fn has_meta(&self, encoded_path: &str) -> bool {
+        let want = percent_decode(&format!("{}/{}", BUCKET, encoded_path));
+        walkdir::WalkDir::new(self._dir.path().join("metadata"))
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "meta"))
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .any(|v| {
+                v.get("cache_key")
+                    .and_then(|k| k.as_str())
+                    .is_some_and(|k| percent_decode(k) == want)
+            })
+    }
     /// Wait, bounded, for a `.meta` on disk whose `cache_key` names `encoded_path`.
     async fn wait_for_meta(&self, encoded_path: &str) {
         let want = percent_decode(&format!("{}/{}", BUCKET, encoded_path));
@@ -917,7 +974,7 @@ async fn delete_objects_quiet_invalidates_every_deleted_key() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delete_objects_invalidates_every_request_encoding_of_a_key() {
-    let h = harness().await;
+    let h = harness_aws().await;
     let key = "dir/a b+c!(1)ü%.txt";
     h.mock.put(key);
     // Three spellings real clients send for the same object: everything outside the
@@ -947,6 +1004,57 @@ async fn delete_objects_invalidates_every_request_encoding_of_a_key() {
     }
 }
 
+// ── A doubled slash before the bucket ───────────────────────────────────────
+/// `POST //<bucket>?delete` is a DeleteObjects S3 acts on. The proxy reads its bucket as S3
+/// does, so the canonical `.meta` of every key it names is gone when the response arrives.
+/// The assertion is on the `.meta` itself, not on the response status, and the request is
+/// path-style to an Amazon S3 host (`s3.us-west-2.amazonaws.com` names no bucket), which is
+/// the branch that reads the path as S3 does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_objects_with_a_doubled_slash_before_the_bucket_removes_the_canonical_meta() {
+    let h = harness_aws().await;
+    assert!(
+        h.mock_host.starts_with("s3.us-west-2.amazonaws.com:"),
+        "fixture: an AWS path-style host"
+    );
+    h.mock.put("docs/k.txt");
+    h.cache("docs/k.txt").await;
+    assert!(
+        h.has_meta("docs/k.txt"),
+        "fixture: the canonical entry is on disk"
+    );
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Object><Key>docs/k.txt</Key></Object></Delete>";
+    let (status, _) = h
+        .send(
+            "POST",
+            &format!("//{}?delete", BUCKET),
+            &[
+                ("authorization", AUTH.to_string()),
+                ("content-type", "application/xml".to_string()),
+            ],
+            Bytes::from(xml),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        h.mock.generation("docs/k.txt"),
+        None,
+        "fixture: the mock deleted the object"
+    );
+    assert!(
+        !h.has_meta("docs/k.txt"),
+        "POST //{}?delete left the canonical .meta of docs/k.txt",
+        BUCKET
+    );
+    let (reached, status, body) = h.probe("docs/k.txt").await;
+    assert!(
+        reached && status == StatusCode::NOT_FOUND,
+        "GET after POST //{}?delete was served from cache: status={} body={:?}",
+        BUCKET,
+        status,
+        String::from_utf8_lossy(&body)
+    );
+}
 // ── Red side 3: form POST overwrite ─────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1035,7 +1143,7 @@ async fn delete_objects_keeps_a_refused_key_and_invalidates_the_rest() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn put_through_one_spelling_replaces_the_object_cached_under_another() {
-    let h = harness().await;
+    let h = harness_aws().await;
     h.mock.put("sp/a b+c.txt");
     // Cached through the space-as-`+` spelling a non-SDK client sends.
     let old = h.cache("sp/a+b%2Bc.txt").await;
@@ -1063,7 +1171,7 @@ async fn put_through_one_spelling_replaces_the_object_cached_under_another() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn keys_s3_reads_as_different_objects_stay_different() {
-    let h = harness().await;
+    let h = harness_aws().await;
     h.mock.put("nc/a+b");
     h.mock.put("nc/a b");
     let plus = h.cache("nc/a%2Bb").await;
@@ -2208,4 +2316,491 @@ async fn a_presigned_complete_invalidates_after_the_client_disconnects() {
     );
     let (old, seen) = disconnect_case(&h, key, request).await;
     assert_refetched_after_disconnect("a presigned CompleteMultipartUpload", &old, &seen);
+}
+// ── Request-path spellings sent to S3 uncached (RFC 3986) ───────────────────
+/// Send `method path` to the proxy under `host` with the request line's bytes exactly as
+/// given (raw non-ASCII bytes, `\`, a malformed `%`), signed, and return the status. Whether
+/// a GET reached the mock is read from `MockS3::gets`, not from a bypass counter.
+async fn send_exact(h: &Harness, host: &str, method: &str, path: &str, body: &[u8]) -> u16 {
+    send_raw(h, host, method, path, body, true).await
+}
+/// [`send_exact`], signed or unsigned.
+async fn send_raw(
+    h: &Harness,
+    host: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    signed: bool,
+) -> u16 {
+    use tokio::io::AsyncWriteExt;
+    let authorization = if signed {
+        format!("authorization: {}\r\n", AUTH)
+    } else {
+        String::new()
+    };
+    let mut request = format!(
+        "{} {} HTTP/1.1\r\nhost: {}\r\n{}content-length: {}\r\nconnection: close\r\n\r\n",
+        method,
+        path,
+        host,
+        authorization,
+        body.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(body);
+    let mut stream = TcpStream::connect(h.proxy).await.expect("connect");
+    stream.write_all(&request).await.expect("write request");
+    read_status(&mut stream).await
+}
+/// Whether a GET of the raw `path` through the harness's host reached the mock.
+async fn get_reaches_origin(h: &Harness, path: &str) -> bool {
+    let before = h.mock.gets(path);
+    send_exact(h, &h.mock_host, "GET", path, b"").await;
+    h.mock.gets(path) > before
+}
+fn assert_not_aws(h: &Harness) {
+    assert_eq!(
+        s3_proxy::origin_identity::origin_identity(&h.mock_host).as_deref(),
+        Some("127.0.0.1"),
+        "fixture: a host outside every AWS partition"
+    );
+}
+/// A store that is not Amazon S3 reads `/bkt/a+b` as the object `a+b` and
+/// `/bkt/a%20b` as `a b`. After `a%20b` is cached, every GET of `a+b` reaches the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_literal_plus_to_a_store_that_is_not_amazon_s3_never_shares_the_space_entry() {
+    let h = harness().await;
+    assert_not_aws(&h);
+    h.mock.put("c1/a b");
+    h.cache("c1/a%20b").await;
+    assert!(
+        h.has_meta("c1/a%20b"),
+        "fixture: the space entry is on disk"
+    );
+    let path = format!("/{}/c1/a+b", BUCKET);
+    for attempt in 0..3 {
+        assert!(
+            get_reaches_origin(&h, &path).await,
+            "GET {} (attempt {}) was served the cached entry of /{}/c1/a%20b",
+            path,
+            attempt,
+            BUCKET
+        );
+    }
+}
+/// Raw `ü` and `é` name different objects on a store that keeps raw bytes, and
+/// Amazon S3 reads both as `?`. After `r%3F%3F` is cached, every raw-byte GET reaches the
+/// store. The GETs carry the raw bytes, not an SDK's `%XX`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn raw_non_ascii_bytes_to_a_store_that_is_not_amazon_s3_never_share_an_entry() {
+    let h = harness().await;
+    assert_not_aws(&h);
+    h.mock.put("c2/r??");
+    h.cache("c2/r%3F%3F").await;
+    for raw in ["c2/r\u{fc}", "c2/r\u{e9}"] {
+        let path = format!("/{}/{}", BUCKET, raw);
+        assert!(path.bytes().any(|b| b > 0x7F), "fixture: raw bytes");
+        for attempt in 0..2 {
+            assert!(
+                get_reaches_origin(&h, &path).await,
+                "GET {} (attempt {}) was served the cached entry of /{}/c2/r%3F%3F",
+                path,
+                attempt,
+                BUCKET
+            );
+        }
+    }
+}
+/// Spellings RFC 3986 makes invalid are sent to Amazon S3 uncached, through a path-style
+/// Amazon S3 host, even where the cache holds the object S3 reads from them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invalid_spellings_to_amazon_s3_are_never_served_from_the_cache() {
+    let h = harness_aws().await;
+    assert!(
+        h.mock_host.starts_with("s3.us-west-2.amazonaws.com:"),
+        "fixture: an AWS path-style host"
+    );
+    h.mock.put("r2/k");
+    h.cache("r2/k").await;
+    h.mock.put("r2/r??");
+    h.cache("r2/r%3F%3F").await;
+    h.mock.put("r2/a\\b");
+    h.cache("r2/a%5Cb").await;
+    let mut served = Vec::new();
+    for path in [
+        format!("//{}/r2/k", BUCKET),
+        format!("/{}%2Fr2/k", BUCKET),
+        format!("/{}%2fr2/k", BUCKET),
+        format!("/{}/r2/r\u{fc}", BUCKET),
+        format!("/{}/r2/a\\b", BUCKET),
+    ] {
+        if !get_reaches_origin(&h, &path).await {
+            served.push(path);
+        }
+    }
+    assert!(
+        served.is_empty(),
+        "served from the cache instead of reaching S3: {:?}",
+        served
+    );
+}
+/// `/bkt/x/../a` and `/bkt/x%2F..%2Fa` share one cache key, and a front end that
+/// resolves dot segments before a store that is not Amazon S3 reads them as two objects.
+/// Through such a store no spelling with a `.` or `..` segment is filled or served from the
+/// cache: every GET of every spelling reaches the store, and no `.meta` is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dot_segments_to_a_store_that_is_not_amazon_s3_are_never_filled() {
+    let h = harness().await;
+    assert_not_aws(&h);
+    h.mock.put("c3/x/../a");
+    h.mock.put("c3/x/./a");
+    let paths = [
+        format!("/{}/c3/x%2F..%2Fa", BUCKET),
+        format!("/{}/c3/x/../a", BUCKET),
+        format!("/{}/c3/x/%2E%2E/a", BUCKET),
+        format!("/{}/c3/x%2F.%2Fa", BUCKET),
+        format!("/{}/c3/x/./a", BUCKET),
+    ];
+    for attempt in 0..10 {
+        for path in &paths {
+            assert!(
+                get_reaches_origin(&h, path).await,
+                "GET {} (attempt {}) was served from the cache",
+                path,
+                attempt
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        !h.has_meta("c3/x/../a") && !h.has_meta("c3/x/./a"),
+        "a dot-segment spelling filled the cache"
+    );
+}
+/// A store that reads `\` as `/` holds one object under `x%5Ca`, the spelling an AWS
+/// SDK sends for the key `x\a`, and under `x/a`. Through a store that is not Amazon S3 the
+/// `%5C` spelling is never filled: every GET reaches the store, and no `.meta` is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_encoded_backslash_to_a_store_that_is_not_amazon_s3_is_never_filled() {
+    let h = harness().await;
+    assert_not_aws(&h);
+    h.mock.put("c4/x\\a");
+    let paths = [
+        format!("/{}/c4/x%5Ca", BUCKET),
+        format!("/{}/c4/x%5ca", BUCKET),
+    ];
+    for attempt in 0..10 {
+        for path in &paths {
+            assert!(
+                get_reaches_origin(&h, path).await,
+                "GET {} (attempt {}) was served from the cache",
+                path,
+                attempt
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!h.has_meta("c4/x%5Ca"), "the %5C spelling filled the cache");
+}
+/// Amazon S3 keeps `.` and `..` segments in the key, so through an Amazon S3 host a dot-segment
+/// spelling is cached, and its `%2F` spelling, which names the same object, shares the entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dot_segments_to_amazon_s3_are_cached_as_s3_reads_them() {
+    let h = harness_aws().await;
+    assert!(
+        h.mock_host.starts_with("s3.us-west-2.amazonaws.com:"),
+        "fixture: an AWS path-style host"
+    );
+    h.mock.put("r3/x/../a");
+    h.cache("r3/x/../a").await;
+    let path = format!("/{}/r3/x%2F..%2Fa", BUCKET);
+    assert!(
+        !get_reaches_origin(&h, &path).await,
+        "GET {} reached S3 instead of the entry of /{}/r3/x/../a",
+        path,
+        BUCKET
+    );
+}
+/// A `%` not followed by two hex digits is never filled: repeated GETs all reach the origin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_malformed_percent_is_never_filled() {
+    let h = harness_aws().await;
+    h.mock.put("r2/bad%zz");
+    let path = format!("/{}/r2/bad%zz", BUCKET);
+    for attempt in 0..30 {
+        assert!(
+            get_reaches_origin(&h, &path).await,
+            "GET {} (attempt {}) was served from the cache",
+            path,
+            attempt
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+/// A write through a spelling sent uncached removes the entry of every reading of it,
+/// through a store that is not Amazon S3: RFC 3986's `%2B` and S3's `%20` for a literal `+`,
+/// the raw byte's UTF-8 and S3's `%3F` for a raw byte, `/` for a raw `\`, S3's `bkt/k`
+/// for `//bkt/k` and `/bkt%2Fk`, the key with its `.` or `..` segment resolved for a dot
+/// segment, and `/` for `%5C`. The assertion is that the next GET of each reading reaches the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_through_uncached_spellings_remove_every_readings_entry() {
+    let h = harness().await;
+    assert_not_aws(&h);
+    let cases = [
+        ("PUT", format!("/{}/w/a+b", BUCKET), "w/a+b", "w/a%2Bb"),
+        ("PUT", format!("/{}/w/s+t", BUCKET), "w/s t", "w/s%20t"),
+        (
+            "PUT",
+            format!("/{}/w/r\u{fc}", BUCKET),
+            "w/r\u{fc}",
+            "w/r%C3%BC",
+        ),
+        (
+            "PUT",
+            format!("/{}/w/q\u{fc}", BUCKET),
+            "w/q??",
+            "w/q%3F%3F",
+        ),
+        ("PUT", format!("/{}/w/x\\y", BUCKET), "w/x/y", "w/x/y"),
+        ("PUT", format!("/{}%2Fw/k", BUCKET), "w/k", "w/k"),
+        ("DELETE", format!("/{}%2Fw/e", BUCKET), "w/e", "w/e"),
+        ("DELETE", format!("//{}/w/d", BUCKET), "w/d", "w/d"),
+        ("PUT", format!("//{}/w/p", BUCKET), "w/p", "w/p"),
+        ("PUT", format!("/{}/w/x/../g", BUCKET), "w/g", "w/g"),
+        ("PUT", format!("/{}/w/y%2F..%2Fh", BUCKET), "w/h", "w/h"),
+        ("PUT", format!("/{}/w/z/./i", BUCKET), "w/z/i", "w/z/i"),
+        ("PUT", format!("/{}/w/u%5Cv", BUCKET), "w/u/v", "w/u/v"),
+    ];
+    for (_, _, object, entry) in &cases {
+        h.mock.put(object);
+        h.cache(entry).await;
+    }
+    let mut left = Vec::new();
+    for (method, path, _, entry) in &cases {
+        let status = send_exact(&h, &h.mock_host, method, path, b"new-bytes").await;
+        assert!(
+            (200..300).contains(&status),
+            "fixture: the store accepted {} {}: {}",
+            method,
+            path,
+            status
+        );
+        if !get_reaches_origin(&h, &format!("/{}/{}", BUCKET, entry)).await {
+            left.push(format!("{} {} left /{}/{}", method, path, BUCKET, entry));
+        }
+    }
+    assert!(left.is_empty(), "{:#?}", left);
+}
+/// A signed or unsigned PUT through `//<bucket>/k`, a spelling
+/// sent uncached, from a host whose origin differs from the one the bucket's marker records,
+/// reaches the store and settles nothing, so the recorded origin's entry stays cached. The
+/// same PUT from the recorded origin's host removes it.
+///
+/// # RED SIDE
+///
+/// The spelling bypass returned before the write path's origin guard, so the other origin's
+/// write removed the recorded origin's entry. Vacuity: the two hosts have different origin
+/// identities, the entry is cached through the recorded origin before each write, the store
+/// accepts each write, and the control shows the same write removes the entry when the origins
+/// match.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spelling_bypass_write_from_another_origin_leaves_the_recorded_origins_entry() {
+    let h = harness_two_origins("origin-b.test").await;
+    let other = h.second_host.clone().expect("fixture: a second host");
+    assert_ne!(
+        s3_proxy::origin_identity::origin_identity(&h.mock_host),
+        s3_proxy::origin_identity::origin_identity(&other),
+        "fixture: the two hosts are different origins"
+    );
+    let mut removed_by_other = Vec::new();
+    let mut kept_by_recorded = Vec::new();
+    for (signed, name) in [(true, "sp/signed"), (false, "sp/unsigned")] {
+        h.mock.put(name);
+        h.cache(name).await;
+        let path = format!("//{}/{}", BUCKET, name);
+        let status = send_raw(&h, &other, "PUT", &path, b"other-origin", signed).await;
+        assert!(
+            (200..300).contains(&status),
+            "fixture: the store accepted PUT {} from {} (signed={}): {}",
+            path,
+            other,
+            signed,
+            status
+        );
+        if !h.has_meta(name) {
+            removed_by_other.push(format!("signed={} PUT {} from {}", signed, path, other));
+        }
+        let status = send_raw(&h, &h.mock_host, "PUT", &path, b"recorded-origin", signed).await;
+        assert!(
+            (200..300).contains(&status),
+            "fixture: the store accepted PUT {} from {} (signed={}): {}",
+            path,
+            h.mock_host,
+            signed,
+            status
+        );
+        if h.has_meta(name) {
+            kept_by_recorded.push(format!(
+                "signed={} PUT {} from {}",
+                signed, path, h.mock_host
+            ));
+        }
+    }
+    assert!(
+        removed_by_other.is_empty(),
+        "A WRITE FROM ANOTHER ORIGIN REMOVED THE RECORDED ORIGIN'S ENTRY: {:#?}",
+        removed_by_other
+    );
+    assert!(
+        kept_by_recorded.is_empty(),
+        "the recorded origin's own write must remove its entry: {:#?}",
+        kept_by_recorded
+    );
+}
+/// A signed or unsigned PUT through `/<aux>/../<bucket>/k`, a spelling sent uncached to a
+/// store that is not Amazon S3, names `<bucket>/k` as RFC 3986 reads it, while its settle key
+/// is in `<aux>`. From a host whose origin differs from the one `<bucket>`'s marker records, it
+/// settles nothing in `<bucket>`, so the recorded origin's entry stays cached. The same PUT
+/// from the recorded origin's host removes it. Each write names a fresh `<aux>`, so the write
+/// claims it for its own origin and the settle key's verdict always permits the settle.
+///
+/// # RED SIDE
+///
+/// The bypass took one origin verdict, for the settle key's bucket, and settled every reading
+/// on it, so the other origin's write removed the recorded origin's entry in another bucket.
+/// Vacuity: the two hosts have different origin identities, the entry is cached through the
+/// recorded origin before each write, the store accepts each write, and the control shows the
+/// same spelling from the recorded origin removes the entry, so the reading is settled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spelling_bypass_write_into_another_bucket_from_another_origin_leaves_its_entry() {
+    let h = harness_two_origins("origin-b.test").await;
+    let other = h.second_host.clone().expect("fixture: a second host");
+    assert_ne!(
+        s3_proxy::origin_identity::origin_identity(&h.mock_host),
+        s3_proxy::origin_identity::origin_identity(&other),
+        "fixture: the two hosts are different origins"
+    );
+    let mut removed_by_other = Vec::new();
+    let mut kept_by_recorded = Vec::new();
+    for (signed, name) in [(true, "xb/signed"), (false, "xb/unsigned")] {
+        h.mock.put(name);
+        h.cache(name).await;
+        let path = format!("/aux-other-{}/../{}/{}", signed, BUCKET, name);
+        let status = send_raw(&h, &other, "PUT", &path, b"other-origin", signed).await;
+        assert!(
+            (200..300).contains(&status),
+            "fixture: the store accepted PUT {} from {} (signed={}): {}",
+            path,
+            other,
+            signed,
+            status
+        );
+        if !h.has_meta(name) {
+            removed_by_other.push(format!("signed={} PUT {} from {}", signed, path, other));
+        }
+        let path = format!("/aux-recorded-{}/../{}/{}", signed, BUCKET, name);
+        let status = send_raw(&h, &h.mock_host, "PUT", &path, b"recorded-origin", signed).await;
+        assert!(
+            (200..300).contains(&status),
+            "fixture: the store accepted PUT {} from {} (signed={}): {}",
+            path,
+            h.mock_host,
+            signed,
+            status
+        );
+        if h.has_meta(name) {
+            kept_by_recorded.push(format!(
+                "signed={} PUT {} from {}",
+                signed, path, h.mock_host
+            ));
+        }
+    }
+    assert!(
+        removed_by_other.is_empty(),
+        "A WRITE FROM ANOTHER ORIGIN REMOVED THE RECORDED ORIGIN'S ENTRY IN ANOTHER BUCKET: {:#?}",
+        removed_by_other
+    );
+    assert!(
+        kept_by_recorded.is_empty(),
+        "the recorded origin's own write must remove its entry: {:#?}",
+        kept_by_recorded
+    );
+}
+/// `POST //<bucket>?delete` through a store that is not Amazon S3 removes
+/// the canonical `.meta` of every key it names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_objects_with_a_doubled_slash_to_a_store_that_is_not_amazon_s3_removes_the_meta() {
+    let h = harness().await;
+    assert_not_aws(&h);
+    h.mock.put("docs/n.txt");
+    h.cache("docs/n.txt").await;
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Object><Key>docs/n.txt</Key></Object></Delete>";
+    let (status, _) = h
+        .send(
+            "POST",
+            &format!("//{}?delete", BUCKET),
+            &[
+                ("authorization", AUTH.to_string()),
+                ("content-type", "application/xml".to_string()),
+            ],
+            Bytes::from(xml),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        h.mock.generation("docs/n.txt"),
+        None,
+        "fixture: the mock deleted the object"
+    );
+    assert!(
+        !h.has_meta("docs/n.txt"),
+        "POST //{}?delete through {} left the canonical .meta of docs/n.txt",
+        BUCKET,
+        h.mock_host
+    );
+}
+/// A signed PUT through `Scn1-Bucket.s3.us-west-2.amazonaws.com`, which
+/// the proxy neither serves nor fills through, removes the entry the lowercase host cached.
+/// The assertion is on the `.meta` on disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signed_put_through_a_mixed_case_virtual_hosted_host_removes_the_lowercase_entry() {
+    let h = harness_full(0, Some("scn1-bucket.s3.us-west-2.amazonaws.com")).await;
+    let lower = h.mock_host.clone();
+    let mixed = lower.replacen("scn1-bucket", "Scn1-Bucket", 1);
+    assert!(
+        s3_proxy::origin_identity::origin_identity(&mixed).is_none()
+            && s3_proxy::origin_identity::origin_identity(&lower).is_some(),
+        "fixture: {} is refused and {} cached",
+        mixed,
+        lower
+    );
+    h.mock.put("vh/k");
+    // The virtual-hosted key is `scn1-bucket/` plus the path, which here begins with the bucket.
+    let path = format!("/{}/vh/k", BUCKET);
+    let entry = format!("{}/vh/k", BUCKET);
+    let deadline = tokio::time::Instant::now() + STEP;
+    while !h.has_meta(&entry) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "fixture: GET {} through {} never cached",
+            path,
+            lower
+        );
+        h.get("vh/k").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let status = send_exact(&h, &mixed, "PUT", &path, b"new-bytes").await;
+    assert_eq!(
+        status, 200,
+        "fixture: the PUT through {} was accepted",
+        mixed
+    );
+    assert!(
+        !h.has_meta(&entry),
+        "a signed PUT through {} left the entry {} cached for {}",
+        mixed,
+        entry,
+        lower
+    );
 }

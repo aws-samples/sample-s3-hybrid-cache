@@ -7,15 +7,12 @@
 //! - Task 6.1: ETag comparison in find_cached_ranges
 //! - Task 6.2: Method to invalidate stale ranges
 
-#[path = "common/common.rs"]
-mod common;
-
-use s3_proxy::cache::{CacheEvictionAlgorithm, CacheManager};
-use s3_proxy::cache_types::CacheMetadata;
-use s3_proxy::config::SharedStorageConfig;
-use s3_proxy::disk_cache::DiskCacheManager;
-use s3_proxy::range_handler::{RangeHandler, RangeSpec};
-use s3_proxy::Result;
+use crate::cache::{CacheEvictionAlgorithm, CacheManager};
+use crate::cache_types::CacheMetadata;
+use crate::config::SharedStorageConfig;
+use crate::disk_cache::DiskCacheManager;
+use crate::range_handler::{RangeHandler, RangeSpec};
+use crate::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -41,7 +38,7 @@ async fn test_etag_mismatch_detection_in_find_cached_ranges() -> Result<()> {
         10.0,
         true, // write_cache_enabled: true - required for write cache tests
         std::time::Duration::from_secs(86400), // 1 day incomplete_upload_ttl
-        s3_proxy::config::MetadataCacheConfig::default(),
+        crate::config::MetadataCacheConfig::default(),
         95,                                 // eviction_trigger_percent
         80,                                 // eviction_target_percent
         true,                               // read_cache_enabled
@@ -84,7 +81,7 @@ async fn test_etag_mismatch_detection_in_find_cached_ranges() -> Result<()> {
         last_accessed: std::time::SystemTime::now(),
     };
 
-    common::put_through_write_cache(
+    super::support::put_through_write_cache(
         &cache_manager,
         cache_key,
         &data,
@@ -109,7 +106,7 @@ async fn test_etag_mismatch_detection_in_find_cached_ranges() -> Result<()> {
             &requested_range,
             Some(old_etag),
             None,
-            s3_proxy::cache_types::RangeLookupPurpose::FreshServe,
+            crate::cache_types::RangeLookupPurpose::FreshServe,
         )
         .await?;
 
@@ -130,7 +127,7 @@ async fn test_etag_mismatch_detection_in_find_cached_ranges() -> Result<()> {
             &requested_range,
             Some(new_etag),
             None,
-            s3_proxy::cache_types::RangeLookupPurpose::FreshServe,
+            crate::cache_types::RangeLookupPurpose::FreshServe,
         )
         .await?;
 

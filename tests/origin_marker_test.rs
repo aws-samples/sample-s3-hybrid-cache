@@ -959,6 +959,68 @@ async fn a_mismatched_delete_does_not_invalidate_but_a_matching_one_does() {
     );
 }
 
+/// A DELETE through a virtual-hosted host with an uppercase letter removes the entry the
+/// lowercase host cached, because S3 deletes the same object through either host (measured,
+/// us-west-2). Reads through the mixed-case host stay uncached. The fixture's mixed-case host
+/// is one `origin_identity` refuses, so the DELETE reaches the arm that skipped invalidation.
+#[tokio::test]
+async fn a_delete_through_a_mixed_case_host_invalidates_the_lowercase_hosts_entry() {
+    // Held for the whole body — see COUNTER_LOCK.
+    let _serialised = COUNTER_LOCK.lock().await;
+    let lower = format!("{}.s3.us-west-2.amazonaws.com", BUCKET);
+    let mixed = "Mybucket.s3.us-west-2.amazonaws.com";
+    assert_eq!(mixed.to_ascii_lowercase(), lower, "fixture: one bucket");
+    assert_eq!(
+        origin_identity(mixed),
+        None,
+        "fixture: the mixed-case host is refused for reads and fills"
+    );
+    let path = format!("/{}", OBJECT_KEY);
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(tmp.path().to_path_buf());
+    let (cache_manager, range_handler) = make_cache_infra(&config).await;
+    let stub = Arc::new(StubS3Client::new().with_default(ok_body(BODY_A)));
+    let server = spawn_proxy_server(
+        Arc::clone(&config),
+        Arc::clone(&cache_manager),
+        range_handler,
+        Arc::clone(&stub) as Arc<dyn S3ClientApi + Send + Sync>,
+    )
+    .await;
+    let (_s, _h, body) = proxy_get(server.addr, &lower, &path, AUTH_A).await;
+    assert_eq!(body.as_ref(), BODY_A);
+    common::wait_for_fill(&cache_manager, &expected_cache_key()).await;
+    let (_s, headers, _b) = proxy_get(server.addr, &lower, &path, AUTH_A).await;
+    assert_eq!(
+        x_cache(&headers),
+        Some("HIT"),
+        "fixture: the lowercase host holds a cached entry"
+    );
+    let (_s, headers, body) = proxy_get(server.addr, mixed, &path, AUTH_A).await;
+    assert_eq!(body.as_ref(), BODY_A);
+    assert_ne!(
+        x_cache(&headers),
+        Some("HIT"),
+        "a read through the mixed-case host must stay uncached"
+    );
+    assert!(
+        !cache_files(tmp.path()).is_empty(),
+        "fixture: cached files exist"
+    );
+    let (status, _h, _b) = unsigned_request(server.addr, "DELETE", mixed, &path).await;
+    assert!(
+        status.is_success(),
+        "fixture: the DELETE must reach S3 successfully, got {}",
+        status
+    );
+    assert!(
+        cache_files(tmp.path()).is_empty(),
+        "a DELETE through {} left the entry {} cached: {:?}",
+        mixed,
+        lower,
+        cache_files(tmp.path())
+    );
+}
 /// One bucket reached path-style and virtual-hosted through AWS hosts does **not** bypass.
 ///
 /// The two-sided control, and the assertion that fails if the matcher misses the path-style
@@ -1726,5 +1788,1735 @@ async fn the_claiming_origin_is_served_pre_existing_entries_it_did_not_write() {
         cache_files(tmp.path()),
         files_after_a,
         "being served from the pre-existing entry must not rewrite it"
+    );
+}
+/// An S3 Object Lambda Access Point alias, a bucket-style name AWS reserves (`--ol-s3`).
+const OL_ALIAS: &str = "my-olap-1a4n8yjrb3kda96f67zwrwiiuse1a--ol-s3";
+/// A fresh proxy whose stub answers every `AUTH_A` request with `BODY_A`, so every request
+/// that reaches the origin is one captured entry.
+struct CountingProxy {
+    tmp: TempDir,
+    server: ProxyServer,
+    stub: Arc<StubS3Client>,
+    cache_manager: Arc<CacheManager>,
+}
+async fn counting_proxy() -> CountingProxy {
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(tmp.path().to_path_buf());
+    let (cache_manager, range_handler) = make_cache_infra(&config).await;
+    let stub =
+        Arc::new(StubS3Client::new().with_response_for_authorization(AUTH_A, ok_body(BODY_A)));
+    let server = spawn_proxy_server(
+        Arc::clone(&config),
+        Arc::clone(&cache_manager),
+        range_handler,
+        Arc::clone(&stub) as Arc<dyn S3ClientApi + Send + Sync>,
+    )
+    .await;
+    CountingProxy {
+        tmp,
+        server,
+        stub,
+        cache_manager,
+    }
+}
+/// Whether a fill of `cache_key` is listed in its `.meta` within `bound`, as
+/// `common::wait_for_fill` decides it, without failing when it is not.
+async fn fill_listed_within(
+    cache_manager: &CacheManager,
+    cache_key: &str,
+    bound: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + bound;
+    loop {
+        let _ = common::consolidate(cache_manager, cache_key).await;
+        if cache_manager.get_new_metadata_file_path(cache_key).exists()
+            && cache_manager
+                .get_metadata_from_disk(cache_key)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|m| !m.ranges.is_empty())
+        {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+/// Whether a HEAD's answer for `cache_key` is recorded in its `.meta` within `bound`, so a
+/// repeat HEAD sent after it could be answered from the cache, without failing when it is not.
+async fn head_listed_within(
+    cache_manager: &CacheManager,
+    cache_key: &str,
+    bound: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + bound;
+    loop {
+        let _ = common::consolidate(cache_manager, cache_key).await;
+        if cache_manager
+            .get_metadata_from_disk(cache_key)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.head_expires_at.is_some())
+        {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+/// Every file under `metadata/` and `ranges/` whose path names `bucket`, the marker included.
+fn files_naming(cache_dir: &std::path::Path, bucket: &str) -> Vec<String> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<String>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else {
+                    out.push(p.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+    let mut all = Vec::new();
+    walk(&cache_dir.join("metadata"), &mut all);
+    walk(&cache_dir.join("ranges"), &mut all);
+    all.retain(|p| p.contains(bucket));
+    all.sort();
+    all
+}
+/// A GET and HEAD whose bucket is an S3 Object Lambda Access Point alias reach the origin every
+/// time and store nothing, virtual-hosted and path-style alike, as the Object Lambda hostname
+/// does. The function behind the alias can answer each caller differently, so one request's
+/// answer must not be served to another.
+///
+/// Both vacuity traps are closed in the body. The fixture reaches the guard: each case asserts
+/// the cache key's bucket is the alias, and that the virtual-hosted host is read as
+/// virtual-hosted and the path-style host as path-style, so the classifier sees the alias as
+/// the bucket. An adjacent value cannot pass for the predicate: the origin count, the absence
+/// of every file naming the alias and the response's `x-cache` are asserted, not the bypass
+/// counter alone, which can move while an entry is still stored.
+#[tokio::test]
+async fn an_object_lambda_alias_is_forwarded_uncached_in_every_form() {
+    let _serialised = COUNTER_LOCK.lock().await;
+    let vhost = format!("{}.s3.us-west-2.amazonaws.com", OL_ALIAS);
+    let vhost_dualstack = format!("{}.s3.dualstack.us-west-2.amazonaws.com", OL_ALIAS);
+    let path_style = format!("/{}/{}", OL_ALIAS, OBJECT_KEY);
+    // `%2D` is `-`: S3 decodes the path before reading the bucket.
+    let path_style_encoded = format!(
+        "/{}/{}",
+        OL_ALIAS.replace("--ol-s3", "--ol%2Ds3"),
+        OBJECT_KEY
+    );
+    let key = format!("{}/{}", OL_ALIAS, OBJECT_KEY);
+    let cases: Vec<(String, String)> = vec![
+        (vhost.clone(), format!("/{}", OBJECT_KEY)),
+        (vhost_dualstack.clone(), format!("/{}", OBJECT_KEY)),
+        (S3_HOST.to_string(), path_style.clone()),
+        (
+            "s3-fips.us-west-2.amazonaws.com".to_string(),
+            path_style.clone(),
+        ),
+        (S3_HOST.to_string(), path_style_encoded),
+    ];
+    let mut failures: Vec<String> = Vec::new();
+    for (host, path) in cases {
+        assert_eq!(
+            CacheManager::generate_cache_key(&path, Some(&host)),
+            key,
+            "fixture: `{}{}` must key under the alias bucket",
+            host,
+            path
+        );
+        if host.starts_with(OL_ALIAS) {
+            assert_eq!(
+                s3_proxy::cache::extract_virtual_hosted_bucket(&host),
+                Some(OL_ALIAS),
+                "fixture: `{}` must be read as virtual-hosted",
+                host
+            );
+        } else {
+            assert_eq!(
+                s3_proxy::cache::host_cache_namespace(&host),
+                None,
+                "fixture: `{}` must be read as path-style",
+                host
+            );
+        }
+        let p = counting_proxy().await;
+        let bypass_before = uncacheable_aws_host_bypasses_total();
+        let (status, _h, body) = proxy_get(p.server.addr, &host, &path, AUTH_A).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), BODY_A);
+        let filled = fill_listed_within(&p.cache_manager, &key, Duration::from_secs(3)).await;
+        let (status, headers, body) = proxy_get(p.server.addr, &host, &path, AUTH_A).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), BODY_A);
+        let (head_status, head_headers, _b) =
+            proxy_request(p.server.addr, "HEAD", &host, &path, AUTH_A).await;
+        assert_eq!(head_status, StatusCode::OK);
+        let origin_requests = p.stub.captured().len();
+        let bypasses = uncacheable_aws_host_bypasses_total() - bypass_before;
+        let stored = files_naming(p.tmp.path(), OL_ALIAS);
+        let line = format!(
+            "`{}{}`: fill listed {}, origin requests {} of 3, GET x-cache {:?}, HEAD x-cache \
+             {:?}, uncacheable-host bypasses {}, files naming the alias {}",
+            host,
+            path,
+            filled,
+            origin_requests,
+            x_cache(&headers),
+            x_cache(&head_headers),
+            bypasses,
+            stored.len()
+        );
+        eprintln!("CASE {}", line);
+        if filled
+            || origin_requests != 3
+            || !stored.is_empty()
+            || x_cache(&headers) == Some("HIT")
+            || x_cache(&head_headers) == Some("HIT")
+            || bypasses < 3
+        {
+            failures.push(line);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "an Object Lambda alias must reach the origin on every request, store nothing and \
+         count each request as an uncacheable-host bypass: {:#?}",
+        failures
+    );
+}
+/// An S3 Tables bucket (`--table-s3`), the Iceberg warehouse bucket label.
+const TABLE_BUCKET: &str = "63a8e430-6e0b-46f5-k833abtwr6s8tmtsycedn8s4yc3xhuse1b--table-s3";
+/// A GET and HEAD whose bucket is an S3 Tables bucket reach the origin every time and store
+/// nothing, in the five forms of the Object Lambda alias test and with a trailing-dot host.
+///
+/// Each case sends two GETs and two HEADs. On a build that caches the bucket the second GET and
+/// the second HEAD are answered from the cache, so the origin's GET and HEAD counts each fail.
+///
+/// Vacuity traps: each case asserts the key's bucket is the Tables bucket and the host is read
+/// as virtual-hosted or path-style as intended, so the classifier sees `--table-s3`; the origin
+/// count, its HEAD share, the files naming the bucket and both `x-cache` values are asserted,
+/// with the bypass counter only alongside them. The trailing-dot case is bypassed by the host test whatever the
+/// bucket, so it guards the spelling, not the suffix.
+#[tokio::test]
+async fn an_s3_tables_bucket_is_forwarded_uncached_in_every_form() {
+    let _serialised = COUNTER_LOCK.lock().await;
+    let vhost = format!("{}.s3.us-west-2.amazonaws.com", TABLE_BUCKET);
+    let vhost_dualstack = format!("{}.s3.dualstack.us-west-2.amazonaws.com", TABLE_BUCKET);
+    let vhost_dot = format!("{}.s3.us-west-2.amazonaws.com.", TABLE_BUCKET);
+    let path_style = format!("/{}/{}", TABLE_BUCKET, OBJECT_KEY);
+    let path_style_encoded = format!(
+        "/{}/{}",
+        TABLE_BUCKET.replace("--table-s3", "--table%2Ds3"),
+        OBJECT_KEY
+    );
+    let key = format!("{}/{}", TABLE_BUCKET, OBJECT_KEY);
+    let cases: Vec<(String, String)> = vec![
+        (vhost.clone(), format!("/{}", OBJECT_KEY)),
+        (vhost_dualstack.clone(), format!("/{}", OBJECT_KEY)),
+        (vhost_dot.clone(), format!("/{}", OBJECT_KEY)),
+        (S3_HOST.to_string(), path_style.clone()),
+        (
+            "s3-fips.us-west-2.amazonaws.com".to_string(),
+            path_style.clone(),
+        ),
+        (S3_HOST.to_string(), path_style_encoded),
+    ];
+    let mut failures: Vec<String> = Vec::new();
+    for (host, path) in cases {
+        assert_eq!(
+            CacheManager::generate_cache_key(&path, Some(&host)),
+            key,
+            "fixture: `{}{}` must key under the Tables bucket",
+            host,
+            path
+        );
+        if host.ends_with('.') {
+            // The key assertion above is the fixture check for the trailing-dot spelling.
+        } else if host.starts_with(TABLE_BUCKET) {
+            assert_eq!(
+                s3_proxy::cache::extract_virtual_hosted_bucket(&host),
+                Some(TABLE_BUCKET),
+                "fixture: `{}` must be read as virtual-hosted",
+                host
+            );
+        } else {
+            assert_eq!(
+                s3_proxy::cache::host_cache_namespace(&host),
+                None,
+                "fixture: `{}` must be read as path-style",
+                host
+            );
+        }
+        let p = counting_proxy().await;
+        let bypass_before = uncacheable_aws_host_bypasses_total();
+        let (status, _h, body) = proxy_get(p.server.addr, &host, &path, AUTH_A).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), BODY_A);
+        let filled = fill_listed_within(&p.cache_manager, &key, Duration::from_secs(3)).await;
+        let (status, headers, body) = proxy_get(p.server.addr, &host, &path, AUTH_A).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), BODY_A);
+        let (head_status, head_headers, _b) =
+            proxy_request(p.server.addr, "HEAD", &host, &path, AUTH_A).await;
+        assert_eq!(head_status, StatusCode::OK);
+        let (head_status, _h, _b) =
+            proxy_request(p.server.addr, "HEAD", &host, &path, AUTH_A).await;
+        assert_eq!(head_status, StatusCode::OK);
+        let captured = p.stub.captured();
+        let origin_requests = captured.len();
+        let head_origin_requests = captured
+            .iter()
+            .filter(|r| r.method == hyper::Method::HEAD)
+            .count();
+        let bypasses = uncacheable_aws_host_bypasses_total() - bypass_before;
+        let stored = files_naming(p.tmp.path(), TABLE_BUCKET);
+        let line = format!(
+            "`{}{}`: fill listed {}, origin requests {} of 4, HEAD origin requests {} of 2, GET \
+             x-cache {:?}, HEAD x-cache {:?}, uncacheable-host bypasses {}, files naming the \
+             bucket {}",
+            host,
+            path,
+            filled,
+            origin_requests,
+            head_origin_requests,
+            x_cache(&headers),
+            x_cache(&head_headers),
+            bypasses,
+            stored.len()
+        );
+        eprintln!("CASE {}", line);
+        if filled
+            || origin_requests != 4
+            || head_origin_requests != 2
+            || !stored.is_empty()
+            || x_cache(&headers) == Some("HIT")
+            || x_cache(&head_headers) == Some("HIT")
+            || bypasses < 4
+        {
+            failures.push(line);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "an S3 Tables bucket must reach the origin on every request, store nothing and count \
+         each request as an uncacheable-host bypass: {:#?}",
+        failures
+    );
+}
+/// Controls for the alias test: an ordinary bucket still caches in both forms, and the Object
+/// Lambda hostname still forwards uncached.
+#[tokio::test]
+async fn an_ordinary_bucket_caches_and_the_object_lambda_hostname_does_not() {
+    let _serialised = COUNTER_LOCK.lock().await;
+    let vhost = format!("{}.s3.us-west-2.amazonaws.com", BUCKET);
+    for (host, path) in [
+        (vhost.clone(), format!("/{}", OBJECT_KEY)),
+        (S3_HOST.to_string(), object_path()),
+    ] {
+        assert_eq!(
+            CacheManager::generate_cache_key(&path, Some(&host)),
+            expected_cache_key()
+        );
+        let p = counting_proxy().await;
+        let (status, _h, body) = proxy_get(p.server.addr, &host, &path, AUTH_A).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), BODY_A);
+        common::wait_for_fill(&p.cache_manager, &expected_cache_key()).await;
+        let (_s, headers, body) = proxy_get(p.server.addr, &host, &path, AUTH_A).await;
+        assert_eq!(body.as_ref(), BODY_A);
+        assert_eq!(x_cache(&headers), Some("HIT"), "`{}{}`", host, path);
+        assert_eq!(p.stub.captured().len(), 1, "`{}{}`", host, path);
+    }
+    const OL_HOST: &str = "my-olap-123456789012.s3-object-lambda.us-west-2.amazonaws.com";
+    let p = counting_proxy().await;
+    let bypass_before = uncacheable_aws_host_bypasses_total();
+    for _ in 0..2 {
+        let (status, headers, body) =
+            proxy_get(p.server.addr, OL_HOST, &object_path(), AUTH_A).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), BODY_A);
+        assert_ne!(x_cache(&headers), Some("HIT"));
+    }
+    assert_eq!(p.stub.captured().len(), 2);
+    assert!(uncacheable_aws_host_bypasses_total() - bypass_before >= 2);
+    assert!(files_naming(p.tmp.path(), BUCKET).is_empty());
+}
+/// A `Host` ending in a dot, under an AWS partition, reaches the origin every time and stores
+/// nothing, whatever it names: an Object Lambda alias, the Object Lambda hostname, or an ordinary
+/// bucket virtual-hosted or path-style. How S3 reads such a host is not measured, so the proxy
+/// does not cache it. Controls: the same ordinary bucket without the dot still caches in both
+/// forms.
+///
+/// Vacuity traps: each case asserts the key it gets, and the Object Lambda hostname's key is the
+/// path's own `olprobe/data.bin`, whose bucket is not a reserved name, so that case passes only
+/// through the host test. The origin count, the files naming `olprobe` and both `x-cache` values
+/// are asserted, with the bypass counter only alongside them.
+#[tokio::test]
+async fn a_trailing_dot_aws_host_is_forwarded_uncached() {
+    let _serialised = COUNTER_LOCK.lock().await;
+    const PROBE: &str = "olprobe";
+    let vhost_path = format!("/{}/{}", PROBE, OBJECT_KEY);
+    let bucket_key = format!("{}/{}/{}", BUCKET, PROBE, OBJECT_KEY);
+    let mut failures: Vec<String> = Vec::new();
+    let cases: Vec<(String, String, String)> = vec![
+        (
+            format!("{}.s3.us-west-2.amazonaws.com.", OL_ALIAS),
+            vhost_path.clone(),
+            format!("{}/{}/{}", OL_ALIAS, PROBE, OBJECT_KEY),
+        ),
+        (
+            format!("{}.s3.dualstack.us-west-2.amazonaws.com.", OL_ALIAS),
+            vhost_path.clone(),
+            format!("{}/{}/{}", OL_ALIAS, PROBE, OBJECT_KEY),
+        ),
+        (
+            "my-olap-123456789012.s3-object-lambda.us-west-2.amazonaws.com.".to_string(),
+            vhost_path.clone(),
+            format!("{}/{}", PROBE, OBJECT_KEY),
+        ),
+        (
+            format!("{}.s3.us-west-2.amazonaws.com.", BUCKET),
+            vhost_path.clone(),
+            bucket_key.clone(),
+        ),
+        (
+            format!("{}.", S3_HOST),
+            format!("/{}/{}/{}", BUCKET, PROBE, OBJECT_KEY),
+            bucket_key.clone(),
+        ),
+    ];
+    for (host, path, want_key) in cases {
+        // A wrong key is a failure, not a panic, so a red run still shows what was cached.
+        let key = CacheManager::generate_cache_key(&path, Some(&host));
+        let p = counting_proxy().await;
+        let bypass_before = uncacheable_aws_host_bypasses_total();
+        let (status, _h, body) = proxy_get(p.server.addr, &host, &path, AUTH_A).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), BODY_A);
+        let filled = fill_listed_within(&p.cache_manager, &key, Duration::from_secs(3)).await;
+        let (status, headers, body) = proxy_get(p.server.addr, &host, &path, AUTH_A).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), BODY_A);
+        let (head_status, head_headers, _b) =
+            proxy_request(p.server.addr, "HEAD", &host, &path, AUTH_A).await;
+        assert_eq!(head_status, StatusCode::OK);
+        let origin_requests = p.stub.captured().len();
+        let bypasses = uncacheable_aws_host_bypasses_total() - bypass_before;
+        let stored = files_naming(p.tmp.path(), PROBE);
+        let line = format!(
+            "`{}{}`: key `{}` (want `{}`), fill listed {}, origin requests {} of 3, GET x-cache \
+             {:?}, HEAD x-cache {:?}, uncacheable-host bypasses {}, files naming the probe {}",
+            host,
+            path,
+            key,
+            want_key,
+            filled,
+            origin_requests,
+            x_cache(&headers),
+            x_cache(&head_headers),
+            bypasses,
+            stored.len()
+        );
+        eprintln!("CASE {}", line);
+        if key != want_key
+            || filled
+            || origin_requests != 3
+            || !stored.is_empty()
+            || x_cache(&headers) == Some("HIT")
+            || x_cache(&head_headers) == Some("HIT")
+            || bypasses < 3
+        {
+            failures.push(line);
+        }
+    }
+    // Controls: the same bucket without the dot caches, virtual-hosted and path-style.
+    for (host, path) in [
+        (
+            format!("{}.s3.us-west-2.amazonaws.com", BUCKET),
+            vhost_path.clone(),
+        ),
+        (
+            S3_HOST.to_string(),
+            format!("/{}/{}/{}", BUCKET, PROBE, OBJECT_KEY),
+        ),
+    ] {
+        assert_eq!(
+            CacheManager::generate_cache_key(&path, Some(&host)),
+            bucket_key,
+            "control fixture: `{}{}`",
+            host,
+            path
+        );
+        let p = counting_proxy().await;
+        let (status, _h, body) = proxy_get(p.server.addr, &host, &path, AUTH_A).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), BODY_A);
+        common::wait_for_fill(&p.cache_manager, &bucket_key).await;
+        let (_s, headers, body) = proxy_get(p.server.addr, &host, &path, AUTH_A).await;
+        assert_eq!(body.as_ref(), BODY_A);
+        assert_eq!(x_cache(&headers), Some("HIT"), "control `{}{}`", host, path);
+        assert_eq!(p.stub.captured().len(), 1, "control `{}{}`", host, path);
+    }
+    assert!(
+        failures.is_empty(),
+        "a trailing-dot AWS host must reach the origin on every request and store nothing: \
+         {:#?}",
+        failures
+    );
+}
+/// A HEAD through an Object Lambda alias reaches the origin every time, virtual-hosted and
+/// path-style alike. Two HEADs with no GET, the second sent once the first could have stored its
+/// answer, so a HEAD served from a cached HEAD shows as `x-cache: HIT` and one origin request.
+#[tokio::test]
+async fn an_object_lambda_alias_head_is_never_served_from_cache() {
+    let _serialised = COUNTER_LOCK.lock().await;
+    let key = format!("{}/{}", OL_ALIAS, OBJECT_KEY);
+    let mut failures: Vec<String> = Vec::new();
+    for (host, path) in [
+        (
+            format!("{}.s3.us-west-2.amazonaws.com", OL_ALIAS),
+            format!("/{}", OBJECT_KEY),
+        ),
+        (S3_HOST.to_string(), format!("/{}/{}", OL_ALIAS, OBJECT_KEY)),
+    ] {
+        assert_eq!(
+            CacheManager::generate_cache_key(&path, Some(&host)),
+            key,
+            "fixture: `{}{}` must key under the alias bucket",
+            host,
+            path
+        );
+        let p = counting_proxy().await;
+        let (status, _h, _b) = proxy_request(p.server.addr, "HEAD", &host, &path, AUTH_A).await;
+        assert_eq!(status, StatusCode::OK);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while files_naming(p.tmp.path(), OL_ALIAS).is_empty()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (status, headers, _b) =
+            proxy_request(p.server.addr, "HEAD", &host, &path, AUTH_A).await;
+        assert_eq!(status, StatusCode::OK);
+        let origin_requests = p.stub.captured().len();
+        let stored = files_naming(p.tmp.path(), OL_ALIAS);
+        let line = format!(
+            "`{}{}` HEAD twice: origin requests {} of 2, second HEAD x-cache {:?}, files naming \
+             the alias {}",
+            host,
+            path,
+            origin_requests,
+            x_cache(&headers),
+            stored.len()
+        );
+        eprintln!("CASE {}", line);
+        if origin_requests != 2 || x_cache(&headers) == Some("HIT") || !stored.is_empty() {
+            failures.push(line);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "a HEAD through an Object Lambda alias must reach the origin every time and store \
+         nothing: {:#?}",
+        failures
+    );
+}
+
+/// [`proxy_request`] with extra request headers.
+async fn proxy_request_with_headers(
+    addr: SocketAddr,
+    host: &str,
+    path: &str,
+    auth: &str,
+    extra: &[(&str, &str)],
+) -> (StatusCode, HeaderMap, Bytes) {
+    let stream = TcpStream::connect(addr).await.expect("connect to proxy");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("http1 handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut builder = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("host", host)
+        .header("authorization", auth);
+    for (name, value) in extra {
+        builder = builder.header(*name, *value);
+    }
+    let resp = sender
+        .send_request(
+            builder
+                .body(Full::new(Bytes::new()))
+                .expect("build request"),
+        )
+        .await
+        .expect("proxy request failed");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
+    (status, headers, body)
+}
+
+/// The object's cached `.meta` and `.bin` files, from [`cache_files`].
+fn object_files(cache_dir: &std::path::Path) -> Vec<(String, u64)> {
+    cache_files(cache_dir)
+        .into_iter()
+        .filter(|(path, _)| path.ends_with(".meta") || path.ends_with(".bin"))
+        .collect()
+}
+
+/// A `no-cache` or `no-store` GET of a key whose rules turn read caching off removes the cached
+/// copy when it comes from the bucket's recorded origin, as the main read-cache gate does, and
+/// removes nothing when it comes from another origin: the main gate's origin guard runs before
+/// its removal, so one origin's traffic never evicts another's cache. Each case runs on its own
+/// proxy: origin A caches the object and is served it as a HIT, a rule turns read caching off
+/// for it, then the case's read is sent. Red where the `no-cache` arm removed the copy before
+/// its origin guard, and, for origin A's two removals, where no bypass-header read removed it.
+#[tokio::test]
+async fn a_rule_off_bypass_header_read_removes_the_copy_only_from_the_recorded_origin() {
+    // Held for the whole body: the origin B reads must not perturb another test's counters.
+    let _serialised = COUNTER_LOCK.lock().await;
+    let cases: [(&str, &str, &str, &str, &[u8]); 4] = [
+        ("origin B no-cache", ORIGIN_B, AUTH_B, "no-cache", BODY_B),
+        ("origin B no-store", ORIGIN_B, AUTH_B, "no-store", BODY_B),
+        ("origin A no-cache", ORIGIN_A, AUTH_A, "no-cache", BODY_A),
+        ("origin A no-store", ORIGIN_A, AUTH_A, "no-store", BODY_A),
+    ];
+    let mut results = Vec::new();
+    for (what, host, auth, directive, own_body) in cases {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path().to_path_buf());
+        let (cache_manager, range_handler) = make_cache_infra(&config).await;
+        let stub = Arc::new(
+            StubS3Client::new()
+                .with_response_for_authorization(AUTH_A, ok_body(BODY_A))
+                .with_response_for_authorization(AUTH_B, ok_body(BODY_B)),
+        );
+        let server = spawn_proxy_server(
+            Arc::clone(&config),
+            Arc::clone(&cache_manager),
+            range_handler,
+            Arc::clone(&stub) as Arc<dyn S3ClientApi + Send + Sync>,
+        )
+        .await;
+        let (status, _h, body) = proxy_get(server.addr, ORIGIN_A, &object_path(), AUTH_A).await;
+        assert_eq!(
+            (status, body.as_ref()),
+            (StatusCode::OK, BODY_A),
+            "fixture: origin A's first read ({})",
+            what
+        );
+        common::wait_for_fill(&cache_manager, &expected_cache_key()).await;
+        let (_s, headers, _b) = proxy_get(server.addr, ORIGIN_A, &object_path(), AUTH_A).await;
+        let cached = object_files(tmp.path());
+        assert_eq!(
+            (x_cache(&headers), cached.is_empty()),
+            (Some("HIT"), false),
+            "fixture: origin A's entry is on the volume and a cache hit ({})",
+            what
+        );
+        std::fs::write(
+            tmp.path().join("cache_rules.json"),
+            r#"{ "rules": [ { "pattern": "**/data.bin", "read_cache_enabled": false } ] }"#,
+        )
+        .expect("write cache_rules.json");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while cache_manager
+            .resolve_settings(&expected_cache_key())
+            .await
+            .read_cache_enabled
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "apparatus: the rule turning read caching off never applied within 5 s"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (status, _h, body) = proxy_request_with_headers(
+            server.addr,
+            host,
+            &object_path(),
+            auth,
+            &[("cache-control", directive)],
+        )
+        .await;
+        assert_eq!(
+            (status, body.as_ref()),
+            (StatusCode::OK, own_body),
+            "fixture: the {} read was forwarded to its own origin",
+            what
+        );
+        let left = object_files(tmp.path());
+        results.push((what, left == cached, left.is_empty()));
+    }
+    assert_eq!(
+        results,
+        vec![
+            ("origin B no-cache", true, false),
+            ("origin B no-store", true, false),
+            ("origin A no-cache", false, true),
+            ("origin A no-store", false, true),
+        ],
+        "(case, origin A's cached files unchanged, no cached file left) after the rule-off read"
+    );
+}
+
+/// A reserved resource named in an access point or Multi-Region Access Point hostname reaches
+/// the origin on every GET, HEAD and range GET and stores nothing, as in the virtual-hosted and
+/// path-style forms. The cache namespace of these hosts ends in `-s3alias` or `.mrap`, so a test
+/// of the namespace alone never sees the reserved suffix. The same holds for the path-style form
+/// through the access point base domain, and for the S3 Object Lambda endpoint.
+///
+/// Each case sends a GET, a second GET once the first could have been stored, a HEAD and a range
+/// GET. On a build that caches the host, the second GET, the HEAD and the range GET are answered
+/// from the cache, so the origin count and `x-cache` fail.
+///
+/// Vacuity traps: each Multi-Region Access Point case asserts that the host's cache namespace
+/// exists and does not end in the reserved suffix, so the fixture reaches the gap, and each
+/// regional access point case that the host names no namespace, because a label ending in a
+/// reserved suffix is not `<name>-<account id>`; the origin count, the range
+/// body and the files naming the resource are asserted, with `x-cache` beside them, never a
+/// counter alone.
+///
+/// The HEAD leg sends a second HEAD once the first could have stored its answer
+/// (`head_listed_within`), so a HEAD served from a cached HEAD shows as a HIT, a recorded HEAD
+/// and one HEAD fewer at the origin.
+#[tokio::test]
+async fn a_reserved_resource_in_an_access_point_host_is_forwarded_uncached() {
+    let _serialised = COUNTER_LOCK.lock().await;
+    const RANGE: &str = "bytes=0-3";
+    const OUTPOSTS_ALIAS: &str = "my-ap-o01ac5d28a6a232904e8xz5w8ijx1qzlbp3i3kuse10--op-s3";
+    const DIRECTORY_BUCKET: &str = "bkt--usw2-az1--x-s3";
+    let reserved = [
+        (OL_ALIAS, "--ol-s3"),
+        (DIRECTORY_BUCKET, "--x-s3"),
+        (OUTPOSTS_ALIAS, "--op-s3"),
+        (TABLE_BUCKET, "--table-s3"),
+    ];
+    let object = format!("/{}", OBJECT_KEY);
+    // (host, path, the name the stored files would carry, the reserved suffix the host hides)
+    let mut cases: Vec<(String, String, String, Option<&str>)> = Vec::new();
+    for (label, suffix) in reserved {
+        for host in [
+            format!("{}.s3-accesspoint.us-west-2.amazonaws.com", label),
+            format!("{}.s3-accesspoint.dualstack.us-west-2.amazonaws.com", label),
+            format!("{}.mrap.accesspoint.s3-global.amazonaws.com", label),
+        ] {
+            cases.push((host, object.clone(), label.to_string(), Some(suffix)));
+        }
+    }
+    cases.push((
+        "s3-accesspoint.us-west-2.amazonaws.com".to_string(),
+        format!("/{}/{}", OL_ALIAS, OBJECT_KEY),
+        OL_ALIAS.to_string(),
+        None,
+    ));
+    cases.push((
+        "my-olap-123456789012.s3-object-lambda.us-west-2.amazonaws.com".to_string(),
+        object_path(),
+        BUCKET.to_string(),
+        None,
+    ));
+    cases.push((
+        "s3-object-lambda.us-west-2.amazonaws.com".to_string(),
+        object_path(),
+        BUCKET.to_string(),
+        None,
+    ));
+    let mut failures: Vec<String> = Vec::new();
+    for (host, path, name, hidden_suffix) in cases {
+        let key = CacheManager::generate_cache_key(&path, Some(&host));
+        let refused_label = hidden_suffix.is_some() && host.contains(".s3-accesspoint.");
+        assert!(
+            refused_label || (key.starts_with(&name) && key.ends_with(OBJECT_KEY)),
+            "fixture: `{}{}` keys as `{}`, not under `{}`",
+            host,
+            path,
+            key,
+            name
+        );
+        if refused_label {
+            assert_eq!(
+                s3_proxy::cache::host_cache_namespace(&host),
+                None,
+                "fixture: `{}` names no access point",
+                host
+            );
+        } else if let Some(suffix) = hidden_suffix {
+            let namespace = s3_proxy::cache::host_cache_namespace(&host)
+                .expect("fixture: an access point host names a cache namespace");
+            assert!(
+                namespace.starts_with(&name) && !namespace.ends_with(suffix),
+                "fixture: `{}`'s namespace `{}` must hide the suffix `{}`",
+                host,
+                namespace,
+                suffix
+            );
+        }
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path().to_path_buf());
+        let (cache_manager, range_handler) = make_cache_infra(&config).await;
+        let stub = Arc::new(
+            StubS3Client::new()
+                .with_response_for_range(
+                    RANGE,
+                    StubResponse::with_status(StatusCode::PARTIAL_CONTENT)
+                        .with_header("content-length", "4")
+                        .with_header("content-range", format!("bytes 0-3/{}", BODY_A.len()))
+                        .with_header("etag", "\"origin-marker-etag\"")
+                        .with_header("last-modified", "Wed, 01 Jan 2025 00:00:00 GMT")
+                        .with_header("content-type", "application/octet-stream")
+                        .with_body(Bytes::copy_from_slice(&BODY_A[..4])),
+                )
+                .with_response_for_authorization(AUTH_A, ok_body(BODY_A)),
+        );
+        let server = spawn_proxy_server(
+            Arc::clone(&config),
+            Arc::clone(&cache_manager),
+            range_handler,
+            Arc::clone(&stub) as Arc<dyn S3ClientApi + Send + Sync>,
+        )
+        .await;
+        let (status, _h, body) = proxy_get(server.addr, &host, &path, AUTH_A).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), BODY_A);
+        let filled = fill_listed_within(&cache_manager, &key, Duration::from_secs(3)).await;
+        let (status, headers, body) = proxy_get(server.addr, &host, &path, AUTH_A).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), BODY_A);
+        let (head_status, head_headers, _b) =
+            proxy_request(server.addr, "HEAD", &host, &path, AUTH_A).await;
+        assert_eq!(head_status, StatusCode::OK);
+        let head_stored = head_listed_within(&cache_manager, &key, Duration::from_secs(1)).await;
+        let (head2_status, head2_headers, _b) =
+            proxy_request(server.addr, "HEAD", &host, &path, AUTH_A).await;
+        assert_eq!(head2_status, StatusCode::OK);
+        let (range_status, range_headers, range_body) =
+            proxy_request_with_headers(server.addr, &host, &path, AUTH_A, &[("range", RANGE)])
+                .await;
+        let origin_requests = stub.captured().len();
+        let head_origin_requests = stub
+            .captured()
+            .iter()
+            .filter(|r| r.method == hyper::Method::HEAD)
+            .count();
+        let stored = files_naming(tmp.path(), &name);
+        let line = format!(
+            "`{}{}`: fill listed {}, origin requests {} of 5 (HEAD {} of 2), GET x-cache {:?}, \
+             HEAD x-cache {:?}, HEAD stored {}, second HEAD x-cache {:?}, range status {} body \
+             {:?} x-cache {:?}, files naming `{}` {}",
+            host,
+            path,
+            filled,
+            origin_requests,
+            head_origin_requests,
+            x_cache(&headers),
+            x_cache(&head_headers),
+            head_stored,
+            x_cache(&head2_headers),
+            range_status,
+            range_body,
+            x_cache(&range_headers),
+            name,
+            stored.len()
+        );
+        eprintln!("CASE {}", line);
+        if filled
+            || origin_requests != 5
+            || head_origin_requests != 2
+            || head_stored
+            || x_cache(&head2_headers) == Some("HIT")
+            || !stored.is_empty()
+            || range_status != StatusCode::PARTIAL_CONTENT
+            || range_body.as_ref() != &BODY_A[..4]
+            || x_cache(&headers) == Some("HIT")
+            || x_cache(&head_headers) == Some("HIT")
+            || x_cache(&range_headers) == Some("HIT")
+        {
+            failures.push(line);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "a reserved resource in any access point, Multi-Region Access Point or Object Lambda \
+         host form must reach the origin on every GET, HEAD (a repeat HEAD included) and range \
+         GET and store nothing: \
+         {:#?}",
+        failures
+    );
+}
+
+/// A general purpose bucket whose name holds `.s3-accesspoint.` or ends in `.s3` or
+/// `.s3.dualstack`, read through a virtual-hosted hostname, is a different resource at Amazon
+/// S3 from the access point or bucket that hostname's labels also spell, under the same origin
+/// identity. Neither is served the other's cached copy: once one is filled, and its HEAD
+/// answer stored, the other's GET, range GET and HEAD return that host's own bytes and ETag,
+/// in both orders, and its GET reaches S3 through its own host.
+///
+/// Red side (3.1.0's `src/cache.rs` extractors): the second host's GET, range GET and HEAD
+/// are answered with the first host's bytes and ETag, and S3 is asked nothing through it.
+/// Vacuity traps: for a fixture that never reaches the guard, both hosts are asserted
+/// cacheable under one identity, so the origin marker cannot keep them apart, and the first
+/// host's fill is asserted listed. For an adjacent value, the test asserts the bytes and ETag
+/// each client receives and the requests S3 was sent through each host, not `x-cache` or a
+/// counter.
+#[tokio::test]
+async fn a_bucket_named_like_an_access_point_is_never_served_its_copy() {
+    let _serialised = COUNTER_LOCK.lock().await;
+    const RANGE: &str = "bytes=0-3";
+    const AP: &str = "foo-123456789012.s3-accesspoint.us-west-2.amazonaws.com";
+    const LOGS: &str = "logs.s3.us-west-2.amazonaws.com";
+    let pairs = [
+        (
+            "foo-123456789012.s3-accesspoint.s3.us-west-2.amazonaws.com",
+            AP,
+        ),
+        (
+            "foo-123456789012.s3-accesspoint.s3.dualstack.us-west-2.amazonaws.com",
+            AP,
+        ),
+        (
+            "foo-123456789012.s3-accesspoint.us-west-2.s3.amazonaws.com",
+            AP,
+        ),
+        (
+            "foo-123456789012.s3-accesspoint.x.s3.us-west-2.amazonaws.com",
+            AP,
+        ),
+        ("logs.s3.s3.amazonaws.com", LOGS),
+        ("logs.s3.dualstack.s3.amazonaws.com", LOGS),
+    ];
+    let object = format!("/{}", OBJECT_KEY);
+    let mut failures: Vec<String> = Vec::new();
+    for (one, other) in pairs {
+        for (first, second) in [(one, other), (other, one)] {
+            for host in [first, second] {
+                assert_eq!(
+                    origin_identity(host).as_deref(),
+                    Some("amazonaws.com"),
+                    "fixture: `{}` must be a cacheable S3 host under the partition identity",
+                    host
+                );
+            }
+            let tmp = TempDir::new().unwrap();
+            let config = test_config(tmp.path().to_path_buf());
+            let (cache_manager, range_handler) = make_cache_infra(&config).await;
+            let (first_host, second_host) = (first.to_string(), second.to_string());
+            let stub = Arc::new(StubS3Client::new().with_responder(move |ctx| {
+                let (body, etag): (&[u8], &str) = if ctx.host == first_host {
+                    (BODY_A, "\"etag-first-host\"")
+                } else if ctx.host == second_host {
+                    (BODY_B, "\"etag-second-host\"")
+                } else {
+                    return None;
+                };
+                let range = ctx
+                    .headers
+                    .get("range")
+                    .or_else(|| ctx.headers.get("Range"));
+                let response = match range.map(String::as_str) {
+                    None => StubResponse::with_status(StatusCode::OK)
+                        .with_header("content-length", body.len().to_string())
+                        .with_body(Bytes::copy_from_slice(body)),
+                    Some(RANGE) => StubResponse::with_status(StatusCode::PARTIAL_CONTENT)
+                        .with_header("content-length", "4")
+                        .with_header("content-range", format!("bytes 0-3/{}", body.len()))
+                        .with_body(Bytes::copy_from_slice(&body[..4])),
+                    Some(_) => return None,
+                };
+                Some(
+                    response
+                        .with_header("etag", etag)
+                        .with_header("last-modified", "Wed, 01 Jan 2025 00:00:00 GMT")
+                        .with_header("content-type", "application/octet-stream"),
+                )
+            }));
+            let server = spawn_proxy_server(
+                Arc::clone(&config),
+                Arc::clone(&cache_manager),
+                range_handler,
+                Arc::clone(&stub) as Arc<dyn S3ClientApi + Send + Sync>,
+            )
+            .await;
+            let first_key = CacheManager::generate_cache_key(&object, Some(first));
+            let (status, _h, body) = proxy_get(server.addr, first, &object, AUTH_A).await;
+            assert_eq!(status, StatusCode::OK, "fill GET through `{}`", first);
+            assert_eq!(body.as_ref(), BODY_A, "fill GET through `{}`", first);
+            assert!(
+                fill_listed_within(&cache_manager, &first_key, Duration::from_secs(3)).await,
+                "fixture: the GET through `{}` must fill `{}`",
+                first,
+                first_key
+            );
+            let (status, _h, _b) = proxy_request(server.addr, "HEAD", first, &object, AUTH_A).await;
+            assert_eq!(status, StatusCode::OK, "HEAD through `{}`", first);
+            let head_stored =
+                head_listed_within(&cache_manager, &first_key, Duration::from_secs(2)).await;
+            let (get_status, get_headers, get_body) =
+                proxy_get(server.addr, second, &object, AUTH_A).await;
+            let (range_status, range_headers, range_body) = proxy_request_with_headers(
+                server.addr,
+                second,
+                &object,
+                AUTH_A,
+                &[("range", RANGE)],
+            )
+            .await;
+            let (head_status, head_headers, _b) =
+                proxy_request(server.addr, "HEAD", second, &object, AUTH_A).await;
+            let etag = |h: &HeaderMap| {
+                h.get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let asked = |host: &str| {
+                stub.captured()
+                    .iter()
+                    .filter(|r| r.host == host)
+                    .map(|r| {
+                        format!(
+                            "{}{}",
+                            r.method,
+                            if r.headers.contains_key("range") || r.headers.contains_key("Range") {
+                                "+range"
+                            } else {
+                                ""
+                            }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let second_asked = asked(second);
+            let line = format!(
+                "`{}` filled (HEAD stored {}), then `{}`: GET {} body {:?} etag {} x-cache {:?}; \
+                 range {} body {:?} etag {} x-cache {:?}; HEAD {} etag {} x-cache {:?}; S3 asked \
+                 through the first host {:?}, through the second {:?}",
+                first,
+                head_stored,
+                second,
+                get_status,
+                String::from_utf8_lossy(&get_body),
+                etag(&get_headers),
+                x_cache(&get_headers),
+                range_status,
+                String::from_utf8_lossy(&range_body),
+                etag(&range_headers),
+                x_cache(&range_headers),
+                head_status,
+                etag(&head_headers),
+                x_cache(&head_headers),
+                asked(first),
+                second_asked
+            );
+            eprintln!("CASE {}", line);
+            if get_status != StatusCode::OK
+                || get_body.as_ref() != BODY_B
+                || etag(&get_headers) != "\"etag-second-host\""
+                || range_status != StatusCode::PARTIAL_CONTENT
+                || range_body.as_ref() != &BODY_B[..4]
+                || etag(&range_headers) != "\"etag-second-host\""
+                || head_status != StatusCode::OK
+                || etag(&head_headers) != "\"etag-second-host\""
+                || !second_asked.iter().any(|r| r == "GET")
+            {
+                failures.push(line);
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "a bucket whose virtual-hosted hostname also spells an access point or another bucket \
+         must be served its own object, never the other resource's cached copy: {:#?}",
+        failures
+    );
+}
+/// A fresh proxy whose stub answers `AUTH_A` and every unsigned request with `BODY_A`.
+async fn s3_compatible_proxy() -> CountingProxy {
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(tmp.path().to_path_buf());
+    let (cache_manager, range_handler) = make_cache_infra(&config).await;
+    let stub = Arc::new(
+        StubS3Client::new()
+            .with_response_for_authorization(AUTH_A, ok_body(BODY_A))
+            .with_default(ok_body(BODY_A)),
+    );
+    let server = spawn_proxy_server(
+        Arc::clone(&config),
+        Arc::clone(&cache_manager),
+        range_handler,
+        Arc::clone(&stub) as Arc<dyn S3ClientApi + Send + Sync>,
+    )
+    .await;
+    CountingProxy {
+        tmp,
+        server,
+        stub,
+        cache_manager,
+    }
+}
+
+/// On an S3-compatible origin, `<host>.` and `<host>` are one origin and one cache key. A DELETE
+/// through either spelling removes the copy cached through the other, the write-side origin
+/// verdict that every write arm (PUT, CopyObject, CompleteMultipartUpload, DeleteObjects and
+/// DELETE) settles its keys under matches for either spelling, a first request
+/// through the dotted host records the origin without the dot, and a marker an earlier release
+/// recorded with the dot still matches. Before the fix the dotted host had its own identity, so
+/// its write met an origin mismatch and invalidated nothing, leaving the replaced object served
+/// until `get_ttl`, and its first request bound the bucket to the dotted spelling.
+///
+/// Vacuity traps: each write case first asserts the read host holds a cached entry served as a
+/// HIT and the write reached the origin successfully, so there is an entry to settle and an
+/// invalidation to run; what the volume holds and what the next GET receives are asserted, never
+/// a counter. The claim cases assert the marker's recorded origin and the second GET's `x-cache`
+/// and origin count.
+#[tokio::test]
+async fn a_trailing_dot_s3_compatible_host_is_one_origin_and_one_key() {
+    let _serialised = COUNTER_LOCK.lock().await;
+    let dotted = format!("{}.", ORIGIN_A);
+    assert_eq!(
+        CacheManager::generate_cache_key(&object_path(), Some(&dotted)),
+        CacheManager::generate_cache_key(&object_path(), Some(ORIGIN_A)),
+        "fixture: both spellings key the same entry"
+    );
+    let mut failures: Vec<String> = Vec::new();
+    // An unsigned PUT is forwarded over the network in this fixture, not to the stub, so the
+    // DELETE is the write sent end to end; the verdict block below covers the other arms.
+    for (read_host, write_host, method) in [
+        (ORIGIN_A, dotted.as_str(), "DELETE"),
+        (dotted.as_str(), ORIGIN_A, "DELETE"),
+    ] {
+        let p = s3_compatible_proxy().await;
+        let (_s, _h, body) = proxy_get(p.server.addr, read_host, &object_path(), AUTH_A).await;
+        assert_eq!(body.as_ref(), BODY_A);
+        common::wait_for_fill(&p.cache_manager, &expected_cache_key()).await;
+        let (_s, headers, _b) = proxy_get(p.server.addr, read_host, &object_path(), AUTH_A).await;
+        assert_eq!(
+            x_cache(&headers),
+            Some("HIT"),
+            "fixture: `{}` holds a cached entry",
+            read_host
+        );
+        assert!(
+            !cache_files(p.tmp.path()).is_empty(),
+            "fixture: cached files exist"
+        );
+        let (status, _h, _b) =
+            unsigned_request(p.server.addr, method, write_host, &object_path()).await;
+        assert!(
+            status.is_success(),
+            "fixture: the {} through `{}` must reach the origin successfully, got {}",
+            method,
+            write_host,
+            status
+        );
+        let left = cache_files(p.tmp.path());
+        let (_s, headers, body) = proxy_get(p.server.addr, read_host, &object_path(), AUTH_A).await;
+        let served_superseded = x_cache(&headers) == Some("HIT") && body.as_ref() == BODY_A;
+        let line = format!(
+            "{} through `{}` after a fill through `{}`: files left {:?}, next GET x-cache {:?} \
+             body {} bytes",
+            method,
+            write_host,
+            read_host,
+            left,
+            x_cache(&headers),
+            body.len()
+        );
+        eprintln!("CASE {}", line);
+        if served_superseded || !left.is_empty() {
+            failures.push(line);
+        }
+    }
+    // The verdict a write through either spelling settles its keys under, once the other has
+    // cached the bucket: a mismatch skips the invalidation on every write arm.
+    for (read_host, write_host) in [(ORIGIN_A, dotted.as_str()), (dotted.as_str(), ORIGIN_A)] {
+        let p = s3_compatible_proxy().await;
+        let (_s, _h, body) = proxy_get(p.server.addr, read_host, &object_path(), AUTH_A).await;
+        assert_eq!(body.as_ref(), BODY_A);
+        common::wait_for_fill(&p.cache_manager, &expected_cache_key()).await;
+        let verdict = p
+            .cache_manager
+            .origin_verdict(&expected_cache_key(), write_host)
+            .await;
+        let line = format!(
+            "write verdict through `{}` after a fill through `{}`: {:?}",
+            write_host, read_host, verdict
+        );
+        eprintln!("CASE {}", line);
+        if verdict != s3_proxy::origin_identity::OriginVerdict::Matches {
+            failures.push(line);
+        }
+    }
+    // A first request through the dotted host records the origin without the dot, and the host
+    // without the dot is then served the entry it filled.
+    {
+        let p = s3_compatible_proxy().await;
+        let (_s, _h, body) = proxy_get(p.server.addr, &dotted, &object_path(), AUTH_A).await;
+        assert_eq!(body.as_ref(), BODY_A);
+        let filled = fill_listed_within(
+            &p.cache_manager,
+            &expected_cache_key(),
+            Duration::from_secs(3),
+        )
+        .await;
+        let marker = std::fs::read_to_string(marker_file(p.tmp.path())).unwrap_or_default();
+        let (_s, headers, body) = proxy_get(p.server.addr, ORIGIN_A, &object_path(), AUTH_A).await;
+        assert_eq!(body.as_ref(), BODY_A);
+        let origin_requests = p.stub.captured().len();
+        let line = format!(
+            "first GET through `{}`, then `{}`: fill listed {}, marker {:?}, second GET x-cache \
+             {:?}, origin requests {} of 1",
+            dotted,
+            ORIGIN_A,
+            filled,
+            marker,
+            x_cache(&headers),
+            origin_requests
+        );
+        eprintln!("CASE {}", line);
+        if !marker.contains(&format!("\"origin\":\"{}\"", ORIGIN_A))
+            || x_cache(&headers) != Some("HIT")
+            || origin_requests != 1
+        {
+            failures.push(line);
+        }
+    }
+    // A marker recorded through the dotted host by an earlier release matches the host without
+    // the dot, so an upgrade does not leave the bucket uncached.
+    {
+        let p = s3_compatible_proxy().await;
+        let marker = marker_file(p.tmp.path());
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(
+            &marker,
+            format!("{{\"schema\":1,\"origin\":\"{}\"}}", dotted),
+        )
+        .unwrap();
+        let (_s, _h, body) = proxy_get(p.server.addr, ORIGIN_A, &object_path(), AUTH_A).await;
+        assert_eq!(body.as_ref(), BODY_A);
+        let filled = fill_listed_within(
+            &p.cache_manager,
+            &expected_cache_key(),
+            Duration::from_secs(3),
+        )
+        .await;
+        let (_s, headers, body) = proxy_get(p.server.addr, ORIGIN_A, &object_path(), AUTH_A).await;
+        assert_eq!(body.as_ref(), BODY_A);
+        let origin_requests = p.stub.captured().len();
+        let line = format!(
+            "two GETs through `{}` under a marker recording `{}`: fill listed {}, second GET \
+             x-cache {:?}, origin requests {} of 1",
+            ORIGIN_A,
+            dotted,
+            filled,
+            x_cache(&headers),
+            origin_requests
+        );
+        eprintln!("CASE {}", line);
+        if !filled || x_cache(&headers) != Some("HIT") || origin_requests != 1 {
+            failures.push(line);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "`{}` and `{}` must be one origin and one cache key: {:#?}",
+        ORIGIN_A,
+        dotted,
+        failures
+    );
+}
+
+/// Same-named access points in two Regions of one account are two resources, and both hosts key
+/// under `<name>-<account id>-s3alias` with one origin identity. Neither is served the other's
+/// cached copy: once one is filled, and its HEAD answer stored, the other's GET, range GET and
+/// HEAD return that host's own bytes and ETag, in both orders, and reach S3 through its own host.
+/// The dualstack and plain hosts of one Region still share one entry. A host that names the
+/// namespace without being that access point's host (a path-style bucket, an alias bucket
+/// host, or an access point label that is not `<name>-<account id>`, such as `<x>-s3alias`) is
+/// never served the cached copy either.
+///
+/// Red side (the `src/` before this fix): every "own" case's second host is answered with the first
+/// host's bytes and ETag, and S3 is asked nothing through it.
+/// Vacuity traps: for a fixture that never reaches the guard, each pair is asserted to share one
+/// cache key (except the `-s3alias` label, whose key differs once the label is refused) and the
+/// first host to be cacheable under the partition identity, so the origin marker cannot keep
+/// them apart, and the first host's fill is asserted listed. For an adjacent value, the test
+/// asserts the bytes and ETag each client receives and the requests S3 was sent through each
+/// host, not `x-cache` or a counter.
+#[tokio::test]
+async fn an_access_point_is_never_served_another_regions_or_hosts_copy() {
+    let _serialised = COUNTER_LOCK.lock().await;
+    const RANGE: &str = "bytes=0-3";
+    const WEST: &str = "foo-123456789012.s3-accesspoint.us-west-2.amazonaws.com";
+    const WEST_DS: &str = "foo-123456789012.s3-accesspoint.dualstack.us-west-2.amazonaws.com";
+    const EU: &str = "foo-123456789012.s3-accesspoint.eu-west-1.amazonaws.com";
+    const EU_DS: &str = "foo-123456789012.s3-accesspoint.dualstack.eu-west-1.amazonaws.com";
+    let object = format!("/{}", OBJECT_KEY);
+    let ns_object = format!("/foo-123456789012-s3alias/{}", OBJECT_KEY);
+    // (first host, its path, second host, its path, S3 resolves both to one resource,
+    // both directions, the pair shares one cache key)
+    let cases: Vec<(&str, String, &str, String, bool, bool, bool)> = vec![
+        (WEST, object.clone(), EU, object.clone(), false, true, true),
+        (
+            WEST_DS,
+            object.clone(),
+            EU_DS,
+            object.clone(),
+            false,
+            true,
+            true,
+        ),
+        (
+            WEST,
+            object.clone(),
+            EU_DS,
+            object.clone(),
+            false,
+            true,
+            true,
+        ),
+        (
+            WEST,
+            object.clone(),
+            WEST_DS,
+            object.clone(),
+            true,
+            true,
+            true,
+        ),
+        (
+            WEST,
+            object.clone(),
+            "s3.us-west-2.amazonaws.com",
+            ns_object.clone(),
+            false,
+            false,
+            true,
+        ),
+        (
+            WEST,
+            object.clone(),
+            "s3-accesspoint.eu-west-1.amazonaws.com",
+            ns_object.clone(),
+            false,
+            false,
+            true,
+        ),
+        (
+            WEST,
+            object.clone(),
+            "foo-123456789012-s3alias.s3.us-west-2.amazonaws.com",
+            object.clone(),
+            false,
+            false,
+            true,
+        ),
+        (
+            "x-s3alias.s3.us-west-2.amazonaws.com",
+            object.clone(),
+            "x-s3alias.s3-accesspoint.us-west-2.amazonaws.com",
+            object.clone(),
+            false,
+            false,
+            false,
+        ),
+    ];
+    let mut failures: Vec<String> = Vec::new();
+    for (one, one_path, other, other_path, same_resource, both_orders, same_key) in cases {
+        let mut orders = vec![(one, one_path.clone(), other, other_path.clone())];
+        if both_orders {
+            orders.push((other, other_path.clone(), one, one_path.clone()));
+        }
+        for (first, first_path, second, second_path) in orders {
+            assert_eq!(
+                origin_identity(first).as_deref(),
+                Some("amazonaws.com"),
+                "fixture: `{}` must be a cacheable S3 host under the partition identity",
+                first
+            );
+            let first_key = CacheManager::generate_cache_key(&first_path, Some(first));
+            if same_key {
+                assert_eq!(
+                    CacheManager::generate_cache_key(&second_path, Some(second)),
+                    first_key,
+                    "fixture: `{}{}` and `{}{}` must share one cache key",
+                    first,
+                    first_path,
+                    second,
+                    second_path
+                );
+            }
+            let tmp = TempDir::new().unwrap();
+            let config = test_config(tmp.path().to_path_buf());
+            let (cache_manager, range_handler) = make_cache_infra(&config).await;
+            let (first_host, second_host) = (first.to_string(), second.to_string());
+            let stub = Arc::new(StubS3Client::new().with_responder(move |ctx| {
+                let (body, etag): (&[u8], &str) = if ctx.host == first_host {
+                    (BODY_A, "\"etag-first-host\"")
+                } else if ctx.host == second_host {
+                    (BODY_B, "\"etag-second-host\"")
+                } else {
+                    return None;
+                };
+                let range = ctx
+                    .headers
+                    .get("range")
+                    .or_else(|| ctx.headers.get("Range"));
+                let response = match range.map(String::as_str) {
+                    None => StubResponse::with_status(StatusCode::OK)
+                        .with_header("content-length", body.len().to_string())
+                        .with_body(Bytes::copy_from_slice(body)),
+                    Some(RANGE) => StubResponse::with_status(StatusCode::PARTIAL_CONTENT)
+                        .with_header("content-length", "4")
+                        .with_header("content-range", format!("bytes 0-3/{}", body.len()))
+                        .with_body(Bytes::copy_from_slice(&body[..4])),
+                    Some(_) => return None,
+                };
+                Some(
+                    response
+                        .with_header("etag", etag)
+                        .with_header("last-modified", "Wed, 01 Jan 2025 00:00:00 GMT")
+                        .with_header("content-type", "application/octet-stream"),
+                )
+            }));
+            let server = spawn_proxy_server(
+                Arc::clone(&config),
+                Arc::clone(&cache_manager),
+                range_handler,
+                Arc::clone(&stub) as Arc<dyn S3ClientApi + Send + Sync>,
+            )
+            .await;
+            let (status, _h, body) = proxy_get(server.addr, first, &first_path, AUTH_A).await;
+            assert_eq!(status, StatusCode::OK, "fill GET through `{}`", first);
+            assert_eq!(body.as_ref(), BODY_A, "fill GET through `{}`", first);
+            assert!(
+                fill_listed_within(&cache_manager, &first_key, Duration::from_secs(3)).await,
+                "fixture: the GET through `{}` must fill `{}`",
+                first,
+                first_key
+            );
+            let (status, _h, _b) =
+                proxy_request(server.addr, "HEAD", first, &first_path, AUTH_A).await;
+            assert_eq!(status, StatusCode::OK, "HEAD through `{}`", first);
+            let head_stored =
+                head_listed_within(&cache_manager, &first_key, Duration::from_secs(2)).await;
+            let (get_status, get_headers, get_body) =
+                proxy_get(server.addr, second, &second_path, AUTH_A).await;
+            let (range_status, range_headers, range_body) = proxy_request_with_headers(
+                server.addr,
+                second,
+                &second_path,
+                AUTH_A,
+                &[("range", RANGE)],
+            )
+            .await;
+            let (head_status, head_headers, _b) =
+                proxy_request(server.addr, "HEAD", second, &second_path, AUTH_A).await;
+            let etag = |h: &HeaderMap| {
+                h.get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let asked = |host: &str| {
+                stub.captured()
+                    .iter()
+                    .filter(|r| r.host == host)
+                    .map(|r| {
+                        format!(
+                            "{}{}",
+                            r.method,
+                            if r.headers.contains_key("range") || r.headers.contains_key("Range") {
+                                "+range"
+                            } else {
+                                ""
+                            }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let second_asked = asked(second);
+            let line = format!(
+                "`{}{}` filled (HEAD stored {}), then `{}{}` (one resource: {}): GET {} body {:?} \
+                 etag {} x-cache {:?}; range {} body {:?} etag {} x-cache {:?}; HEAD {} etag {} \
+                 x-cache {:?}; S3 asked through the first host {:?}, through the second {:?}",
+                first,
+                first_path,
+                head_stored,
+                second,
+                second_path,
+                same_resource,
+                get_status,
+                String::from_utf8_lossy(&get_body),
+                etag(&get_headers),
+                x_cache(&get_headers),
+                range_status,
+                String::from_utf8_lossy(&range_body),
+                etag(&range_headers),
+                x_cache(&range_headers),
+                head_status,
+                etag(&head_headers),
+                x_cache(&head_headers),
+                asked(first),
+                second_asked
+            );
+            eprintln!("CASE {}", line);
+            let (want_body, want_etag): (&[u8], &str) = if same_resource {
+                (BODY_A, "\"etag-first-host\"")
+            } else {
+                (BODY_B, "\"etag-second-host\"")
+            };
+            let reached_s3 = second_asked.iter().any(|r| r == "GET");
+            if get_status != StatusCode::OK
+                || get_body.as_ref() != want_body
+                || etag(&get_headers) != want_etag
+                || range_status != StatusCode::PARTIAL_CONTENT
+                || range_body.as_ref() != &want_body[..4]
+                || etag(&range_headers) != want_etag
+                || head_status != StatusCode::OK
+                || etag(&head_headers) != want_etag
+                || reached_s3 == same_resource
+            {
+                failures.push(line);
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "an access point must be served its own object, never the copy cached through another \
+         Region's access point of the same name or through a host that does not name it, and \
+         its dualstack and plain hosts must share one entry: {:#?}",
+        failures
+    );
+}
+
+/// A write through a same-named access point in another Region still invalidates the key the
+/// two share, so a proxy that does not read the region marker never keeps serving the replaced
+/// copy from it. Here, after a fill through the `us-west-2` host, a DELETE through the
+/// `eu-west-1` host that S3 acknowledges leaves the `us-west-2` host's next GET a miss that S3
+/// answers.
+///
+/// Red side: with `OriginVerdict::invalidates_writes` false for `RegionMismatch` the second GET
+/// is served from the cache and S3 is asked one GET through the first host.
+/// Vacuity traps: the fill is asserted listed before the DELETE, so the DELETE has an entry to
+/// remove; and the test reads the GETs S3 was sent through the first host, not a counter.
+#[tokio::test]
+async fn a_delete_through_another_regions_access_point_invalidates_the_shared_key() {
+    let _serialised = COUNTER_LOCK.lock().await;
+    const WEST: &str = "foo-123456789012.s3-accesspoint.us-west-2.amazonaws.com";
+    const EU: &str = "foo-123456789012.s3-accesspoint.eu-west-1.amazonaws.com";
+    let object = format!("/{}", OBJECT_KEY);
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(tmp.path().to_path_buf());
+    let (cache_manager, range_handler) = make_cache_infra(&config).await;
+    let stub = Arc::new(StubS3Client::new().with_responder(|ctx| {
+        if ctx.method == "DELETE" {
+            return Some(StubResponse::with_status(StatusCode::NO_CONTENT));
+        }
+        Some(
+            StubResponse::with_status(StatusCode::OK)
+                .with_header("content-length", BODY_A.len().to_string())
+                .with_header("etag", "\"etag-a\"")
+                .with_header("last-modified", "Wed, 01 Jan 2025 00:00:00 GMT")
+                .with_body(Bytes::copy_from_slice(BODY_A)),
+        )
+    }));
+    let server = spawn_proxy_server(
+        Arc::clone(&config),
+        Arc::clone(&cache_manager),
+        range_handler,
+        Arc::clone(&stub) as Arc<dyn S3ClientApi + Send + Sync>,
+    )
+    .await;
+    let key = CacheManager::generate_cache_key(&object, Some(WEST));
+    assert_eq!(
+        CacheManager::generate_cache_key(&object, Some(EU)),
+        key,
+        "fixture: the two Regions' hosts share one cache key"
+    );
+    let (status, _h, _b) = proxy_get(server.addr, WEST, &object, AUTH_A).await;
+    assert_eq!(status, StatusCode::OK, "fill GET");
+    assert!(
+        fill_listed_within(&cache_manager, &key, Duration::from_secs(3)).await,
+        "fixture: the GET through `{}` must fill `{}`",
+        WEST,
+        key
+    );
+    let (status, _h, _b) = unsigned_request(server.addr, "DELETE", EU, &object).await;
+    assert!(
+        status.is_success(),
+        "fixture: the DELETE through `{}` must reach S3 successfully, got {}",
+        EU,
+        status
+    );
+    let (status, _h, body) = proxy_get(server.addr, WEST, &object, AUTH_A).await;
+    assert_eq!(status, StatusCode::OK, "second GET");
+    assert_eq!(body.as_ref(), BODY_A, "second GET body");
+    let west_gets = stub
+        .captured()
+        .iter()
+        .filter(|r| r.host == WEST && r.method == "GET")
+        .count();
+    assert_eq!(
+        west_gets, 2,
+        "the DELETE through `{}` must invalidate the key it shares with `{}`, so the second GET \
+         reaches S3",
+        EU, WEST
+    );
+}
+
+/// A region claim that cannot be written fails closed. Proxy A's first request through the
+/// `us-west-2` host cannot stage `_region.json` (a directory sits at its temp name), so A
+/// forwards it uncached and binds the namespace to no Region. Proxy B, sharing the volume, then
+/// claims `eu-west-1`. B's GET through the `eu-west-1` host gets that host's own bytes, and A's
+/// next GET through the `us-west-2` host reaches S3 again.
+///
+/// Red side (the `src/` before the fix, where a failed region claim bound the namespace to
+/// A's Region in A's memory only): A fills the shared key from `us-west-2`, B serves that copy to
+/// the `eu-west-1` client, and A answers its second GET from the cache.
+/// Vacuity traps: for a fixture that never reaches the failure path, the test asserts that the
+/// two hosts share one cache key, that no `_region.json` exists after A's GET, and that B's claim
+/// then records `eu-west-1`. For an adjacent value, it asserts the bytes and ETag each client
+/// receives and the GETs S3 was sent through each host, not `x-cache` or a counter.
+#[tokio::test]
+async fn a_region_claim_that_cannot_be_written_forwards_uncached_and_binds_nothing() {
+    let _serialised = COUNTER_LOCK.lock().await;
+    const WEST: &str = "foo-123456789012.s3-accesspoint.us-west-2.amazonaws.com";
+    const EU: &str = "foo-123456789012.s3-accesspoint.eu-west-1.amazonaws.com";
+    const NAMESPACE: &str = "foo-123456789012-s3alias";
+    let object = format!("/{}", OBJECT_KEY);
+    let key = CacheManager::generate_cache_key(&object, Some(WEST));
+    assert_eq!(
+        CacheManager::generate_cache_key(&object, Some(EU)),
+        key,
+        "fixture: the two Regions' hosts share one cache key"
+    );
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(tmp.path().to_path_buf());
+    let (cache_a, range_a) = make_cache_infra(&config).await;
+    let (cache_b, range_b) = make_cache_infra(&config).await;
+    let stub = Arc::new(StubS3Client::new().with_responder(|ctx| {
+        let (body, etag): (&[u8], &str) = if ctx.host == WEST {
+            (BODY_A, "\"etag-us-west-2\"")
+        } else if ctx.host == EU {
+            (BODY_B, "\"etag-eu-west-1\"")
+        } else {
+            return None;
+        };
+        Some(
+            StubResponse::with_status(StatusCode::OK)
+                .with_header("content-length", body.len().to_string())
+                .with_header("etag", etag)
+                .with_header("last-modified", "Wed, 01 Jan 2025 00:00:00 GMT")
+                .with_header("content-type", "application/octet-stream")
+                .with_body(Bytes::copy_from_slice(body)),
+        )
+    }));
+    let server_a = spawn_proxy_server(
+        Arc::clone(&config),
+        Arc::clone(&cache_a),
+        range_a,
+        Arc::clone(&stub) as Arc<dyn S3ClientApi + Send + Sync>,
+    )
+    .await;
+    let server_b = spawn_proxy_server(
+        Arc::clone(&config),
+        Arc::clone(&cache_b),
+        range_b,
+        Arc::clone(&stub) as Arc<dyn S3ClientApi + Send + Sync>,
+    )
+    .await;
+    // The claim stages `_region.json.tmp.<hostname>.<pid>`; a directory there fails the stage.
+    let namespace_dir = tmp.path().join("metadata").join(NAMESPACE);
+    let blocker = namespace_dir.join(format!(
+        "_region.json.tmp.{}.{}",
+        gethostname::gethostname().to_string_lossy(),
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&blocker).unwrap();
+    let (status, _h, body) = proxy_get(server_a.addr, WEST, &object, AUTH_A).await;
+    assert_eq!(status, StatusCode::OK, "A's first GET through `{}`", WEST);
+    assert_eq!(body.as_ref(), BODY_A, "A's first GET through `{}`", WEST);
+    assert!(
+        !namespace_dir.join("_region.json").exists(),
+        "fixture: A's region claim must fail, leaving no `_region.json`"
+    );
+    let a_filled = fill_listed_within(&cache_a, &key, Duration::from_secs(3)).await;
+    std::fs::remove_dir(&blocker).unwrap();
+    let (eu_status, eu_headers, eu_body) = proxy_get(server_b.addr, EU, &object, AUTH_A).await;
+    let recorded = std::fs::read_to_string(namespace_dir.join("_region.json")).unwrap_or_default();
+    assert!(
+        recorded.contains("eu-west-1"),
+        "fixture: B's claim must record `eu-west-1`, recorded {:?}",
+        recorded
+    );
+    let (west_status, west_headers, west_body) =
+        proxy_get(server_a.addr, WEST, &object, AUTH_A).await;
+    let etag = |h: &HeaderMap| {
+        h.get("etag")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    let gets = |host: &str| {
+        stub.captured()
+            .iter()
+            .filter(|r| r.host == host && r.method == "GET")
+            .count()
+    };
+    let line = format!(
+        "A's first GET through `{}` filled the shared key: {}; B through `{}`: {} body {:?} etag \
+         {} x-cache {:?}; A again through `{}`: {} body {:?} etag {} x-cache {:?}; S3 GETs \
+         through `{}` {}, through `{}` {}",
+        WEST,
+        a_filled,
+        EU,
+        eu_status,
+        String::from_utf8_lossy(&eu_body),
+        etag(&eu_headers),
+        x_cache(&eu_headers),
+        WEST,
+        west_status,
+        String::from_utf8_lossy(&west_body),
+        etag(&west_headers),
+        x_cache(&west_headers),
+        WEST,
+        gets(WEST),
+        EU,
+        gets(EU)
+    );
+    eprintln!("CASE {}", line);
+    assert!(
+        eu_status == StatusCode::OK
+            && eu_body.as_ref() == BODY_B
+            && etag(&eu_headers) == "\"etag-eu-west-1\""
+            && west_status == StatusCode::OK
+            && west_body.as_ref() == BODY_A
+            && etag(&west_headers) == "\"etag-us-west-2\""
+            && gets(EU) == 1
+            && gets(WEST) == 2,
+        "a region claim that cannot be written must bind the namespace to no Region, so each \
+         Region's client gets its own access point's object from S3: {}",
+        line
     );
 }

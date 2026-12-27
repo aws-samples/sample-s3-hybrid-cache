@@ -1,7 +1,7 @@
 //! A streamed GET fill whose publish removes an unparseable `.meta` counts one heal on
-//! `cache.metadata_heal_overwrite_total`, whether the refill publishes on the same request or
-//! declines because the final path holds a range file under 600 s old. A GET of a key whose
-//! `.meta` parses counts nothing.
+//! `cache.metadata_heal_overwrite_total`, and its refill publishes on the same request, whether
+//! the range file at its final path is past the 600 s publish window or under it. A GET of a key
+//! whose `.meta` parses counts nothing.
 //!
 //! The counter is process-global and the assertions are exact deltas, so this file is its own
 //! test target and holds one test.
@@ -94,12 +94,13 @@ async fn a_get_fill_that_removes_an_unparseable_meta_counts_one_heal() {
     let (published_status, published_body) = rig.get(published_path, &[]).await;
     let published = heals_after(&rig, before, || refilled(&published_meta)).await;
 
-    // The range file is under 600 s old: the publish removes the `.meta` and declines.
-    let declined_path = "/bucket/heal-declined";
-    let (declined_bytes, declined_meta) = corrupt(&rig, declined_path, Duration::ZERO).await;
+    // The range file is under 600 s old: the removal stamps the key's write-order marker, so
+    // that file predates it and the refill publishes over it too.
+    let young_path = "/bucket/heal-young";
+    let (young_bytes, young_meta) = corrupt(&rig, young_path, Duration::ZERO).await;
     let before = heals(&rig).await;
-    let (declined_status, declined_body) = rig.get(declined_path, &[]).await;
-    let declined = heals_after(&rig, before, || !declined_meta.exists()).await;
+    let (young_status, young_body) = rig.get(young_path, &[]).await;
+    let young = heals_after(&rig, before, || refilled(&young_meta)).await;
 
     assert_eq!(
         (
@@ -110,10 +111,10 @@ async fn a_get_fill_that_removes_an_unparseable_meta_counts_one_heal() {
             published_body == published_bytes,
             refilled(&published_meta),
             published,
-            declined_status,
-            declined_body == declined_bytes,
-            declined_meta.exists(),
-            declined,
+            young_status,
+            young_body == young_bytes,
+            refilled(&young_meta),
+            young,
         ),
         (
             StatusCode::OK,
@@ -125,10 +126,10 @@ async fn a_get_fill_that_removes_an_unparseable_meta_counts_one_heal() {
             1,
             StatusCode::OK,
             true,
-            false,
+            true,
             1
         ),
         "(control hit: status, bytes, heals; old range file: status, bytes, refill published, \
-         heals; young range file: status, bytes, .meta still present, heals)"
+         heals; young range file: status, bytes, refill published, heals)"
     );
 }

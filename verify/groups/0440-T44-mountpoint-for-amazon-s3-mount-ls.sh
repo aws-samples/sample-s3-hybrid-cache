@@ -177,7 +177,7 @@ else
         T44_CV="$(dv_cache_volume_why)"
         T44_POLLS=20; [[ -n "$T44_CV" ]] && T44_POLLS=0
         for _ in $(seq 1 "$T44_POLLS"); do
-            T44_META=$(find_cache_meta "t44-read.bin")
+            T44_META=$(dv_meta_seen "t44-read.bin")
             [[ -n "$T44_META" ]] && break
             sleep 1
         done

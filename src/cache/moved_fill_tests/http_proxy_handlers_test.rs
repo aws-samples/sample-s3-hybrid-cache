@@ -6,11 +6,8 @@
 /// - UploadPart (PUT with ?uploadId&partNumber)
 /// - CompleteMultipartUpload (POST with ?uploadId)
 /// - Conflict invalidation
-#[path = "common/common.rs"]
-mod common;
-
-use s3_proxy::cache::CacheManager;
-use s3_proxy::config::SharedStorageConfig;
+use crate::cache::CacheManager;
+use crate::config::SharedStorageConfig;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -25,7 +22,7 @@ async fn test_regular_put_with_conflict_invalidation() {
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         cache_dir.clone(),
         1024 * 1024 * 1024, // 1GB max cache size
-        s3_proxy::cache::CacheEvictionAlgorithm::TinyLFU,
+        crate::cache::CacheEvictionAlgorithm::TinyLFU,
         1024,                                // 1KB compression threshold
         true,                                // compression enabled
         std::time::Duration::from_secs(300), // GET TTL
@@ -36,7 +33,7 @@ async fn test_regular_put_with_conflict_invalidation() {
         10.0,                                  // 10% write cache
         false,                                 // write_cache_enabled
         std::time::Duration::from_secs(86400), // 1 day incomplete_upload_ttl
-        s3_proxy::config::MetadataCacheConfig::default(),
+        crate::config::MetadataCacheConfig::default(),
         95,                                 // eviction_trigger_percent
         80,                                 // eviction_target_percent
         true,                               // read_cache_enabled
@@ -53,7 +50,7 @@ async fn test_regular_put_with_conflict_invalidation() {
     println!("Test 1: Store initial PUT request");
     let body_data = b"Initial PUT data";
     let headers = std::collections::HashMap::new();
-    let metadata = s3_proxy::cache_types::CacheMetadata {
+    let metadata = crate::cache_types::CacheMetadata {
         etag: "etag1".to_string(),
         last_modified: "2024-01-01T00:00:00Z".to_string(),
         content_length: body_data.len() as u64,
@@ -63,7 +60,7 @@ async fn test_regular_put_with_conflict_invalidation() {
         last_accessed: std::time::SystemTime::now(),
     };
 
-    common::put_through_write_cache(
+    super::support::put_through_write_cache(
         &cache_manager,
         &cache_key,
         body_data,
@@ -84,7 +81,7 @@ async fn test_regular_put_with_conflict_invalidation() {
 
     println!("\nTest 3: Store new PUT request");
     let new_body_data = b"New PUT data";
-    let new_metadata = s3_proxy::cache_types::CacheMetadata {
+    let new_metadata = crate::cache_types::CacheMetadata {
         etag: "etag2".to_string(),
         last_modified: "2024-01-02T00:00:00Z".to_string(),
         content_length: new_body_data.len() as u64,
@@ -94,7 +91,7 @@ async fn test_regular_put_with_conflict_invalidation() {
         last_accessed: std::time::SystemTime::now(),
     };
 
-    common::put_through_write_cache(
+    super::support::put_through_write_cache(
         &cache_manager,
         &cache_key,
         new_body_data,

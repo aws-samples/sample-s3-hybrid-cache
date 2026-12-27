@@ -26,14 +26,15 @@ When a `.meta` file is confidently corrupt, rather than caught mid-write, the pr
 
 1. **Oversize**: the file is larger than `max_metadata_file_bytes` (default 4 MiB). It is rejected without reading the body. This check runs on the capped metadata reads; the lookup that serves a GET or HEAD on a RAM metadata-cache miss has no size check.
 2. **Legacy**: the document uses the old layout, with an inline `body` and no `object_metadata`.
-3. **Parse failure**: the file still fails to parse after bounded retries, and its size did not change during the retry window, so it is not being written.
+3. **Parse failure**: the file still fails to parse after bounded retries, and its size did not change during the retry window, so it is not being written. A file whose bytes are not UTF-8 text fails to parse.
 
 A file that meets none of these stays on the "treat as a miss, do not delete" path. That keeps reads tolerant of a document another proxy is writing at that moment on the cache volume (NFS or EFS).
 
 The heal happens on a later fetch:
 
-- **GET**: the normal cache-miss handling fetches the object from S3 and writes a fresh `.meta` at the same sharded path, over the corrupt file. A full-object fill does this during the request. It publishes the range file first. It then holds the key's metadata lock while it reads whatever `.meta` is there, releases the ranges the new copy supersedes, and renames the new document into place. A document that cannot be parsed is not read, and the fresh one replaces it whole. A range fill removes the unparseable file when it publishes its range, logging `[METADATA_HEAL] Unparseable .meta removed by a range fill's publish`, and consolidation rebuilds the document from the fill's journal record. If a range file under 10 minutes old already holds the fill's path, the fill does not publish, and the key misses until a later fill publishes. Until the corrupt file is replaced or removed, every request for the key is served from S3 as a miss.
+- **GET**: the normal cache-miss handling fetches the object from S3, and its fill replaces the corrupt file. A fill of the whole object or of a range removes the unparseable file when it publishes its range, and logs `[METADATA_HEAL] Unparseable .meta removed by a range fill's publish`. Consolidation's next cycle rebuilds the document from the fill's journal record, and later requests for the key are served from the cache. Until the corrupt file is replaced or removed, every request for the key is served from S3 as a miss.
 - **HEAD**: a HEAD response does not write a fresh `.meta`, since it caches only in the HEAD cache, and it does not remove the corrupt file either. The file stays until a GET's fill replaces it.
+- **PUT or DELETE**: a write through the proxy removes the corrupt file. The range files it listed are not deleted with it, since nothing can read which they are; the orphan reclamation rotation deletes them later (see [Orphaned files](#6-orphaned-files)).
 
 The overwrite is always backed by a real S3 fetch: the proxy never builds metadata from internal state alone.
 
@@ -60,7 +61,7 @@ The proxy handles three kinds of range-file damage as a miss:
 - a file whose size or modification time differs from what was recorded when the range was cached;
 - a file that cannot be checked when it is opened.
 
-The read is answered from S3, and the proxy removes the range so the next read caches it again. A read already streaming from the cache cannot switch to S3 once its response has started. It ends early with a connection error, and the bytes it sent before the check failed can be wrong. The check comes after a range file's last block, so a streamed response that ends before the end of its cached range can complete with damaged bytes; see [Damaged range files](../SECURITY.md#damaged-range-files). Until the range is removed, later reads of it on that proxy are fetched from S3. The counters are `range_file_corruption_detected` and `range_file_identity_mismatch_detected`; see [`atomic_metadata`](METRICS_REFERENCE.md#atomic_metadata) and [When the proxy can return data that differs from S3](CACHE_FRESHNESS.md#when-the-proxy-can-return-data-that-differs-from-s3).
+The read is answered from S3, and the proxy removes the range so the next read caches it again. A read already streaming from the cache cannot switch to S3. It ends early with a connection error: the client gets a short body, or sees the connection close before any response head. The bytes it sent before the check failed can be wrong. The check comes after a range file's last block, so a streamed response that ends before the end of its cached range can complete with damaged bytes; see [Damaged range files](../SECURITY.md#damaged-range-files). Until the range is removed, later reads of it on that proxy are fetched from S3. The counters are `range_file_corruption_detected` and `range_file_identity_mismatch_detected`; see [`atomic_metadata`](METRICS_REFERENCE.md#atomic_metadata) and [When the proxy can return data that differs from S3](CACHE_FRESHNESS.md#when-the-proxy-can-return-data-that-differs-from-s3).
 
 ### 3. Disk space exhaustion
 

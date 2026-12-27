@@ -3097,7 +3097,7 @@ mod tests {
         }
     }
 
-    /// EO2 (W1036) item 1: two spellings of one listed host share the distributor created at
+    /// Two spellings of one listed host share the distributor created at
     /// startup, so round-robin advances across both and an IP excluded through one spelling is
     /// excluded for the other.
     ///
@@ -3147,7 +3147,7 @@ mod tests {
         assert_eq!(manager.get_ip_distribution_stats().endpoints.len(), 1);
     }
 
-    /// EO2 (W1036) item 1 for a DNS host: a second spelling of a registered name joins its
+    /// For a DNS host, a second spelling of a registered name joins its
     /// distributor and starts no lookup of its own.
     ///
     /// RED SIDE: the maps keyed by the raw host. The second spelling registers a second
@@ -3188,7 +3188,7 @@ mod tests {
         );
     }
 
-    /// EO2 (W1036) item 3: a suffix key of dots alone (`*.`, `*..`) is not installed, one WARN
+    /// A suffix key of dots alone (`*.`, `*..`) is not installed, one WARN
     /// per key names it however many times the map is parsed, and a config holding it still
     /// parses and builds the pool.
     ///

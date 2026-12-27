@@ -1,7 +1,7 @@
-# DV_GROUP=T71 DV_ORDER=0660 DV_LINES=12 DV_PLACEMENT=core (header written by split.py)
+# DV_GROUP=T71 DV_ORDER=0660 DV_LINES=11 DV_PLACEMENT=core (header written by split.py)
 DV_GROUP=T71
 DV_ORDER=0660
-DV_LINES=12
+DV_LINES=11
 # >>> GROUP T71 (selectable alone: DV_ONLY_GROUP=T71; the selector near the top extracts exactly this block)
 # ── T71: a cached range hit reports the OBJECT's size in Content-Range ──────────────
 echo ""
@@ -42,8 +42,9 @@ echo "  GROUP_START_EPOCH T71 $(date +%s)"
 #   (T71f), suffix -8 MiB (T71g), open-ended 32 MiB- (T71h), sub-range control (T71i);
 #   AWS CLI exact extents (T71j single-part, T71k multipart interior part), each judged by its
 #   exit status, its body and the ContentRange the CLI reports, whose total must be the
-#   object's size (s3api get-object prints a wrong total without failing); aws s3 cp (T71l).
-# FIXED LINE COUNT: twelve (T71a-T71l) in every state. An unmet setup emits NOT-RUN on
+#   object's size (s3api get-object prints a wrong total without failing). An aws s3 cp of the multipart object
+#   is not a line: it passed on the build with the defect, so it guarded nothing.
+# FIXED LINE COUNT: eleven (T71a-T71k) in every state. An unmet setup emits NOT-RUN on
 #   every line; NOT-RUN is not a pass.
 # RUN ALONE (red side, no other group touched): DV_ONLY_GROUP=T71 bash deployment-verification.sh
 T71_PROXY="${T71_PROXY:-${T57_PROXY:-${DV_P1}}}"
@@ -216,7 +217,7 @@ if [[ "$T71_SETUP" == "ok" ]]; then
     t71_case T71h "multipart, open-ended resolving to the last part" "$T71_M_URL" "$T71_M_SIZE" "${T71_DIR}/multi.bin" "bytes=$((4*P8))-" $((4*P8)) $((T71_M_SIZE-1)) "$T71_M_EXT"
     t71_case T71i "multipart, sub-range CONTROL (not an exact extent; expected PASS on both binaries)" "$T71_M_URL" "$T71_M_SIZE" "${T71_DIR}/multi.bin" "bytes=$((9*T71_MIB))-$((12*T71_MIB-1))" $((9*T71_MIB)) $((12*T71_MIB-1))
     # Client-side check: the AWS CLI on exact stored extents, twice each: exit status, body, and the ContentRange it reports
-    #   (s3api get-object prints the header's value and does not reject a wrong total; s3transfer, T71l, does).
+    #   (s3api get-object prints the header's value and does not reject a wrong total).
     t71_pairs=()
     if [[ -n "$T71_SX_S" ]]; then
         t71_pairs+=("T71j:${T71_S_KEY}:${T71_DIR}/single.bin:${T71_SX_S}:${T71_SX_E}:${T71_S_SIZE}")
@@ -250,20 +251,8 @@ if [[ "$T71_SETUP" == "ok" ]]; then
             T71_V[$t71_id]="fail|aws s3api get-object --range bytes=${t71_s}-${t71_e} (a stored extent) through ${T71_PROXY}: exit ${t71_rc}, ContentRange received ${t71_crs}, expected 'bytes ${t71_s}-${t71_e}/${t71_total}' (object size ${t71_total}), body sha256 ${t71_got:-none} vs fixture slice ${t71_want}, error text: $(tr '\n' ' ' < "${T71_DIR}/${t71_id}.err" | head -c 400)"
         fi
     done
-    # s3transfer: a whole-object download of the multipart fixture is issued as 8 MiB ranged GETs, the stored part extents, validated by Content-Range.
-    t71_rc=0
-    for t71_i in 1 2; do
-        rm -f "${T71_DIR}/l.out"
-        HTTP_PROXY="$(dv_px "${T71_PROXY}")" NO_PROXY="169.254.169.254" aws s3 cp "s3://${BUCKET}/${T71_M_KEY}" "${T71_DIR}/l.out" \
-            --endpoint-url "$ENDPOINT" --region "${DV_S3_REGION}" --quiet --no-cli-pager 2>"${T71_DIR}/l.err" || t71_rc=$?
-    done
-    if (( t71_rc == 0 )) && [[ "$(t71_sha "${T71_DIR}/l.out")" == "$(t71_sha "${T71_DIR}/multi.bin")" ]]; then
-        T71_V[T71l]="pass|aws s3 cp of the 40 MiB multipart object through ${T71_PROXY} twice (8 MiB ranged GETs checked by s3transfer): exit 0 and the bytes equal the fixture"
-    else
-        T71_V[T71l]="fail|aws s3 cp of the 40 MiB multipart object through ${T71_PROXY}: exit ${t71_rc}, error text: $(tr '\n' ' ' < "${T71_DIR}/l.err" | head -c 400)"
-    fi
 fi
-for t71_id in T71a T71b T71c T71d T71e T71f T71g T71h T71i T71j T71k T71l; do
+for t71_id in T71a T71b T71c T71d T71e T71f T71g T71h T71i T71j T71k; do
     if [[ "$T71_SETUP" == "apparatus" && -z "${T71_V[$t71_id]:-}" ]]; then
         T71_V[$t71_id]="apparatus|${T71_SETUP_MSG}"
     fi

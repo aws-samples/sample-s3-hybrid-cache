@@ -5,7 +5,7 @@ security model the software assumes, the risks that model leaves with you, and t
 yourself against this repository.
 
 
-**Applies to release 3.1.0. Last reviewed 2026-12-17.**
+**Applies to release 3.1.1. Last reviewed 2026-12-27.**
 
 Confirm the release you are reading with `grep '^version' Cargo.toml`. If it does not match the release
 named above, this document was written against a different release than the code in front of you.
@@ -258,9 +258,10 @@ metadata. When a client that does not go through the proxies overwrites an objec
 versions of one key exist. A range file of one version can end up listed under the other version's
 ETag, and a read then returns one version's bytes under the other version's headers.
 
-Every known case needs an object overwritten in place outside the proxy, with two exceptions. One
-is an error reply cached as object data. The other is a multipart upload that sends one part number
-twice at once with different bodies. Most cases also need concurrent fills of one range, proxies of
+Every known case needs an object overwritten in place outside the proxy, with three exceptions. One
+is an error reply cached as object data. Another is a multipart upload that sends one part number
+twice at once with different bodies. The third is a front end between the proxy and an
+S3-compatible store that rewrites request paths. Most cases also need concurrent fills of one range, proxies of
 two releases on one cache volume, or ranges cached with no file identity. A deployment whose objects
 are each written once is exposed to none of the others.
 
@@ -284,8 +285,9 @@ are each written once is exposed to none of the others.
 - **One temporary file per fill.** Each fill writes its own temporary file, created only if no file
   of that name exists. Under the key's metadata lock, the fill publishes that file only if it is
   still the file the fill wrote.
-- **Versions compared.** A fill whose ETag differs from the cached metadata's is dropped instead of
-  published, and consolidation never lists a fill of another version. A HEAD that finds the object
+- **Versions compared.** A fill whose ETag differs from the cached metadata's removes the cached
+  version, and is published only when its `Last-Modified` is later than the cached version's;
+  otherwise neither version stays cached. Consolidation never lists a fill of another version. A HEAD that finds the object
   changed removes the old version's ranges and part layout. Consolidation keeps a listing over a
   range file only when the file is the one the listing names, so a revalidation that S3 answers
   `304` renews only a listing that matches its file.
@@ -308,21 +310,27 @@ are each written once is exposed to none of the others.
   still completes the upload. A part record staged before an upgrade can name no file to check
   against, and is then not checked.
 - **Error replies.** A range with no file identity whose bytes are an S3 XML error reply is refused
-  whatever `cache.trust_unverified_ranges` is set to. Cached metadata with neither an ETag nor a
-  `Last-Modified`, such as metadata built from an error reply, is never served. When it lists a
-  range with no file identity, the first read removes it, so the object is cached again.
+  whatever `cache.trust_unverified_ranges` is set to. Cached metadata built from an error reply is
+  never served, and a whole-object GET, a range GET or a HEAD treats metadata with neither an ETag
+  nor a `Last-Modified` as expired. When such metadata lists a range with no file identity, the
+  first read removes that range, so the object is cached again.
 
 ### What the guards do not cover
 
 - **`cache.trust_unverified_ranges: true` where objects are overwritten in place outside the
   proxy.** Ranges and pending journal entries with no file identity are then served and consolidated
-  unchecked, including another version's bytes and cached error bodies other than S3 XML error
-  replies. A part entry without its mark is still discarded the first time its part is read by part
-  number. No time limit ends such a serve: while the cached metadata names the version S3 holds now,
-  every revalidation gets `304` and renews the entry.
+  without the file identity check, including another version's bytes and cached error bodies other
+  than S3 XML error replies. A part entry without its mark is still discarded the first time its part
+  is read by part number. No time limit ends such a serve: while the cached metadata names the
+  version S3 holds now, every revalidation gets `304` and renews the entry.
 - **Proxies of releases that [Upgrading](docs/UPGRADING.md) does not support together on one cache
   volume.** Each proxy applies only the guards of its own release, so a case this release closes
   stays open while such a proxy writes to the cache volume.
+- **A front end that rewrites request paths between the proxy and an S3-compatible store**, by
+  merging adjacent slashes or removing `;` parameters. The proxy caches `/<bucket>/a//b` and
+  `/<bucket>/a/%2Fb` as one object, as Amazon S3 reads them, and such a front end sends them to
+  the store as two. Forward the request path unchanged
+  ([S3-compatible store outside AWS](docs/AWS_DEPLOYMENT.md#s3-compatible-store-outside-aws)).
 - **Origins that send no ETag.** The version checks compare ETags, so they cannot tell apart two
   versions of an object that an S3-compatible origin served without an ETag. Amazon S3 always sends
   one.
@@ -340,8 +348,8 @@ checksum, which the proxy reads after a frame's last block.
 - A buffered response decodes the whole file before sending anything, so it never sends damaged
   bytes.
 - A streamed response that runs to the end of a cached range holds its last chunk until the checksum
-  has been read. If the check fails, the response ends short, so the client receives an incomplete
-  response.
+  has been read. If the check fails, the response ends early with a connection error: the client gets
+  a short body, or sees the connection close before any response head.
 - A streamed response that ends before the end of its cached range can complete with damaged bytes,
   because the checksum comes after its last byte. A small range read from a large cached range is
   the common case.
@@ -513,7 +521,7 @@ silence on a file is not evidence that the file was reviewed.
 | What scanners report | Verdict for this software | Where it is decided | Setting that changes it | What is left to you |
 |---|---|---|---|---|
 | Endpoint examples use `http://` URLs (CWE-319) | Required for caching: risk 5. Changing them to `https://` makes the client open a tunnel the proxy cannot cache | [Configure client routing](docs/GETTING_STARTED.md#3-configure-client-routing) | `server.tls`, for the [TLS proxy listener](docs/CONFIGURATION.md#tls-proxy-listener-configuration) | Use the TLS proxy listener for clients on other hosts |
-| Container base images named by tag (CWE-494) | Accepted: the Dockerfile is an example | The notes under the [Dockerfile](docs/DOCKER.md#dockerfile) | None | Pin each `FROM` to a digest, as those notes describe |
+| Container base images named by tag (CWE-494) | Mitigated: the example Dockerfile pins each base image to the digest its tag resolved to | The notes under the [Dockerfile](docs/DOCKER.md#dockerfile) | None | Update the digests deliberately, as those notes describe |
 | `AKIAIOSFODNN7EXAMPLE` matches an AWS access key pattern (CWE-798) | False positive | [The example access key](#the-example-access-key) | None | Confirm the match is that string, then dismiss it |
 | A documentation sentence gives a figure with no source, uses wording such as "production-ready", or omits a compliance note for regulated use (no CWE) | Not a defect in the software. Measured figures hold for the hardware the page states, and compliance obligations rest with the operator | The page the finding names | None | Treat a figure as a starting point and measure on your own hardware. Report a figure presented as a measurement of the software that cites no source as a documentation issue |
 

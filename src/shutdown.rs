@@ -9,12 +9,95 @@ use crate::connection_pool::ConnectionPoolManager;
 use crate::journal_consolidator::JournalConsolidator;
 use crate::logging::LoggerManager;
 use crate::{ProxyError, Result};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal;
 use tokio::sync::{broadcast, Mutex, RwLock};
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
+
+/// Request work in flight that can credit or debit the size figure: one per open connection on a
+/// caching listener (the HTTP listener and the TLS-terminating listener), and one per task a
+/// request detaches that can change the figure after its connection has gone. Counted by
+/// [`CacheWorkGuard`]; `JournalConsolidator::shutdown` waits for it in [`await_credit_work`].
+static CACHE_WORK_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Held from before a piece of request work can first change the size figure until after it last
+/// can. Taken before the task it guards is spawned, so the count never misses a task between its
+/// spawn and its first poll.
+#[must_use = "the work is counted only while the guard is held"]
+pub(crate) struct CacheWorkGuard(());
+
+impl CacheWorkGuard {
+    /// Count one piece of request work until the guard drops.
+    pub(crate) fn begin() -> Self {
+        CACHE_WORK_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for CacheWorkGuard {
+    fn drop(&mut self) {
+        CACHE_WORK_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The work still running that can credit or debit the size figure, by the three counts a
+/// graceful stop waits on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CreditWorkInFlight {
+    /// Open caching connections and detached request tasks ([`CacheWorkGuard`]).
+    pub(crate) request_work: usize,
+    /// GET-miss fills holding a commit-backlog slot, from their cache write to their commit's
+    /// credit (`crate::disk_cache::get_miss_commits_in_flight`).
+    pub(crate) get_miss_commits: usize,
+    /// Write-through PUT stores, multipart part stores and multipart finalizes holding a
+    /// pending-cache-write permit (`crate::signed_put_handler::pending_cache_writes_in_flight`).
+    pub(crate) pending_cache_writes: usize,
+}
+
+impl CreditWorkInFlight {
+    /// The counts now.
+    pub(crate) fn now() -> Self {
+        Self {
+            request_work: CACHE_WORK_IN_FLIGHT.load(Ordering::SeqCst),
+            get_miss_commits: crate::disk_cache::get_miss_commits_in_flight(),
+            pending_cache_writes: crate::signed_put_handler::pending_cache_writes_in_flight(),
+        }
+    }
+
+    /// Nothing is running that can still change the size figure.
+    pub fn is_idle(&self) -> bool {
+        self.request_work == 0 && self.get_miss_commits == 0 && self.pending_cache_writes == 0
+    }
+}
+
+/// Wait until no work that can credit or debit the size figure is running, or until `bound`.
+/// Returns what was still running when it returned: all zero unless the bound was reached.
+pub async fn await_credit_work(bound: Duration) -> CreditWorkInFlight {
+    let deadline = tokio::time::Instant::now() + bound;
+    loop {
+        let left = CreditWorkInFlight::now();
+        if left.is_idle() {
+            return left;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return left;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Resolves when a listener asks its open connections to stop taking requests. A closed channel
+/// means the listener has stopped, which asks the same.
+pub(crate) async fn connection_drain_requested(draining: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = draining.wait_for(|d| *d).await;
+}
+
+/// Bound on the coordinator's exit flush of size changes that landed after the consolidator's
+/// final flush ([`ShutdownCoordinator::initiate_shutdown`]).
+pub(crate) const EXIT_SIZE_FLUSH_BOUND: Duration = Duration::from_secs(2);
 
 /// Shutdown coordinator for graceful system shutdown
 pub struct ShutdownCoordinator {
@@ -141,7 +224,46 @@ impl ShutdownCoordinator {
             }
         };
         self.close_grouped_journal_appends();
+        self.flush_size_changes_after_final_flush().await;
         result
+    }
+
+    /// Write the size delta the accumulator still holds after the consolidator's final flush:
+    /// changes from work that outlived the consolidator's bounded wait and finished while the
+    /// coordinator's later steps ran, a change that landed while the final flush was writing its
+    /// file (after its swap, before the seal, so not counted), and a delta that flush failed to
+    /// write and restored. Bounded by [`EXIT_SIZE_FLUSH_BOUND`], so a stalled volume cannot hold
+    /// the exit. A change that lands after this flush has been counted and logged by the
+    /// accumulator, and `total_size` misses it until the next validation scan.
+    async fn flush_size_changes_after_final_flush(&self) {
+        let Some(journal_consolidator) = &self.journal_consolidator else {
+            return;
+        };
+        let accumulator = journal_consolidator.size_accumulator();
+        let late = accumulator.changes_after_final_flush();
+        // Not gated on `late`: the final flush's write window and its restore on failure leave a
+        // pending delta that nothing counted.
+        if !accumulator.has_pending_delta() {
+            return;
+        }
+        match timeout(EXIT_SIZE_FLUSH_BOUND, accumulator.flush()).await {
+            Ok(Ok(())) => info!(
+                "Exit size flush wrote the size delta left after the final flush ({} changes \
+                 counted after it)",
+                late
+            ),
+            Ok(Err(e)) => warn!(
+                "Exit size flush of the size delta left after the final flush ({} changes counted \
+                 after it) failed: {}; total_size misses it until the next validation scan",
+                late, e
+            ),
+            Err(_) => warn!(
+                "Exit size flush of the size delta left after the final flush ({} changes counted \
+                 after it) timed out after {:?}; total_size misses it until the next validation \
+                 scan",
+                late, EXIT_SIZE_FLUSH_BOUND
+            ),
+        }
     }
 
     /// Fail every GET-miss fill commit still waiting for a grouped journal append, and every
@@ -409,6 +531,160 @@ mod tests {
         assert_eq!(coordinator.subscriber_count(), 0);
     }
 
+    /// The coordinator's exit flush writes a change that landed after the consolidator's final
+    /// flush, so a credit from work that outlived the consolidator's bounded wait reaches a delta
+    /// file instead of dying with the process.
+    ///
+    /// RED SIDE: `flush_size_changes_after_final_flush` without its flush: the late credit is
+    /// left pending in the accumulator.
+    #[tokio::test]
+    async fn the_exit_flush_writes_a_change_that_landed_after_the_final_flush() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let journal_manager = Arc::new(crate::journal_manager::JournalManager::new(
+            temp.path().to_path_buf(),
+            "shutdown-test-instance".to_string(),
+        ));
+        let consolidator = Arc::new(JournalConsolidator::new(
+            temp.path().to_path_buf(),
+            Arc::clone(&journal_manager),
+            Arc::new(crate::metadata_lock_manager::MetadataLockManager::new(
+                temp.path().to_path_buf(),
+                Duration::from_secs(30),
+                3,
+            )),
+            crate::journal_consolidator::ConsolidationConfig::default(),
+        ));
+        let mut coordinator = ShutdownCoordinator::new(Duration::from_secs(30));
+        coordinator.set_journal_consolidator(Arc::clone(&consolidator));
+        let accumulator = consolidator.size_accumulator();
+        // The consolidator has made its final flush, and then a credit lands.
+        accumulator.seal_after_final_flush();
+        accumulator.add_range("shutdown-bucket/late", 0, 1023, 1024);
+        assert_eq!(accumulator.changes_after_final_flush(), 1);
+        coordinator.flush_size_changes_after_final_flush().await;
+        assert!(
+            !accumulator.has_pending_delta(),
+            "the credit that landed after the final flush was left in the accumulator"
+        );
+    }
+
+    /// A consolidator over `temp` and a coordinator holding it, for the exit-flush tests below.
+    fn exit_flush_fixture(
+        temp: &tempfile::TempDir,
+    ) -> (Arc<JournalConsolidator>, ShutdownCoordinator) {
+        let journal_manager = Arc::new(crate::journal_manager::JournalManager::new(
+            temp.path().to_path_buf(),
+            "shutdown-test-instance".to_string(),
+        ));
+        let consolidator = Arc::new(JournalConsolidator::new(
+            temp.path().to_path_buf(),
+            Arc::clone(&journal_manager),
+            Arc::new(crate::metadata_lock_manager::MetadataLockManager::new(
+                temp.path().to_path_buf(),
+                Duration::from_secs(30),
+                3,
+            )),
+            crate::journal_consolidator::ConsolidationConfig::default(),
+        ));
+        let mut coordinator = ShutdownCoordinator::new(Duration::from_secs(30));
+        coordinator.set_journal_consolidator(Arc::clone(&consolidator));
+        (consolidator, coordinator)
+    }
+
+    /// The sum of `delta` over the delta files in `temp`'s `size_tracking/`: what the next
+    /// cycle applies to `total_size`.
+    fn delta_files_total(temp: &tempfile::TempDir) -> i64 {
+        std::fs::read_dir(temp.path().join("size_tracking"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with("delta_") && name.ends_with(".json")
+            })
+            .map(|e| {
+                let v: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(e.path()).unwrap()).unwrap();
+                v["delta"].as_i64().unwrap()
+            })
+            .sum()
+    }
+
+    /// A credit that lands while the consolidator's final flush is writing its delta file (after
+    /// that flush's swap, before the seal) is in neither that file nor the count of changes
+    /// after the seal, so the exit flush must not depend on that count to write it.
+    ///
+    /// RED SIDE: the exit flush gated on `changes_after_final_flush() > 0` again: the credit is
+    /// left pending in the accumulator and the delta files carry only the earlier one.
+    #[tokio::test]
+    async fn the_exit_flush_writes_a_change_that_landed_during_the_final_flush() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let (consolidator, coordinator) = exit_flush_fixture(&temp);
+        let accumulator = Arc::clone(consolidator.size_accumulator());
+        accumulator.add_range("shutdown-bucket/before", 0, 1023, 1024);
+        let during = Arc::clone(&accumulator);
+        accumulator.arm_mid_flush(Box::new(move || {
+            Box::pin(async move {
+                during.add_range("shutdown-bucket/during", 0, 2047, 2048);
+                false
+            })
+        }));
+        // The consolidator's final flush, with a credit landing during its write, then the seal.
+        accumulator.flush().await.unwrap();
+        accumulator.seal_after_final_flush();
+        assert!(
+            accumulator.has_pending_delta() && accumulator.changes_after_final_flush() == 0,
+            "FIXTURE: the credit must land inside the final flush, pending and uncounted"
+        );
+        assert_eq!(
+            delta_files_total(&temp),
+            1024,
+            "FIXTURE: the final flush wrote its own delta"
+        );
+        coordinator.flush_size_changes_after_final_flush().await;
+        assert!(
+            !accumulator.has_pending_delta(),
+            "the credit that landed during the final flush was left in the accumulator"
+        );
+        assert_eq!(
+            delta_files_total(&temp),
+            1024 + 2048,
+            "the delta files must carry both credits for the next cycle to apply"
+        );
+    }
+
+    /// A final flush whose write fails restores its delta, and nothing counts that delta after
+    /// the seal; the exit flush is its last chance to reach a delta file.
+    ///
+    /// RED SIDE: the exit flush gated on `changes_after_final_flush() > 0` again: the restored
+    /// delta is left pending in the accumulator.
+    #[tokio::test]
+    async fn the_exit_flush_writes_a_delta_the_final_flush_failed_to_write() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let (consolidator, coordinator) = exit_flush_fixture(&temp);
+        let accumulator = Arc::clone(consolidator.size_accumulator());
+        accumulator.add_range("shutdown-bucket/restored", 0, 1023, 1024);
+        accumulator.arm_mid_flush(Box::new(|| Box::pin(async { true })));
+        assert!(
+            accumulator.flush().await.is_err(),
+            "FIXTURE: the final flush must fail and restore its delta"
+        );
+        accumulator.seal_after_final_flush();
+        assert!(
+            accumulator.has_pending_delta() && accumulator.changes_after_final_flush() == 0,
+            "FIXTURE: the restored delta must be pending and uncounted"
+        );
+        coordinator.flush_size_changes_after_final_flush().await;
+        assert!(
+            !accumulator.has_pending_delta(),
+            "the delta the final flush failed to write was left in the accumulator"
+        );
+        assert_eq!(
+            delta_files_total(&temp),
+            1024,
+            "the delta files must carry the restored credit for the next cycle to apply"
+        );
+    }
+
     #[tokio::test]
     async fn test_initiate_shutdown_with_no_components_succeeds() {
         // No cache/pool/logger/consolidator registered: shutdown should still
@@ -487,7 +763,7 @@ mod tests {
             let key = format!("shutdown-bucket/f{i}");
             tasks.push(tokio::spawn(async move {
                 let r = jm
-                    .append_fill_entry_grouped(&key, shutdown_test_entry(&key))
+                    .append_fill_entry_grouped(&key, shutdown_test_entry(&key), None)
                     .await;
                 (key, r)
             }));
@@ -500,6 +776,7 @@ mod tests {
             .append_fill_entry_grouped(
                 "shutdown-bucket/late",
                 shutdown_test_entry("shutdown-bucket/late"),
+                None,
             )
             .await;
         let mut outcomes = Vec::new();

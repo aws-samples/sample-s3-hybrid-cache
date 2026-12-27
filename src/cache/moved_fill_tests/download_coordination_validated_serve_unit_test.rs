@@ -1237,6 +1237,149 @@ async fn part_validated_serve_metadata_missing_delegates_to_forward() {
 }
 
 // =========================================================================
+// Part validated-serve: an answer proving the cached version superseded
+// removes the whole cached object (3.1.1, c-state D182)
+// =========================================================================
+/// One cell of [`part_validated_serve_superseding_answer_removes_the_whole_object`]: cache the
+/// object and its part 1 under [`CACHED_ETAG`], let the part waiter's revalidation get `answer`
+/// (sent with `if_match` when given), and report (the waiter's status, a `.meta` naming the
+/// cached ETag with ranges listed afterwards, part 1 still found by a lookup afterwards, the
+/// waiter took the validated 2xx, 4xx or error arm).
+async fn superseding_part_cell(
+    name: &str,
+    answer: StubResponse,
+    if_match: Option<&str>,
+) -> (u16, bool, bool, bool) {
+    let config = non_zero_ttl_config();
+    let (_temp_dir, cache_manager, disk_cache_manager) = make_cache_infra(&config).await;
+    let range_handler = Arc::new(RangeHandler::new(
+        Arc::clone(&cache_manager),
+        Arc::clone(&disk_cache_manager),
+    ));
+    let cache_key = format!("bucket/{name}.bin");
+    prime_cache(&cache_manager, &cache_key).await;
+    let part_body = b"PART-1-OLD";
+    let mut part_headers: HashMap<String, String> = HashMap::new();
+    part_headers.insert("etag".to_string(), CACHED_ETAG.to_string());
+    part_headers.insert(
+        "last-modified".to_string(),
+        CACHED_LAST_MODIFIED.to_string(),
+    );
+    part_headers.insert("content-length".to_string(), part_body.len().to_string());
+    let content_range = format!("bytes 0-{}/{}", part_body.len() - 1, part_body.len());
+    let _ = cache_manager
+        .store_part_as_range_witnessed(
+            &cache_key,
+            1,
+            &content_range,
+            &part_headers,
+            part_body,
+            cache_manager.capture_fill_witness(&cache_key).await,
+        )
+        .await;
+    let origin = cache_manager
+        .origin_verdict(&cache_key, "s3.amazonaws.com")
+        .await;
+    assert!(
+        matches!(
+            cache_manager.lookup_part(&cache_key, 1, origin).await,
+            Ok(Some(_))
+        ),
+        "fixture: part 1 of {cache_key} is cached before the waiter runs"
+    );
+    let stub = StubS3Client::new().with_response_for_etag(CACHED_ETAG, answer);
+    let mut headers = signed_headers(&waiter_auth());
+    if let Some(tag) = if_match {
+        headers.insert("if-match".to_string(), tag.to_string());
+    }
+    let mm = make_metrics();
+    let response = HttpProxy::serve_cached_part_validated(
+        Method::GET,
+        format!("/{cache_key}?partNumber=1").parse().unwrap(),
+        "s3.amazonaws.com".to_string(),
+        headers,
+        cache_key.clone(),
+        1,
+        Arc::clone(&cache_manager),
+        Arc::clone(&range_handler),
+        stub.into_trait_object(),
+        std::sync::Arc::new(s3_proxy::config::Config::default()),
+        Some(Arc::clone(&mm)),
+        &ResolvedSettings::default(),
+        &None,
+        // Test harness has no request-concurrency permit to thread.
+        None,
+    )
+    .await
+    .unwrap();
+    let status = response.status().as_u16();
+    let _ = response.into_body().collect().await;
+    let (_, c200, c4xx, cerr) = read_coalescing_stats(&mm).await;
+    let old_meta = cache_manager
+        .get_metadata_from_disk(&cache_key)
+        .await
+        .unwrap()
+        .is_some_and(|m| m.object_metadata.etag == CACHED_ETAG && !m.ranges.is_empty());
+    let part_found = matches!(
+        cache_manager.lookup_part(&cache_key, 1, origin).await,
+        Ok(Some(_))
+    );
+    (status, old_meta, part_found, c200 + c4xx + cerr == 1)
+}
+/// The coalescing part waiter's revalidation (`serve_cached_part_validated`, reached from
+/// `forward_part_with_coordination`'s waiter arm) acts on its answer through the one answer step:
+/// a `200` naming another ETag, a `404`, and a `412` to a single strong `If-Match` naming the
+/// cached ETag each remove the whole cached object, so the volume no longer holds the old
+/// version and a later part lookup misses. A `500` removes nothing, and the cached part is
+/// served as a `206` (control).
+///
+/// Vacuity traps. An adjacent value: the cells assert the `.meta` on the volume and the part
+/// lookup, never a log line, and the control keeps the same fixture. A fixture that never reaches
+/// the guard: part 1 is found before the waiter runs, and each cell asserts the waiter took its
+/// validated arm (one of the 2xx, 4xx or error counters moved).
+#[tokio::test]
+async fn part_validated_serve_superseding_answer_removes_the_whole_object() {
+    let cells = [
+        (
+            "part-superseded-200",
+            StubResponse::ok(Bytes::from_static(b"PART-1-NEW-FROM-S3"))
+                .with_header("etag", "\"v2\""),
+            None,
+        ),
+        (
+            "part-superseded-404",
+            StubResponse::with_status(StatusCode::NOT_FOUND),
+            None,
+        ),
+        (
+            "part-superseded-412",
+            StubResponse::with_status(StatusCode::PRECONDITION_FAILED),
+            Some(CACHED_ETAG),
+        ),
+        (
+            "part-kept-500",
+            StubResponse::with_status(StatusCode::INTERNAL_SERVER_ERROR),
+            None,
+        ),
+    ];
+    let mut seen = Vec::new();
+    for (name, answer, if_match) in cells {
+        seen.push((name, superseding_part_cell(name, answer, if_match).await));
+    }
+    assert_eq!(
+        seen,
+        vec![
+            ("part-superseded-200", (200, false, false, true)),
+            ("part-superseded-404", (404, false, false, true)),
+            ("part-superseded-412", (412, false, false, true)),
+            ("part-kept-500", (206, true, true, true)),
+        ],
+        "(cell, (the waiter's status, a .meta naming the cached ETag with ranges after it, part 1 \
+         found by a lookup after it, the waiter took its validated arm)): a part waiter's answer \
+         that proves the cached version superseded must remove the whole object"
+    );
+}
+// =========================================================================
 // forward_get_head_with_coordination: Fetcher branch calls
 // guard.complete_success() on 2xx, guard.complete_error() on non-2xx
 // Validates: Requirements 2.1

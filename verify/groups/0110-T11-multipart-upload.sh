@@ -172,7 +172,7 @@ T11C_META=""
 T11C_CV="$(dv_cache_volume_why)"
 T11C_POLLS=60; [[ -n "$T11C_CV" ]] && T11C_POLLS=0
 for _ in $(seq 1 "$T11C_POLLS"); do
-    T11C_META=$(find_cache_meta "t11-mpu10.bin" | head -1)
+    T11C_META=$(dv_meta_seen "t11-mpu10.bin")
     [[ -n "$T11C_META" ]] && break
     sleep 0.5
 done

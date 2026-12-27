@@ -3,14 +3,11 @@
 //! This test verifies that PUT-cached objects can serve range requests
 //! and that TTL transitions happen correctly.
 
-#[path = "common/common.rs"]
-mod common;
-
-use s3_proxy::cache::{CacheEvictionAlgorithm, CacheManager};
-use s3_proxy::cache_types::{CacheMetadata, UploadState};
-use s3_proxy::config::SharedStorageConfig;
-use s3_proxy::disk_cache::DiskCacheManager;
-use s3_proxy::range_handler::{RangeHandler, RangeSpec};
+use crate::cache::{CacheEvictionAlgorithm, CacheManager};
+use crate::cache_types::{CacheMetadata, UploadState};
+use crate::config::SharedStorageConfig;
+use crate::disk_cache::DiskCacheManager;
+use crate::range_handler::{RangeHandler, RangeSpec};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -39,7 +36,7 @@ async fn test_range_request_from_write_cache() {
         10.0,
         true,                       // write_cache_enabled: true - required for write cache tests
         Duration::from_secs(86400), // 1 day incomplete_upload_ttl
-        s3_proxy::config::MetadataCacheConfig::default(),
+        crate::config::MetadataCacheConfig::default(),
         95,                                 // eviction_trigger_percent
         80,                                 // eviction_target_percent
         true,                               // read_cache_enabled
@@ -83,7 +80,7 @@ async fn test_range_request_from_write_cache() {
 
     // Store as write cache entry (simulating PUT request)
     println!("Storing PUT-cached object...");
-    common::put_through_write_cache(
+    super::support::put_through_write_cache(
         &cache_manager,
         cache_key,
         test_data,
@@ -124,7 +121,7 @@ async fn test_range_request_from_write_cache() {
             &range_spec,
             None,
             None,
-            s3_proxy::cache_types::RangeLookupPurpose::FreshServe,
+            crate::cache_types::RangeLookupPurpose::FreshServe,
         )
         .await
         .unwrap();
@@ -177,7 +174,7 @@ async fn test_range_request_from_write_cache() {
             &range_spec,
             None,
             None,
-            s3_proxy::cache_types::RangeLookupPurpose::FreshServe,
+            crate::cache_types::RangeLookupPurpose::FreshServe,
         )
         .await
         .unwrap();
@@ -212,7 +209,7 @@ async fn test_range_request_from_write_cache() {
             &range_spec2,
             None,
             None,
-            s3_proxy::cache_types::RangeLookupPurpose::FreshServe,
+            crate::cache_types::RangeLookupPurpose::FreshServe,
         )
         .await
         .unwrap();
@@ -265,7 +262,7 @@ async fn test_full_object_range_from_write_cache() {
         10.0,
         true,                       // write_cache_enabled: true - required for write cache tests
         Duration::from_secs(86400), // 1 day incomplete_upload_ttl
-        s3_proxy::config::MetadataCacheConfig::default(),
+        crate::config::MetadataCacheConfig::default(),
         95,                                 // eviction_trigger_percent
         80,                                 // eviction_target_percent
         true,                               // read_cache_enabled
@@ -308,7 +305,7 @@ async fn test_full_object_range_from_write_cache() {
     };
 
     // Store as write cache entry
-    common::put_through_write_cache(
+    super::support::put_through_write_cache(
         &cache_manager,
         cache_key,
         test_data,
@@ -331,7 +328,7 @@ async fn test_full_object_range_from_write_cache() {
             &range_spec,
             None,
             None,
-            s3_proxy::cache_types::RangeLookupPurpose::FreshServe,
+            crate::cache_types::RangeLookupPurpose::FreshServe,
         )
         .await
         .unwrap();

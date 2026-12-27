@@ -378,6 +378,9 @@ struct Served {
     body: Vec<u8>,
     /// The body ended with an error (a stream the proxy broke off after its head).
     body_error: bool,
+    /// The connection closed before the head arrived ([`get_inner`] with `may_break` only). `status` and
+    /// `headers` were not received; `body_error` is set.
+    head_lost: bool,
 }
 
 impl Served {
@@ -392,6 +395,16 @@ impl Served {
 
 /// GET `key` with `range` through the loopback proxy, on a fresh connection.
 async fn get(addr: SocketAddr, key: &str, range: &str) -> Served {
+    get_inner(addr, key, range, false).await
+}
+
+/// [`get`], and with `may_break` for a read the test expects may break: a streamed serve that
+/// finds the file damaged ends its body short of its `content-length`. When that end is already
+/// queued the first time hyper's server polls the body, the server fails the connection with the
+/// head still in its write buffer, so the client sees the connection close with no head
+/// (`IncompleteMessage`). That read is returned with `head_lost` and `body_error` set. Without
+/// `may_break` a lost head panics, as in [`get`].
+async fn get_inner(addr: SocketAddr, key: &str, range: &str, may_break: bool) -> Served {
     use hyper_util::client::legacy::Client;
     use hyper_util::rt::TokioExecutor;
     let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
@@ -402,10 +415,28 @@ async fn get(addr: SocketAddr, key: &str, range: &str) -> Served {
         .header("range", range)
         .body(Full::new(Bytes::new()))
         .unwrap();
-    let resp = tokio::time::timeout(Duration::from_secs(20), client.request(req))
+    let resp = match tokio::time::timeout(Duration::from_secs(20), client.request(req))
         .await
         .expect("the request must not hang")
-        .expect("proxy request failed");
+    {
+        Ok(resp) => resp,
+        Err(e)
+            if may_break
+                && std::error::Error::source(&e)
+                    .and_then(|s| s.downcast_ref::<hyper::Error>())
+                    .is_some_and(|h| h.is_incomplete_message()) =>
+        {
+            eprintln!("HEAD LOST: the connection closed before the head: {:?}", e);
+            return Served {
+                status: StatusCode::BAD_GATEWAY,
+                headers: HeaderMap::new(),
+                body: Vec::new(),
+                body_error: true,
+                head_lost: true,
+            };
+        }
+        Err(e) => panic!("proxy request failed: {:?}", e),
+    };
     let status = resp.status();
     let headers = resp.headers().clone();
     let mut body = resp.into_body();
@@ -431,6 +462,7 @@ async fn get(addr: SocketAddr, key: &str, range: &str) -> Served {
         headers,
         body: bytes,
         body_error,
+        head_lost: false,
     }
 }
 
@@ -962,7 +994,9 @@ async fn item4_listed_case(threshold: u64, what: &'static str) -> (Served, Serve
     );
     let origin = Origin::new(V1);
     let server = fixture.spawn_proxy(origin.clone()).await;
-    let first = get(server.addr, &key, &range).await;
+    // Only a streamed serve breaks its response off; a buffered one that loses its head fails
+    // here as a request error, not as a wrong-bytes verdict.
+    let first = get_inner(server.addr, &key, &range, threshold == STREAM_AT).await;
     let second = get(server.addr, &key, &range).await;
     let log = origin.log();
     assert!(
@@ -1036,20 +1070,22 @@ async fn item4_pending_case(threshold: u64, what: &'static str) -> Vec<Served> {
     let origin = Origin::new(V1);
     let server = fixture.spawn_proxy(origin.clone()).await;
     let mut out = Vec::new();
-    out.push(get(server.addr, &key, &range).await);
+    // As in `item4_listed_case`: only the streamed threshold may lose the head.
+    out.push(get_inner(server.addr, &key, &range, threshold == STREAM_AT).await);
     out.push(get(server.addr, &key, &range).await);
     consolidate(&fixture, &key).await;
     out.push(get(server.addr, &key, &range).await);
     out.push(get(server.addr, &key, &range).await);
     for (i, served) in out.iter().enumerate() {
         eprintln!(
-            "SCN1 {} GET {}: status {}, {} bytes, body_error {}, version {}, ETag {:?}, x-cache \
-             {:?}",
+            "SCN1 {} GET {}: status {}, {} bytes, body_error {}, head_lost {}, version {}, ETag \
+             {:?}, x-cache {:?}",
             what,
             i + 1,
             served.status,
             served.body.len(),
             served.body_error,
+            served.head_lost,
             label(version_at(&served.body, s)),
             served.etag(),
             served.x_cache()

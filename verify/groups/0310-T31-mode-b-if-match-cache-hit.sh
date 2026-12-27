@@ -52,7 +52,7 @@ RULESEOF
     # Locate the cached .bin for this key (poll up to 5s in case the warm-up is still committing).
     T31_BIN_PATH=""
     for _ in $(seq 1 10); do
-        T31_BIN_PATH=$(find_cache_bins "t31-mode-b/t31.bin" | head -1)
+        T31_BIN_PATH=$(dv_meta_bins "t31-mode-b/t31.bin" | head -1)
         [[ -n "$T31_BIN_PATH" ]] && break
         sleep 0.5
     done

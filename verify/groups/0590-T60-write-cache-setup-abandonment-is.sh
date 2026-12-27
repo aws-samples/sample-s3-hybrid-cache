@@ -95,7 +95,7 @@ T60_META=""
 T60_CV="$(dv_cache_volume_why)"
 if [[ -z "$T60_CV" ]]; then
     for _ in $(seq 1 "$T60_META_BOUND"); do
-        T60_META=$(find_cache_meta "t60-setup-abandon/probe.bin")
+        T60_META=$(dv_meta_seen "t60-setup-abandon/probe.bin")
         [[ -n "$T60_META" ]] && break
         sleep 1
     done

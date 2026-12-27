@@ -102,22 +102,27 @@ dv_minio_creds_missing() {
 # nothing. The bucket is created beforehand by the operator on every S3-compatible server:
 # the suite never creates or deletes one. The HEAD of the bucket goes DIRECT to the server, never through the proxy
 # under test, so a proxy that wrongly answered 404 or 403 still fails the group instead of hiding as NOT-RUN. With
-# tls the probe speaks HTTPS and does not verify the server's self-signed certificate: it asks only whether the server
+# tls the probe speaks HTTPS and verifies the server's certificate: against the CA bundle origins.s3_compatible_ca_bundle names
+# (passed as --ca-bundle), or against the system trust store. Only origins.s3_compatible_skip_tls_verify = true (with no CA bundle)
+# skips the verification, for a server with a self-signed certificate. The probe asks only whether the server
 # answers and holds the bucket, and the verdict on the certificate is the group's, through the proxy. It names the
-# cause for a 404 (absent), a 403 (the credentials are refused) and a server that does not answer; any other failure
+# cause for a 404 (absent), a 403 (the credentials are refused), a server that does not answer and a certificate
+# the probe cannot verify (the group is NOT-RUN until origins.s3_compatible_ca_bundle or origins.s3_compatible_skip_tls_verify is set); any other failure
 # prints nothing, so the group runs and its own lines report what the origin answered. A 400
 # (HeadBucket carries no body, so an S3-compatible server's AuthorizationHeaderMalformed reads as a bare 400) means the server expects requests signed for another region than origins.s3_compatible_region
 # (default s3.region), and is named too. origins.s3_compatible_endpoint is required only for a plaintext probe: a tls probe
 # names its server as HOST:PORT from origins.s3_compatible_tls_endpoints.
 dv_origin_bucket_absent() {
-    local hp="$1" ep out first
+    local hp="$1" ep out first tlsopt=()
+    if [[ -n "${DV_ORIGINS_S3_COMPATIBLE_CA_BUNDLE:-}" ]]; then tlsopt=(--ca-bundle "$DV_ORIGINS_S3_COMPATIBLE_CA_BUNDLE")
+    elif [[ "${DV_ORIGINS_S3_COMPATIBLE_SKIP_TLS_VERIFY:-false}" == true ]]; then tlsopt=(--no-verify-ssl); fi
     [[ "${2:-}" == tls || -n "${DV_ORIGINS_S3_COMPATIBLE_ENDPOINT:-}" ]] || { echo "origins.s3_compatible_endpoint is not set in ${DV_CONFIG_PATH}"; return 0; }
     [[ -n "${MINIO_BUCKET:-}" ]] || { echo "origins.s3_compatible_bucket is not set in ${DV_CONFIG_PATH}"; return 0; }
     out="$(dv_minio_creds_missing)"; [[ -z "$out" ]] || { echo "$out"; return 0; }
     [[ "$hp" == *:* ]] || hp="$(dv_hostport "$MINIO_IP" "$hp")"
     ep="http://${hp}"; [[ "${2:-}" == tls ]] && ep="https://${hp}"
     out=$(AWS_MAX_ATTEMPTS=1 AWS_ACCESS_KEY_ID="$MINIO_USER" AWS_SECRET_ACCESS_KEY="$MINIO_PASS" AWS_REGION="${MINIO_REGION}" \
-        HTTP_PROXY= HTTPS_PROXY= NO_PROXY="*" aws --endpoint-url "$ep" ${2:+--no-verify-ssl} --cli-connect-timeout 10 \
+        HTTP_PROXY= HTTPS_PROXY= NO_PROXY="*" aws --endpoint-url "$ep" ${2:+${tlsopt[@]+"${tlsopt[@]}"}} --cli-connect-timeout 10 \
         --cli-read-timeout 20 s3api head-bucket --bucket "$MINIO_BUCKET" --no-cli-pager 2>&1 >/dev/null) && return 0
     first="$(grep -v -e '^[[:space:]]*$' -e InsecureRequestWarning -e 'warnings.warn' <<< "$out" | head -1 | cut -c1-200)"
     case "$out" in
@@ -127,6 +132,8 @@ dv_origin_bucket_absent() {
             echo "the S3-compatible server at ${hp} answers 403 for origins.s3_compatible_bucket ${MINIO_BUCKET} with the credentials origins.s3_compatible_credentials_env names (${DV_ORIGINS_S3_COMPATIBLE_CREDENTIALS_ENV// /,}): ${first}" ;;
         *"(400)"*|*AuthorizationHeaderMalformed*|*"region '"*"' is wrong"*)
             echo "the S3-compatible server at ${hp} answers 400 to a HEAD signed for region ${MINIO_REGION}, which it gives for a server configured with another region; set origins.s3_compatible_region to the server's region (${first})" ;;
+        *CERTIFICATE_VERIFY_FAILED*|*"certificate verify failed"*)
+            echo "the probe could not verify the certificate of the S3-compatible server at ${hp} (${first}); set origins.s3_compatible_ca_bundle to the CA bundle that signed it, or origins.s3_compatible_skip_tls_verify to true for a self-signed certificate" ;;
         *"Could not connect"*|*"Connect timeout"*|*"onnection refused"*|*EndpointConnectionError*|*"Read timeout"*|*"Failed to connect"*|*"timed out"*)
             echo "the S3-compatible server at ${hp} does not answer this client (${first})" ;;
     esac

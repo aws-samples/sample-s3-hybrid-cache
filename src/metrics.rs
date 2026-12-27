@@ -317,6 +317,11 @@ pub struct CacheMetrics {
     /// a finding**: an older write of each such key can be served until its TTL.
     #[serde(default)]
     pub write_stamp_retry_abandoned_total: u64,
+    /// Stamps for keys S3 showed deleted or replaced that found no free retry task (shed, given
+    /// up for a waiting write, or left by a task that ended early). Each key stays pending on
+    /// this proxy, its reads going to S3, until a retry task stamps it. **Per-instance.**
+    #[serde(default)]
+    pub origin_change_stamp_deferred_total: u64,
     /// Keys with a pending write-order stamp in this proxy's node-local log now
     /// (`crate::stamp_backlog`). **Per-instance.**
     #[serde(default)]
@@ -458,6 +463,20 @@ pub struct CacheMetrics {
     /// `cache.capacity_guard.declines_total`. A rising figure here means eviction is not
     /// keeping pace with miss ingest, not that anything failed.
     pub read_fills_declined_max_cache_size_total: u64,
+    /// Read fills this process served from S3 without storing, because its unpublished-fill
+    /// record (`crate::journal_manager::UnpublishedFills`) held its cap of keys and not
+    /// theirs. Per-instance, monotonic since process start.
+    #[serde(default)]
+    pub read_fills_declined_unpublished_record_full_total: u64,
+    /// GET and HEAD answers whose step could not read the key's `.meta`, by outcome
+    /// ([`OriginAnswerUnreadDocumentTotals`]). Per-instance, monotonic since process start.
+    #[serde(default)]
+    pub origin_answer_unread_document_total: OriginAnswerUnreadDocumentTotals,
+    /// GET and HEAD answers whose step handed S3's answer to a background retry for a reason
+    /// other than an unreadable `.meta`, by outcome ([`OriginAnswerDeferredTotals`]).
+    /// Per-instance, monotonic since process start.
+    #[serde(default)]
+    pub origin_answer_deferred_total: OriginAnswerDeferredTotals,
     /// Read-cache eviction passes this process spawned because an admission declined an object
     /// for `max_cache_size` while the cache was at or under `eviction_trigger_percent`. Each pass
     /// frees down to `eviction_target_percent`, making room for the declined object.
@@ -1255,6 +1274,44 @@ impl OrphanReclaimMetrics {
     }
 }
 
+/// How this process's answer step ended when its own lookup could not read the key's `.meta`,
+/// and how the retry it handed such keys to settled them. Published on OTLP as one
+/// `cache.origin_answer_unread_document_total` series per `outcome`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct OriginAnswerUnreadDocumentTotals {
+    /// A second read loaded the document, and the answer was judged against it as usual.
+    pub reread: u64,
+    /// The key was handed to the retry and was pending on this proxy until it settled.
+    pub pending: u64,
+    /// The key was removed at once: S3 answered `404`, or no retry could hold the key.
+    pub removed: u64,
+    /// The answer carried no `ETag`, so there was nothing to judge.
+    pub unjudged: u64,
+    /// The retry read the document and it named S3's version: nothing was removed.
+    pub kept: u64,
+    /// The retry read another version, or no document, and removed the key.
+    pub retry_removed: u64,
+    /// The document still did not parse at a stable size, so the answer was judged as for no
+    /// document and the fill's publish replaces it.
+    pub corrupt: u64,
+}
+/// Why this process's answer step handed S3's answer to a background retry without having failed
+/// to read the key's `.meta`, and how that retry's comparison settled. Published on OTLP as one
+/// `cache.origin_answer_deferred_total` series per `outcome`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct OriginAnswerDeferredTotals {
+    /// The step did not finish within its budget, and the answer went to the key's retry.
+    pub step_timeout: u64,
+    /// The key was pending on this proxy for a stamp no retry held in memory, and the answer
+    /// went to a new retry.
+    pub stamp_pending: u64,
+    /// No retry could hold the key, so its removal started in the background.
+    pub dropped: u64,
+    /// The retry read the document and it named S3's version: nothing was removed.
+    pub kept: u64,
+    /// The retry read another version, or no document, and removed the key.
+    pub retry_removed: u64,
+}
 /// How this process's executor's claims of work-list chunk leases ended. Published on OTLP as
 /// one `eviction_worklist.chunks_claimed_total` series per `outcome`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -2292,6 +2349,9 @@ pub struct MetricsManager {
     /// Spec: per-bucket-metrics. Requirements: 5.1, 5.2
     per_bucket_prefixes: HashMap<String, Vec<String>>,
     last_metrics: Arc<RwLock<Option<SystemMetrics>>>,
+    /// The write-ledger entry count and the ledger-repair gauges, as their own task last read
+    /// them. See [`refresh_ledger_gauges`].
+    ledger_gauges: Arc<std::sync::Mutex<LedgerGaugeReadings>>,
     otlp_exporter: Option<Arc<RwLock<OtlpExporter>>>,
     /// Active HTTP connections counter (shared with HttpProxy)
     active_connections: Option<Arc<std::sync::atomic::AtomicUsize>>,
@@ -2455,6 +2515,116 @@ fn snapshot_age_secs(last: &SystemMetrics) -> u64 {
         .unwrap_or(0)
 }
 
+/// The write-ledger gauges a collection publishes, as the ledger task last read them.
+#[derive(Debug, Clone, Default)]
+struct LedgerGaugeReadings {
+    /// `write_cache.ledger_entries`, `None` before the first reading.
+    entries: Option<LedgerEntriesReading>,
+    /// The ledger-repair gauges and when they were read, `None` before the first reading.
+    repair: Option<(crate::ledger_repair::LedgerRepairGauges, std::time::Instant)>,
+}
+/// One reading of the write-ledger entry count.
+#[derive(Debug, Clone, Copy)]
+struct LedgerEntriesReading {
+    /// `WriteLedger::count_entries`: `None` is UNREADABLE.
+    count: Option<u64>,
+    /// `WriteLedger::entry_count_age_secs`, read after the count.
+    age_secs: Option<u64>,
+    /// When the two above were read.
+    read_at: std::time::Instant,
+}
+/// Read the ledger-repair gauges, then the write-ledger entry count, into `slot`.
+///
+/// # Off the collection, on its own task
+///
+/// Both read the shared volume in proportion to what it holds: the entry count lists every
+/// `_write_ledger/{bucket}/{XX}/` directory and reads every ledger file one at a time, once its
+/// observation is older than five minutes, and the repair gauges walk `metadata/` two levels deep
+/// and read every repair document. In the collection, after the staged figure's derivation, a
+/// slow count delayed the next collection and with it the next derivation by its own duration
+/// (164 s to 461 s measured on the verification fleet's volume). Here it delays nothing but its
+/// own next reading, and a collection derives the figure every `metrics.collection_interval`.
+///
+/// The repair gauges first: they are re-read every time, and the count is re-taken only every
+/// five minutes, so a collection that follows this task's tick usually publishes repair figures
+/// read moments before it, as it did when it read them itself.
+///
+/// # On a blocking pool, not on the async worker
+///
+/// `collect_ledger_repair_gauges` is synchronous `std::fs`, so run inline it would block a tokio
+/// worker thread for the whole traversal and degrade the runtime rather than this task. A
+/// `JoinError` keeps `LedgerRepairGauges::process_local()` and NOT `Default::default()`: eight of
+/// the fourteen fields do not touch the volume, so a blanket default would publish four counters
+/// as `0` when they were readable and not zero. The six volume-derived fields take their
+/// UNREADABLE sentinels. "The task panicked" and "the volume has no repair documents" have
+/// different owners, so the first is logged.
+async fn refresh_ledger_gauges(
+    cache_manager: &CacheManager,
+    slot: &std::sync::Mutex<LedgerGaugeReadings>,
+) {
+    let cache_dir = cache_manager.get_cache_dir().to_path_buf();
+    let repair = match tokio::task::spawn_blocking(move || {
+        crate::ledger_repair::collect_ledger_repair_gauges(&cache_dir)
+    })
+    .await
+    {
+        Ok(gauges) => gauges,
+        Err(e) => {
+            warn!(
+                "Collecting the ledger-repair rotation gauges failed to complete: {}. The six \
+                 volume-derived figures will report the unreadable sentinel until the next \
+                 reading rather than a zero, which would be indistinguishable from a rotation \
+                 that has swept nothing; the per-process counters and estimates are unaffected \
+                 and still published.",
+                e
+            );
+            crate::ledger_repair::LedgerRepairGauges::process_local()
+        }
+    };
+    slot.lock().unwrap_or_else(|p| p.into_inner()).repair =
+        Some((repair, std::time::Instant::now()));
+    let Some(consolidator) = cache_manager.get_journal_consolidator().await else {
+        return;
+    };
+    let ledger = consolidator.write_ledger();
+    // The count FIRST, then the age: the count may take a fresh observation, and an age read
+    // first would describe the figure it replaced.
+    let count = ledger.count_entries().await;
+    let age_secs = ledger.entry_count_age_secs().await;
+    slot.lock().unwrap_or_else(|p| p.into_inner()).entries = Some(LedgerEntriesReading {
+        count,
+        age_secs,
+        read_at: std::time::Instant::now(),
+    });
+}
+/// Run [`refresh_ledger_gauges`] every `period` until dropped.
+///
+/// Reads the manager's cache manager and slot under a short read guard and releases it before the
+/// traversal, so a startup writer queued on the manager lock never waits for a ledger count.
+async fn run_ledger_gauge_task(metrics_manager: Arc<RwLock<MetricsManager>>, period: Duration) {
+    let mut ticker = tokio::time::interval(period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        let (cache_manager, slot) = {
+            let manager = metrics_manager.read().await;
+            (
+                manager.cache_manager.clone(),
+                Arc::clone(&manager.ledger_gauges),
+            )
+        };
+        if let Some(cache_manager) = cache_manager {
+            refresh_ledger_gauges(&cache_manager, &slot).await;
+        }
+    }
+}
+/// Aborts the task it holds when dropped, so a child task ends with the task that owns it.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 /// Advance an age figure taken at collection time by the time elapsed since.
 fn aged(age_at_collection: Option<u64>, since_collection_secs: u64) -> Option<u64> {
     age_at_collection.map(|a| a.saturating_add(since_collection_secs))
@@ -2576,6 +2746,12 @@ pub fn spawn_background_collector(
         interval
     };
     tokio::spawn(async move {
+        // The write-ledger gauges on their own task, at the same interval, ended with this one.
+        // See `refresh_ledger_gauges` for why they left the collection.
+        let _ledger_task = AbortOnDrop(tokio::spawn(run_ledger_gauge_task(
+            Arc::clone(&metrics_manager),
+            period,
+        )));
         let mut ticker = tokio::time::interval(period);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -2865,6 +3041,7 @@ impl MetricsManager {
             max_bucket_traffic_series: 100, // config-compatible default; overridden via set_per_bucket_config
             per_bucket_prefixes: HashMap::new(),
             last_metrics: Arc::new(RwLock::new(None)),
+            ledger_gauges: Arc::new(std::sync::Mutex::new(LedgerGaugeReadings::default())),
             otlp_exporter: None,
             active_connections: None,
             max_concurrent_requests: 200,
@@ -2913,6 +3090,13 @@ impl MetricsManager {
         }
     }
 
+    /// Read the write-ledger gauges once and keep them for the next collection, as the
+    /// background collector's ledger task does every `metrics.collection_interval`.
+    pub async fn refresh_ledger_gauges(&self) {
+        if let Some(cache_manager) = &self.cache_manager {
+            refresh_ledger_gauges(cache_manager, &self.ledger_gauges).await;
+        }
+    }
     /// Set cache manager reference
     pub fn set_cache_manager(&mut self, cache_manager: Arc<CacheManager>) {
         self.cache_manager = Some(cache_manager);
@@ -3150,23 +3334,33 @@ impl MetricsManager {
             cache_manager.get_write_cache_eviction_counters().await;
         let graduations_total = cache_manager.get_write_cache_graduations_total().await;
         let staging_figure_unknown = cache_manager.get_staging_figure_unknown().await;
-        // `count_entries` FIRST, then the age — in that order, because the count may take a fresh
-        // observation and an age read first would describe the figure that was replaced. This is
-        // an observation of bounded age rather than a scrape-time count; see
+        // An observation of bounded age rather than a scrape-time count; see
         // `WriteLedger::count_entries` for why a whole-volume traversal per scrape was an
         // availability defect and not an optimisation.
         //
-        // Background-derived: `count_entries` may traverse the whole ledger when its observation
-        // has aged out, so only a full collection calls it. A request publishes the last full
-        // collection's observation with its age advanced to now, or `null`/`null` before one.
+        // Background-derived, and not by the collection: `count_entries` may traverse the whole
+        // ledger when its observation has aged out, and that traversal took minutes on a volume
+        // holding removed buckets' ledger files, which delayed the next collection and with it the
+        // staged figure's next derivation. The ledger task beside the collector
+        // (`refresh_ledger_gauges`) takes it, and a collection publishes that task's last reading
+        // with its age advanced to now, or `null`/`null` before the first. A request publishes
+        // the last full collection's figure the same way.
         let since_collection = volume.age_secs();
+        let ledger_readings = match volume {
+            VolumeSource::Fresh(..) => Some(
+                self.ledger_gauges
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
+            ),
+            VolumeSource::Snapshot(_) => None,
+        };
         let (ledger_entries, ledger_entries_age_secs) = match volume {
-            VolumeSource::Fresh(..) => match cache_manager.get_journal_consolidator().await {
-                Some(consolidator) => {
-                    let ledger = consolidator.write_ledger();
-                    let count = ledger.count_entries().await;
-                    (count, ledger.entry_count_age_secs().await)
-                }
+            VolumeSource::Fresh(..) => match ledger_readings.as_ref().and_then(|r| r.entries) {
+                Some(reading) => (
+                    reading.count,
+                    aged(reading.age_secs, reading.read_at.elapsed().as_secs()),
+                ),
                 None => (None, None),
             },
             VolumeSource::Snapshot(last) => match last {
@@ -3219,54 +3413,24 @@ impl MetricsManager {
         // § 16.6.6 precondition 3b's progress and age, so an operator can watch the repair
         // rotation converge instead of only being told activation is blocked.
         //
-        // # On a blocking pool, not on the async worker
-        //
-        // `collect_ledger_repair_gauges` is synchronous `std::fs`: one walk of `metadata/` and one
-        // open + read + JSON parse per repair document, order of hundreds of small files on
-        // NFS/EFS. Run inline it blocks a tokio worker thread for the whole traversal, so a slow
-        // cache volume degrades the RUNTIME — every request that worker would otherwise have polled
-        // — rather than just the scrape that asked for it. That is a strictly worse blast radius
-        // than the lost sample, and it is reached by the same volume latency. Identical reasoning to
-        // the `read_shard_checkpoints` move below; this is the sibling tree, and it was left behind.
-        //
-        // A `JoinError` publishes `LedgerRepairGauges::process_local()` and NOT
-        // `Default::default()`. Eight of the fourteen fields — four process atomics and four
-        // in-memory traversal estimates — do not touch the volume at all, so a blanket default
-        // would publish four counters as `0` when they were readable and not zero, and
-        // `ranges_reappended_total: 0` is the "no finding" reading of a field whose only purpose is
-        // to surface a finding. The six volume-derived fields do take their defaults, which are the
-        // UNREADABLE sentinels (`null`, and `false` for the activation predicate) rather than
-        // reassuring figures. See that constructor for the field-by-field argument.
-        //
-        // "The task panicked" and "the volume has no repair documents" are different causes with
-        // different owners, so the first is logged rather than folded silently into the second.
-        //
-        // Background-derived: only a full collection traverses. A request overlays the last full
-        // collection's six volume figures onto the eight live per-process ones.
-        let ledger_repair = if let VolumeSource::Snapshot(last) = volume {
-            ledger_repair_from_snapshot(
+        // Background-derived, by the ledger task beside the collector, for the reason the entry
+        // count is: its traversal of `metadata/` and every repair document is volume-sized, and
+        // in the collection it delayed the next collection. A collection overlays that task's six
+        // volume figures, their age advanced to now, onto the eight live per-process ones; before
+        // the task's first reading it publishes `LedgerRepairGauges::process_local()`, whose six
+        // volume figures are the UNREADABLE sentinels. A request overlays the last full
+        // collection's six the same way.
+        let ledger_repair = match volume {
+            VolumeSource::Snapshot(last) => ledger_repair_from_snapshot(
                 last.map(|l| &l.write_cache.ledger_repair),
                 since_collection,
-            )
-        } else {
-            let cache_dir = cache_manager.get_cache_dir().to_path_buf();
-            match tokio::task::spawn_blocking(move || {
-                crate::ledger_repair::collect_ledger_repair_gauges(&cache_dir)
-            })
-            .await
-            {
-                Ok(gauges) => gauges,
-                Err(e) => {
-                    warn!(
-                        "Collecting the ledger-repair rotation gauges failed to complete: {}. The \
-                         six volume-derived figures will report the unreadable sentinel for this \
-                         collection rather than a zero, which would be indistinguishable from a \
-                         rotation that has swept nothing; the per-process counters and estimates \
-                         are unaffected and still published.",
-                        e
-                    );
-                    crate::ledger_repair::LedgerRepairGauges::process_local()
-                }
+            ),
+            VolumeSource::Fresh(..) => {
+                let repair = ledger_readings.as_ref().and_then(|r| r.repair.as_ref());
+                ledger_repair_from_snapshot(
+                    repair.map(|(gauges, _)| gauges),
+                    repair.map_or(0, |(_, read_at)| read_at.elapsed().as_secs()),
+                )
             }
         };
         let over_bound = resident_bytes > staging_bound_bytes;
@@ -4113,6 +4277,7 @@ impl MetricsManager {
             write_stamp_retry_overflow_keys: crate::cache::write_stamp_retry_overflow_keys(),
             write_stamp_retry_active_keys: crate::cache::write_stamp_retry_active_keys(),
             write_stamp_retry_abandoned_total: crate::cache::write_stamp_retry_abandoned_total(),
+            origin_change_stamp_deferred_total: crate::cache::origin_change_stamp_deferred_total(),
             write_stamp_log_pending_keys: crate::stamp_backlog::log_pending_keys(),
             write_stamp_log_replayed_total: crate::stamp_backlog::log_replayed_total(),
             write_stamp_log_torn_records_total: crate::stamp_backlog::log_torn_records_total(),
@@ -4164,6 +4329,11 @@ impl MetricsManager {
             ),
             // One atomic load. The read-fill soft stop's counter.
             read_fills_declined_max_cache_size_total: crate::cache::read_fill_declines_total(),
+            read_fills_declined_unpublished_record_full_total:
+                crate::cache::read_fills_declined_unpublished_record_full_total(),
+            origin_answer_unread_document_total: crate::cache::origin_answer_unread_document_totals(
+            ),
+            origin_answer_deferred_total: crate::cache::origin_answer_deferred_totals(),
             // One mutex each. The size refusals' eviction demand.
             eviction_demand_passes_total: crate::cache::eviction_demand_counters(
                 cache_manager.get_cache_dir(),
@@ -5741,6 +5911,101 @@ mod tests {
             .expect("the collector task must not panic");
     }
 
+    /// A write-ledger entry count slower than the collection interval
+    /// does not delay the collector's next derivation of the staged figure. The count's traversal
+    /// is held for 4 s against a 250 ms interval. When the collection made the count, the second
+    /// derivation began only after the 4 s, so one began in the first 2 s.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_ledger_count_does_not_delay_the_collectors_derivation() {
+        let (cache_manager, _temp_dir) =
+            build_cache_manager_with_write_cache(1_000_000, 10.0).await;
+        let dir = cache_manager.get_cache_dir().to_path_buf();
+        let ledger_dir = cache_manager
+            .get_journal_consolidator()
+            .await
+            .expect("consolidator")
+            .write_ledger()
+            .ledger_dir();
+        crate::write_ledger::set_entry_count_traversal_stall_for_tests(
+            &ledger_dir,
+            Duration::from_secs(4),
+        );
+        let mut manager = MetricsManager::new();
+        manager.set_cache_manager(cache_manager);
+        let manager = Arc::new(RwLock::new(manager));
+        let (tx, rx) = tokio::sync::broadcast::channel(1);
+        let before = crate::staged_fold::collector_derivation_starts_for_tests(&dir);
+        let handle = spawn_background_collector(
+            manager.clone(),
+            Duration::from_millis(250),
+            crate::shutdown::ShutdownSignal::new(rx),
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let derivations = crate::staged_fold::collector_derivation_starts_for_tests(&dir) - before;
+        let stalled = crate::write_ledger::entry_count_traversals_stalled_for_tests(&ledger_dir);
+        tx.send(()).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(15), handle).await;
+        println!(
+            "ledger-count stall: derivations_in_2s={derivations} traversals_stalled={stalled}"
+        );
+        assert!(
+            stalled >= 1,
+            "fixture: the entry count's traversal must have run and reached its stall"
+        );
+        assert!(
+            derivations >= 4,
+            "DELAYED: {derivations} collector derivation(s) began in 2 s at a 250 ms interval \
+             while the ledger count's traversal took 4 s"
+        );
+    }
+    /// The ledger task's reading is what a collection publishes, its age advanced to the
+    /// collection: `null` before the first reading, then the count and an age.
+    #[tokio::test]
+    async fn a_collection_publishes_the_ledger_tasks_reading() {
+        let (cache_manager, _temp_dir) =
+            build_cache_manager_with_write_cache(1_000_000, 10.0).await;
+        let consolidator = cache_manager
+            .get_journal_consolidator()
+            .await
+            .expect("consolidator");
+        let mut manager = MetricsManager::new();
+        manager.set_cache_manager(cache_manager);
+        let first = manager.collect_metrics().await;
+        assert_eq!(first.write_cache.ledger_entries, None);
+        assert_eq!(first.write_cache.ledger_entries_age_secs, None);
+        assert_eq!(
+            first
+                .write_cache
+                .ledger_repair
+                .ledger_repair_observed_shards,
+            None
+        );
+        manager.refresh_ledger_gauges().await;
+        let second = manager.collect_metrics().await;
+        let counted = consolidator.write_ledger().count_entries().await;
+        assert_eq!(second.write_cache.ledger_entries, counted);
+        assert_eq!(
+            second.write_cache.ledger_entries_age_secs.is_some(),
+            counted.is_some(),
+            "an age is published exactly when a count is"
+        );
+        assert!(
+            second
+                .write_cache
+                .ledger_entries_age_secs
+                .is_none_or(|age| age <= 5),
+            "{:?}",
+            second.write_cache.ledger_entries_age_secs
+        );
+        assert!(
+            second
+                .write_cache
+                .ledger_repair
+                .ledger_repair_observed_shards
+                .is_some(),
+            "the repair gauges' volume figures come from the ledger task's reading"
+        );
+    }
     /// The overlay helpers: with no snapshot they publish exactly the live half, and with one they
     /// take the volume-derived fields from it and advance its ages.
     /// Every scanner field reaches the `write_cache` JSON object flat, and the per-level objects
@@ -8249,7 +8514,7 @@ mod eviction_rate_gauge_tests {
         );
     }
 
-    /// EO2 (W1036) item 2: a mixed-case request's creations and requests land under one key.
+    /// A mixed-case request's creations and requests land under one key.
     ///
     /// The request side is `record_request_to_endpoint`, which `S3Client::note_request_to_endpoint`
     /// calls with `S3RequestContext::host` on every request (the vacuity trap is counting a
@@ -8360,10 +8625,10 @@ mod inverted_age_metric_tests {
             .cache
             .expect("cache section")
             .read_cache_size_inverted_secs;
-        assert!(
-            (1..60).contains(&published),
+        assert_eq!(
+            published, 1,
             "cache.read_cache_size_inverted_secs must carry the guard's age of the excess just \
-             built (1 to 59 s), got {published}"
+             built (the first inverted evaluation of a fresh manager reads 1 s)"
         );
     }
 }

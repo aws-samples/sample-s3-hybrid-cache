@@ -58,7 +58,7 @@ fn request_forms(bucket: &str, key: &str) -> Vec<(String, String)> {
         format!("{bucket}.s3.dualstack.us-west-2.amazonaws.com"),
         format!("{bucket}.s3.amazonaws.com"),
         format!("{bucket}.s3-accelerate.amazonaws.com"),
-        format!("{bucket}.s3-accesspoint.us-west-2.amazonaws.com"),
+        format!("{bucket}-123456789012.s3-accesspoint.us-west-2.amazonaws.com"),
     ] {
         out.push((
             format!("host {host} path /{key}"),

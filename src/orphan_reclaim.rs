@@ -53,7 +53,7 @@
 //!
 //! # The old periodic re-adopter
 //!
-//! `orphaned_range_recovery` stays until unit U5. It never unlinks; it only re-adopts by
+//! `orphaned_range_recovery` is still in place. It never unlinks; it only re-adopts by
 //! writing a listing. If its write reaches the `.meta` or a journal before this pass takes the
 //! slot lock, the re-read or the evidence keeps the file. If it lands after the unlink, the
 //! listing names a missing file, which reads as a miss and is refetched: an extra miss, never

@@ -197,8 +197,7 @@ else
     T45_SEG2_BIN=""
     if [[ "$T45_SETUP_FAILED" != "true" ]]; then
         for _ in $(seq 1 20); do
-            T45_SEG2_BIN=$(find_cache_bins "t45-gap-repair/holey.bin" \
-                | grep "_${T45_SEG2_START}-${T45_SEG2_END}\.bin$" | head -1)
+            T45_SEG2_BIN=$(dv_bin_seen "t45-gap-repair/holey.bin" "$T45_SEG2_START" "$T45_SEG2_END")
             [[ -n "$T45_SEG2_BIN" ]] && break
             sleep 1
         done

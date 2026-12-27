@@ -20,18 +20,19 @@ What always holds:
 
 | Situation | What a client can receive | For how long | Mitigation | Details |
 |---|---|---|---|---|
-| The object is overwritten or deleted without passing through a proxy that shares this cache volume: a client writing to S3 directly, S3 Lifecycle, replication, or a proxy with its own cache volume | The older object, or one S3 has deleted. Reading an uncached range of that object removes the cached copy once S3 returns a different ETag, so later reads get S3's current object. A ranged download without `If-Match` can still combine both versions, from ranges it read before that. A lone `If-Match` naming the old ETag gets the old object where S3 would answer `412`. A download sized from a cached HEAD can be planned against the older `Content-Length` | GET: until `get_ttl` has passed since the entry was cached or last confirmed by S3 (default `1d`). HEAD: until `head_ttl` has passed (default `60s`). The next read after that revalidates by ETag. A client that sends a HEAD before its GET, as `aws s3 cp` does, is covered by `head_ttl`. The first HEAD after it passes revalidates with S3, and a changed ETag or length removes the cached ranges, so the following GET fetches the new object ([Scenario 3d](#scenario-3d-head-detects-object-change-range-invalidation)). A client that sends no HEAD gets no such check | Send writes through the proxy. Lower `get_ttl` and `head_ttl` for the prefix in `cache_rules.json`; `"0s"` revalidates every read. A lowered TTL reaches entries already cached, as [Settings are re-evaluated on each read](CACHING.md#settings-are-re-evaluated-on-each-read) describes | [GET TTL](#get-ttl-get_ttl), [HEAD TTL](#head-ttl-head_ttl) |
+| The object is overwritten or deleted without passing through a proxy that shares this cache volume: a client writing to S3 directly, S3 Lifecycle, replication, or a proxy with its own cache volume | The older object, or one S3 has deleted. Reading an uncached range of that object, or fetching the whole object again, removes the cached copy as soon as S3's answer arrives, whether or not that read is then cached. This happens when S3 answers with a different ETag, a `404`, a `416` for a range that starts inside the cached copy, or a `412` to an `If-Match` naming the cached ETag. A different ETag whose `Last-Modified` is later than the cached copy's may then be cached in its place; otherwise neither version is cached, so later reads get S3's current object. A ranged download that sends no `If-Match` can combine both versions: ranges the proxy served from the cache before it learned of the change, and ranges from S3 after. S3 returns such a mix only when the object changes during the download; through the proxy, the window lasts until the cached copy is removed. Sending `If-Match` with the object's ETag on every range prevents the mix; the AWS CLI's CRT client and boto3's transfer manager (s3transfer 0.13.0 and later) do so. Comparing the whole object's checksum after the download detects it. A lone `If-Match` naming the old ETag gets the old object where S3 would answer `412`. A download sized from a cached HEAD can be planned against the older `Content-Length`. A read naming a `versionId`, a read the proxy forwards uncached because it may name another object, and any read while the cache volume is stalled go to S3 without removing it. If the proxy cannot read the copy's cached metadata when S3's answer arrives, or cannot act on that answer within 1 second, it sends the object's reads to S3 until it has compared the two or removed the copy. If the proxy is already tracking its full share of such objects and the removal then fails, the copy can be served until its TTL. Other proxies can serve the copy until then, plus `cache.metadata_cache.refresh_interval` | GET: until `get_ttl` has passed since the entry was cached or last confirmed by S3 (default `1d`). HEAD: until `head_ttl` has passed (default `60s`). The next read after that revalidates by ETag. A client that sends a HEAD before its GET, as `aws s3 cp` does, is covered by `head_ttl`. The first HEAD after it passes revalidates with S3, and a changed ETag or length removes the cached ranges, so the following GET fetches the new object ([Scenario 3d](#scenario-3d-head-detects-object-change-range-invalidation)). A client that sends no HEAD gets no such check | Send writes through the proxy. Lower `get_ttl` and `head_ttl` for the prefix in `cache_rules.json`; `"0s"` revalidates every read. A lowered TTL reaches entries already cached, as [Settings are re-evaluated on each read](CACHING.md#settings-are-re-evaluated-on-each-read) describes | [GET TTL](#get-ttl-get_ttl), [HEAD TTL](#head-ttl-head_ttl) |
 | A caller loses access after the object was cached: an IAM or bucket policy change, a change to the object's tags where a policy condition reads them, revoked credentials, or a request carrying a non-matching `x-amz-expected-bucket-owner` | The cached object, where S3 would answer `403` | As the row above: `get_ttl` for GET, `head_ttl` for HEAD | For the prefix, set `get_ttl: "0s"` and `head_ttl: "0s"`, so every read reaches S3, including a `?partNumber=` GET, a HEAD that carries a `Range` header, and a request whose only conditional header is `If-Match` or `If-Range`. Restrict network access to the proxy. For a tag condition, the zero TTL must cover every key that can carry the tag, because cache rules match keys, not tags ([Shared cache access model](ARCHITECTURE.md#shared-cache-access-model)). The proxy refuses an expired presigned URL whatever the cache holds | [Shared cache access model](ARCHITECTURE.md#shared-cache-access-model), [Zero TTL revalidation](CACHING.md#zero-ttl-revalidation), [Request validation limitations](ARCHITECTURE.md#request-validation-limitations) |
 | An object is written through one hostname and read through another: an access point or Multi-Region Access Point and the bucket's own hostname, or two access points | The older object, or a deleted one | As the first row: `get_ttl` for GET, `head_ttl` for HEAD, including the HEAD-before-GET check | Write and read each object through the same hostname, or give the access point's key prefix a short or `"0s"` TTL | [Access points and Multi-Region Access Points](CACHING.md#access-points-and-multi-region-access-points) |
 | The origin answers a read or a revalidation from a replica that has not yet received the latest write or delete, as a Multi-Region Access Point over several buckets can | The older object, or a deleted one, which the proxy then keeps | GET: until `get_ttl` has passed since the replica's answer was cached or confirmed (default `1d`). HEAD: until `head_ttl` has passed (default `60s`) | For the key prefix, set a short `get_ttl` and `head_ttl` in a cache rule, such as `{ "pattern": "<id>.mrap/**", "get_ttl": "60s", "head_ttl": "60s" }`, or `"0s"` to check with the origin on every read | [Access points and Multi-Region Access Points](CACHING.md#access-points-and-multi-region-access-points) |
 | Another proxy sharing the cache volume acknowledges an overwrite or delete while this proxy holds the object's metadata in its RAM metadata cache | The older object's metadata, or a deleted one's, from this proxy, such as a HEAD answer | Up to `cache.metadata_cache.refresh_interval` (default `5s`) | Read after write through the proxy that took the write. Lower `cache.metadata_cache.refresh_interval` on every proxy, since each bounds only its own RAM | [RAM cache coherency](#ram-tier-coherency-contract), [Write-through ordering](CACHING.md#write-through-ordering) |
-| A key has `page_widening: true`, and a PUT, CompleteMultipartUpload or DELETE is acknowledged within one consolidation cycle of a page of that key being cached | On a widened read, the earlier object, or a deleted one, from any proxy including the one that took the write | About one consolidation cycle after the acknowledgement: `cache.shared_storage.consolidation_interval`, default `5s` | Leave `page_widening` off for keys that are read back right after they are written or deleted | [Write-through ordering](CACHING.md#write-through-ordering) |
+| A proxy caches an object, and the object changes at S3 before a consolidation cycle has recorded that copy on the cache volume | From that proxy, the older object, also after another proxy has read the newer one from S3. Until that cycle, other proxies fetch the object from S3 again rather than serve the copy, and so does that proxy for a key with `get_ttl: "0s"` | Until the next consolidation cycle of any proxy sharing the cache volume has finished: at most `cache.shared_storage.consolidation_interval` (default `5s`), plus that cycle's run time, after the proxy finished caching the object | Lower `cache.shared_storage.consolidation_interval` | [Scenario 1a](#scenario-1a-re-read-on-the-same-proxy-before-consolidation) |
+| A key has `page_widening: true`, and a PUT, CompleteMultipartUpload or DELETE is acknowledged, or a read learns from S3 that the object changed, within one consolidation cycle of a page of that key being cached | On a widened read, the earlier object, or a deleted one, from any proxy, including the one that took the write or made the read | About one consolidation cycle after the acknowledgement or the read: `cache.shared_storage.consolidation_interval`, default `5s` | Leave `page_widening` off for keys that are read back right after they are written or deleted | [Write-through ordering](CACHING.md#write-through-ordering) |
 | When a proxy acknowledges a write or delete, the invalidation does not finish within the write's cache budget (1 second, or 3 seconds for a DeleteObjects). The cache volume may be slow or unavailable, or other operations may hold the object's metadata lock, such as range fills of the object on this proxy or another. The same holds when the volume refuses both to delete the object's `.meta` file and to rewrite it | From other proxies sharing the volume: the object the write replaced or deleted. The proxy that took the write sends the key to S3 | Until that proxy's background retry lands after the volume recovers, plus `cache.metadata_cache.refresh_interval` on the other proxies. The other proxies wait on that retry only while the proxy that took the write keeps running, or has the key in `logging.local_state_dir`, and still tracks the key by name. That ends early if the proxy restarts before the retry lands and the key had no record in `logging.local_state_dir`. It also ends if the proxy ran out of room to track keys by name and sent every read to S3 instead. The other proxies can then serve the replaced or deleted object until `get_ttl` (GET, default `1d`) or `head_ttl` (HEAD, default `60s`) passes, or until the key's next write | Read after a write through the proxy that took it. Keep `logging.local_state_dir` (default `/var/lib/s3-proxy`) writable on a local file system. Alert on `cache.write_stamp_log_memory_only`, `cache.volume_stall_breaker_open` and `cache.write_stamp_retried_total`. Fix the volume's metadata-operation latency | [Write-through ordering](CACHING.md#write-through-ordering), [A slow cache volume on the write path](ERROR_HANDLING.md#8-a-slow-cache-volume-on-the-write-path-bounded-waits) |
 | A write through the proxy is sent in full, then times out, loses its connection or gets an answer cut short, and S3 applies it after the proxy has given up | The object the write replaced, from a GET or HEAD that reached S3 before S3 finished applying the write. The proxy drops its cached copy before it answers the write, so only such a request can cache the older object | GET: until `get_ttl` has passed since that GET cached it (default `1d`). HEAD: until `head_ttl` has passed (default `60s`). A later write of the key through a proxy ends it sooner | Retry the write through the proxy: a write that succeeds drops the cached copy again. Lower `get_ttl` for the prefix | [Writes the origin stops answering](ERROR_HANDLING.md#10-writes-the-origin-stops-answering) |
 | One bucket name is in use at two S3-compatible stores and the proxy cannot tell them apart: the stores share a hostname (two ports, or two transports), or the bucket's cached entries were written before the proxy recorded which store the bucket belongs to | An object, or HEAD headers, from the other store | GET: until `get_ttl` has passed since the copy was cached or last confirmed (default `1d`). HEAD: until `head_ttl` has passed (default `60s`). With a shared hostname this recurs for as long as both stores are in use | Give each store its own bucket names: that is the only way both stores are cached. Otherwise give each store its own hostname, so the bucket name binds to one of them and the other's requests are forwarded uncached. Or set `get_ttl: "0s"`, `head_ttl: "0s"` and `evaluate_conditions_from_cache: false` on the bucket, so every read is checked against the client's own store | [Cache-key note](CONFIGURATION.md#cache-key-note), [One bucket name at two origins](CACHING.md#one-bucket-name-at-two-origins), [Removing one bucket's cached data](CACHING.md#removing-one-buckets-cached-data) |
 | A proxy fronts Amazon S3 in both the commercial and GovCloud (US) partitions on one cache volume, and one bucket name exists in both | An object, or HEAD headers, from the other partition | As the row above | Use a separate cache volume for each partition, or set `get_ttl: "0s"`, `head_ttl: "0s"` and `evaluate_conditions_from_cache: false` for the shared bucket names | [What counts as one origin](CACHING.md#what-counts-as-one-origin) |
-| S3 fails with a transport error or a retryable `5xx` while the proxy revalidates a cached entry for several coalesced requests | The cached copy, which can be older than S3's current object | One failed revalidation: only the requests already queued behind it are answered from the cached copy, and the next request revalidates again. The copy is at most `get_ttl` old, counted from when the object was cached or last confirmed by S3, and is never served for a key with `get_ttl: "0s"` or for an entry a write expired | Set `get_ttl: "0s"` for keys where an error must not be answered from cache | [GET TTL](#get-ttl-get_ttl) (availability exception) |
-| A cached range file is damaged on disk | For a read the proxy assembles in memory (one cached extent smaller than `cache.disk_streaming_threshold`, 1 MiB by default, or a slice or merge of up to 8 MiB): nothing wrong, the proxy fetches from S3. For a read streamed from the cache (one extent at or above that threshold, or a larger read over several extents): the response stops partway with a connection error when the check fails. The bytes sent before it can be wrong. The check comes after a range file's last block, so a streamed response that ends before the end of its cached range can complete with damaged bytes | On each proxy, the streamed read that finds the damage and any already reading the file. That read marks the file, and later reads of it on that proxy are fetched from S3 until the range is removed or cached again. A mark lapses two minutes after the last read it turned away, so a damaged file no one reads for that long can break one more streamed read. A response that ends before the check can carry damaged bytes until a read that reaches the check finds the damage | Validate checksums in the client: a full-object GET carries the stored `x-amz-checksum-*` headers ([Header restoration on cache hits](#header-restoration-on-cache-hits) lists the exceptions). Watch `range_file_corruption_detected` on `/metrics` | [Integrity](COMPRESSION.md#integrity-every-write-is-a-checksummed-lz4-frame), [Damaged range files](../SECURITY.md#damaged-range-files) |
+| S3 fails with a transport error or a retryable `5xx` while the proxy revalidates a cached entry for several coalesced requests | The cached copy, which can be older than S3's current object | One failed revalidation: only the requests already queued behind it are answered from the cached copy, and the next request revalidates again. The copy is at most `get_ttl` old, counted from when the object was cached or last confirmed by S3, and is never served for a key with `get_ttl: "0s"`, for an entry a write expired, or to a range request whose `If-Range` does not strong-match the cached ETag | Set `get_ttl: "0s"` for keys where an error must not be answered from cache | [GET TTL](#get-ttl-get_ttl) (availability exception) |
+| A cached range file is damaged on disk | For a read the proxy assembles in memory (one cached extent smaller than `cache.disk_streaming_threshold`, 1 MiB by default, or a slice or merge of up to 8 MiB): nothing wrong, the proxy fetches from S3. For a read streamed from the cache (one extent at or above that threshold, or a larger read over several extents): the response stops partway with a connection error when the check fails, or the connection closes before any response head. The bytes sent before it can be wrong. The check comes after a range file's last block, so a streamed response that ends before the end of its cached range can complete with damaged bytes | On each proxy, the streamed read that finds the damage and any already reading the file. That read marks the file, and later reads of it on that proxy are fetched from S3 until the range is removed or cached again. A mark lapses two minutes after the last read it turned away, so a damaged file no one reads for that long can break one more streamed read. A response that ends before the check can carry damaged bytes until a read that reaches the check finds the damage | Validate checksums in the client: a full-object GET carries the stored `x-amz-checksum-*` headers ([Header restoration on cache hits](#header-restoration-on-cache-hits) lists the exceptions). Watch `range_file_corruption_detected` on `/metrics` | [Integrity](COMPRESSION.md#integrity-every-write-is-a-checksummed-lz4-frame), [Damaged range files](../SECURITY.md#damaged-range-files) |
 | Something other than the proxy writes to the cache volume | Whatever bytes and headers were written, served as the object | Until the entry is replaced, invalidated, expires or is evicted | Restrict write access to the cache volume to the proxies. The frame checksum detects accidental damage, not deliberate edits | [Trust and integrity model](ARCHITECTURE.md#trust-and-integrity-model) |
 
 Each proxy measures an entry's age on its own clock against the time recorded by the proxy that
@@ -89,8 +90,11 @@ client's original `Range` header unchanged, including suffix (`bytes=-512`) and 
 If the client sent its own `If-None-Match` or `If-Modified-Since`, the proxy does not add its own
 validators. It forwards the client's precondition, S3 evaluates it as the client intended, and the
 proxy returns S3's answer. A `304` stays a `304`, including for a request coalesced with another
-request's fetch. An expired range entry is not revalidated with the client's validator: the
-request is forwarded.
+request's fetch. Nor does the proxy add them to a range request whose `If-Range` does not
+strong-match the cached ETag, coalesced or not: S3 evaluates the client's `If-Range` and answers
+`206`, or `200` with the whole object. If S3 answers such a request with an error or does not
+answer, the request gets the error, coalesced or not, and never the cached range. An expired range entry is not revalidated with the client's
+validator: the request is forwarded.
 
 **Write-cached entries with no known `Last-Modified` are revalidated whatever their TTL.** S3's
 PutObject and CompleteMultipartUpload responses never carry `Last-Modified`, so a write-cached
@@ -119,7 +123,8 @@ however large it is. Two limits apply:
 **Availability exception: coordinated stale-if-error.** Several concurrent requests for one key can
 be coalesced behind one revalidation. When that revalidation fails with a transport error or a
 retryable upstream `5xx`, the waiting requests may be served the cached data instead of an error,
-unless a write expired the entry. It is the one case in which the proxy serves expired data without a successful validation. It does
+unless a write expired the entry or the request's `If-Range` does not strong-match the cached
+ETag. It is the one case in which the proxy serves expired data without a successful validation. It does
 not extend to `403`, `401`, signature failures or any other client error; those return the error
 to the client.
 
@@ -139,11 +144,13 @@ the client signed it. S3 judges every precondition, and the proxy acts on S3's r
   or range). The AWS CLI's CRT client takes this path, because every ranged GET of its split
   downloads carries `If-Match`, so CRT downloads of large objects fill the cache. If the object
   changed, the cache lookup drops the stale entry when the ETags differ.
-- **`304 Not Modified`**: return `304` to the client and keep the cached bytes. The proxy refreshes
-  the TTL when S3's response ETag equals the cached ETag. When they differ, the cached copy is
-  stale and is invalidated on the next miss without a conditional, because a `304` carries no body
-  to replace it with.
-- **`412 Precondition Failed`**: return `412` to the client; the cache is unchanged.
+- **`304 Not Modified`**: return `304` to the client. A `304` naming the cached ETag leaves the
+  cached copy as it was, and does not renew its TTL. A `304` naming another ETag, as when the client
+  already holds a newer version, removes the cached copy when it arrives. Nothing is cached in its
+  place, because a `304` has no body.
+- **`412 Precondition Failed`**: return `412` to the client. A `412` to an `If-Match` naming the
+  cached ETag alone shows the cached copy is out of date and removes it; any other `412` leaves the
+  cache unchanged.
 - **`403` or `401`**: return the error; the cache is unchanged, since a credentials failure is not
   a data change.
 
@@ -208,9 +215,9 @@ relayed.** The proxy sends S3 the client's request, with its `If-Match` and sign
 adds its own `If-None-Match` and `If-Modified-Since` for the cached copy, as it does for a request
 with no precondition. S3 judges the client's `If-Match` and the caller's permission, and answers an
 unchanged object with a bodyless `304`, so the response is served from cache. A changed object gets
-S3's `412`. `If-Match: *` and a list that contains the cached ETag are revalidated the same way.
-Transfer managers such as boto3's s3transfer and the CRT put `If-Match` on every ranged part of a
-split download, so each part of a cached object costs one bodyless request instead of a transfer
+S3's `412`, which removes the cached copy. `If-Match: *` and a list that contains the cached ETag
+are revalidated the same way, but a `412` to either leaves the cached copy. Transfer managers such as the CRT and boto3's transfer manager
+(s3transfer 0.13.0 and later) put `If-Match` on every ranged part of a split download, so each part of a cached object costs one bodyless request instead of a transfer
 from S3. These are forwarded as the client sent them: a HEAD, an `If-Match` naming a weak ETag or
 any other ETag, a list without the cached ETag, and every `If-Match` with
 `evaluate_conditions_from_cache: false`.
@@ -242,7 +249,8 @@ requests in three cases:
    `If-Match`. It serves the fetched bytes only when S3's response carries the cached ETag. On a
    `412` or a different ETag, it invalidates the cached object and forwards the client's original
    request to S3 as received, plus one `Via` entry, so the response's bytes, ETag and length all
-   come from one version. A presigned URL that lists `if-match` in `X-Amz-SignedHeaders` gets the
+   come from one version. On any other answer it forwards the client's request too, and removes the
+   cached object when S3's answer to it names another ETag or is a `404`. A presigned URL that lists `if-match` in `X-Amz-SignedHeaders` gets the
    ETag comparison without the added header.
 
 The proxy always preserves client-supplied conditional headers exactly. Headers it adds are
@@ -264,7 +272,7 @@ So the proxy compares the ETag the response carries with the ETag it has stored:
 |---|---|
 | ETag equal to the cached one | The cached copy is current: refresh the TTL and serve it |
 | ETag different from the cached one | The cached copy is out of date: invalidate its coverage and fetch again. Cache invalidation behavior under [Scenario 3](#scenario-3-client-conditional-headers-forwarded-to-s3) describes the one case not reached |
-| No ETag (for example `412`) | Undetermined: change nothing in the cache and pass the response through |
+| No ETag (for example `412`) | Undetermined by ETag: pass the response through. A `404`, a `416` for a range that starts inside the cached copy and a `412` to an `If-Match` naming the cached ETag still remove the cached copy |
 
 `304`, `200` and `206` all carry the origin's current ETag, so the common cases are decidable.
 Deciding from the status alone would let a crafted client conditional get out-of-date bytes served
@@ -343,7 +351,7 @@ cache:
 
 - An object cached by a PUT starts with `put_ttl`.
 - After `put_ttl`, an object still unread stays cached, and its next GET revalidates it with S3
-  before serving it, as for a read-cached object past `get_ttl`.
+  before serving it, as for a read-cached object past `get_ttl`. A `304` moves it to `get_ttl`.
 - A GET within `put_ttl` moves the entry to `get_ttl`, with a metadata-only update and no data
   copy.
 - A write-cached object is stored in the range format, so it serves range requests at once.
@@ -492,8 +500,8 @@ Client GET with If-None-Match: "old-etag"
           → forwards the whole request to S3 with ALL client headers
           → S3 evaluates the condition and responds:
              - 200 OK: object changed; return the new data, invalidate the old entry, cache the new data
-             - 304 Not Modified: return 304; refresh the TTL if the 304's ETag equals the cached one
-             - 412 Precondition Failed (If-Match / If-Unmodified-Since): return 412; cache unchanged
+             - 304 Not Modified: return 304; remove the cached entry if the 304's ETag differs
+             - 412 Precondition Failed (If-Match / If-Unmodified-Since): return 412; remove the cached entry if the If-Match named its ETag alone
           → proxy returns S3's response to the client
 ```
 
@@ -504,7 +512,8 @@ cached entry, is answered from cache instead; see
 [Default: serve `If-Match` hits from cache](#default-serve-if-match-hits-from-cache-evaluate_conditions_from_cache--true).
 The proxy forwards the client's conditional request to S3 unchanged and acts on S3's response
 alone. A client-supplied `If-Match` that produces a `412` is passed through to the client
-unchanged, and the cache is not modified.
+unchanged. When that `If-Match` names the cached ETag alone, the `412` shows the cached copy is out
+of date, and the proxy removes it.
 
 **Cache invalidation behavior.** When the proxy invalidates a cached object, it removes the
 object's metadata file and every range file that the metadata and the cache's pending journal
@@ -619,7 +628,11 @@ ranges are fetched as usual.
 When a HEAD response carries a different ETag or content length from the cached one, the proxy
 removes every range file that the key's metadata and pending journal records name, drops them and the
 object's part layout from the metadata, and expires the entry. It then clears this proxy's RAM copy of the key's
-metadata. This reaches the same ranges as the invalidation under Cache invalidation behavior in
+metadata. The HEAD's values are recorded only when its `Last-Modified` is later than the cached
+entry's, or the ETag is unchanged. A different ETag whose `Last-Modified` is earlier, equal or
+missing can be the answer to a HEAD sent before a newer write, so the proxy removes the
+entry and records nothing, and the next HEAD asks S3. A HEAD that S3 answers `404` removes the
+entry, as a GET's `404` does. This reaches the same ranges as the invalidation under Cache invalidation behavior in
 [Scenario 3](#scenario-3-client-conditional-headers-forwarded-to-s3), and misses the same one case:
 a range whose journal record has not been written yet.
 
@@ -627,10 +640,13 @@ a range whose journal record has not been written yet.
 Client HEAD → proxy forwards to S3 → S3 returns a new ETag or content length
            → proxy compares it with the cached metadata
            → mismatch: remove the range files named by the metadata and the pending
-             journal records, clear the ranges from the metadata, expire the object
-           → update the metadata with the values from the HEAD
+             journal records
+           → a new ETag whose Last-Modified is not later than the cached one's: remove
+             the entry and record nothing from the HEAD
+           → otherwise: clear the ranges from the metadata, expire the object, and
+             update the metadata with the values from the HEAD
            → clear this proxy's RAM metadata for the key
-           → the next GET fetches fresh data from S3
+           → the next HEAD or GET asks S3
 ```
 
 This stops the proxy serving stale range data when the object was overwritten between GETs.

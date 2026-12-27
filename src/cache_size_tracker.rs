@@ -5455,6 +5455,10 @@ impl CacheSizeTracker {
     )> {
         use rayon::prelude::*;
         use std::sync::atomic::{AtomicU64, Ordering};
+        // Test-only seam: lets a test hold this body open on the blocking pool. See
+        // `tests::run_scan_body_entry_gate`.
+        #[cfg(test)]
+        tests::run_scan_body_entry_gate(&self.cache_dir);
 
         let now = std::time::SystemTime::now();
         let metadata_dir = self.cache_dir.join("metadata");
@@ -8094,7 +8098,8 @@ mod tests {
     // the pass runs, so that is what is asserted — on a runtime with exactly ONE
     // worker, where a held worker means no other task can run at all.
     //
-    // It is deterministic rather than timing-sensitive. Pre-fix,
+    // It is deterministic rather than timing-sensitive, given the hold on the scan body
+    // that the test installs (explained where it is installed). Pre-fix,
     // `scan_metadata_with_shared_validator` is an `async fn` whose body contains no
     // `.await` at all, so it completes in a single poll and NEVER yields: the
     // observer task is spawned, is never polled, and the counter reads exactly 0.
@@ -8105,6 +8110,25 @@ mod tests {
     // for a wide margin rather than to be a measurement: 1,862 ticks were observed
     // on the fixed tree against 0 on the pre-fix one.
     // =====================================================================
+    /// A hook run at the start of `scan_all_metadata_blocking`, keyed by cache directory so
+    /// that one test's hook cannot stall another test's scan in the same process (`cargo
+    /// test` runs tests on threads of one process).
+    type ScanBodyHook = Arc<dyn Fn() + Send + Sync>;
+    static SCAN_BODY_ENTRY_GATE: std::sync::Mutex<Vec<(std::path::PathBuf, ScanBodyHook)>> =
+        std::sync::Mutex::new(Vec::new());
+    /// Runs the hook installed for `cache_dir`, if any. Called by the scan body under
+    /// `cfg(test)` only.
+    pub(super) fn run_scan_body_entry_gate(cache_dir: &std::path::Path) {
+        let hook = SCAN_BODY_ENTRY_GATE
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(dir, _)| dir == cache_dir)
+            .map(|(_, hook)| Arc::clone(hook));
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
     #[test]
     fn the_metadata_scan_leaves_the_async_worker_free() {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -8145,6 +8169,27 @@ mod tests {
 
                 let ticks = Arc::new(AtomicU64::new(0));
                 let observer_ticks = Arc::clone(&ticks);
+                // The scan body is held open on the blocking pool until the observer has
+                // run 100 times or 10 s pass. Without the hold, a pass rested on the scan
+                // outlasting the gap between `spawn_blocking` and the first poll of its
+                // handle. When the worker thread was descheduled across that gap, the
+                // handle was already complete at its first poll, the scan task never
+                // yielded, and the observer read 0 on the fixed code. With the hold, the
+                // observer reaches 100 only if the worker is free. On the pre-fix shape the
+                // hold runs on the worker itself, so it times out with the counter at 0 and
+                // the assertion below fails as before.
+                let gate_ticks = Arc::clone(&ticks);
+                SCAN_BODY_ENTRY_GATE.lock().unwrap().push((
+                    cache_dir.clone(),
+                    Arc::new(move || {
+                        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                        while gate_ticks.load(Ordering::Relaxed) < 100
+                            && std::time::Instant::now() < deadline
+                        {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }),
+                ));
                 let observer = tokio::spawn(async move {
                     loop {
                         observer_ticks.fetch_add(1, Ordering::Relaxed);
@@ -8158,6 +8203,10 @@ mod tests {
                     .expect("scan should succeed");
                 let observed = ticks.load(Ordering::Relaxed);
                 observer.abort();
+                SCAN_BODY_ENTRY_GATE
+                    .lock()
+                    .unwrap()
+                    .retain(|(dir, _)| *dir != cache_dir);
 
                 println!(
                     "worker availability during the scan: observer ticks={} \
@@ -8677,7 +8726,7 @@ mod tests {
         );
     }
 
-    // ── ADAPT-U5: validation is counted by the scan limiter, never gated by it ──
+    // ── Validation is counted by the scan limiter, never gated by it ──
 
     const VALIDATION_PEER: &str = "ip-10-9-9-9.internal:4242";
 

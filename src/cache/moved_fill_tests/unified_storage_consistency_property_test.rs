@@ -4,9 +4,9 @@
 //! **Feature: legacy-write-cache-removal, Property 1: Unified storage consistency**
 //! **Validates: Requirements 1.1, 1.2, 3.1**
 
-use s3_proxy::cache::CacheEvictionAlgorithm;
-use s3_proxy::cache::CacheManager;
-use s3_proxy::config::SharedStorageConfig;
+use crate::cache::CacheEvictionAlgorithm;
+use crate::cache::CacheManager;
+use crate::config::SharedStorageConfig;
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
@@ -29,7 +29,7 @@ fn create_test_cache_manager(temp_dir: &TempDir) -> CacheManager {
         0.5,                       // write_cache_percent
         true,                      // write_cache_enabled - RE-ENABLED
         Duration::from_secs(3600), // incomplete_upload_ttl
-        s3_proxy::config::MetadataCacheConfig::default(),
+        crate::config::MetadataCacheConfig::default(),
         95,                                 // eviction_trigger_percent
         80,                                 // eviction_target_percent
         true,                               // read_cache_enabled
@@ -77,7 +77,7 @@ async fn test_property_unified_storage_consistency() {
     let response_headers: HashMap<String, String> = HashMap::new();
 
     cache_manager
-        .store_put_as_write_cached_range(
+        .put_guarded_for_test(
             &cache_key,
             &test_data,
             etag.clone(),
@@ -112,7 +112,7 @@ async fn test_property_unified_storage_consistency() {
 
     let metadata_content =
         std::fs::read_to_string(&metadata_path).expect("Could not read metadata file");
-    let metadata: s3_proxy::cache_types::NewCacheMetadata =
+    let metadata: crate::cache_types::NewCacheMetadata =
         serde_json::from_str(&metadata_content).expect("Could not parse metadata");
 
     assert!(
@@ -142,7 +142,7 @@ async fn test_property_multiple_puts_use_unified_storage() {
             let response_headers: HashMap<String, String> = HashMap::new();
 
             cache_manager
-                .store_put_as_write_cached_range(
+                .put_guarded_for_test(
                     &cache_key,
                     &test_data,
                     etag,

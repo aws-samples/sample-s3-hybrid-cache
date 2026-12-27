@@ -16,7 +16,10 @@ echo "  GROUP_START_EPOCH T72 $(date +%s)"
 #   has 25 logical fields (the documented count; a bracketed timestamp, quoted strings and bare tokens each count once). T72g/T72h put the
 #   quote in the KEY under the real bucket and read the count and field 8. T72i puts it in the BUCKET segment of a path-style request and
 #   reads fields 1 and 2 (for path-style both come from the path). It is a separate request because a quote in the bucket segment was
-#   logged in some runs and not in others on 3.0.1; on 3.0.2 it is expected logged and escaped.
+#   logged in some runs and not in others on 3.0.1. From 3.1.1 create_access_log_entry (src/logging.rs) takes both fields from
+#   parse_s3_uri_for_host, which writes the bucket as its cache key spells it: every character other than a letter, a digit or
+#   -._~ is percent-encoded, so the quote is written %22 and both fields must equal t72bq<run>%22x exactly. 3.0.2 to 3.1.0 escape
+#   it as \" instead, which T72i reads as a FAIL.
 # RAW SOCKET, deliberately: the AWS CLI cannot send an invalid Host. Requests are unsigned; the proxy classifies Host before S3 sees it.
 # UNREADABLE SAFE: an unreadable status line is APPARATUS only when the control request (T72a) also failed; otherwise it is a FAIL
 #   that prints what came back (a forwarded invalid host may hang until the 10 s read bound).
@@ -114,7 +117,9 @@ print(len(f), esc(1), esc(2), esc(8))
             fi
         fi
     fi
-    # T72i: a quote in the BUCKET segment of a path-style request. Reads fields 1 (bucket_owner) and 2 (bucket), src/logging.rs:582-583.
+    # T72i: a quote in the BUCKET segment of a path-style request. Reads fields 1 (bucket_owner) and 2 (bucket), src/logging.rs:582-583,
+    #   and expects each to be the percent-encoded bucket (see the PREDICATE above).
+    T72I_WANT="t72bq${RUN_ID}%22x"
     T72I_TOKEN="t72bq${RUN_ID}"
     t72_raw "${DV_ENDPOINT_HOST}" "/${T72I_TOKEN}\"x/bobj" >/dev/null
     T72I_REC=""
@@ -131,16 +136,17 @@ print(len(f), esc(1), esc(2), esc(8))
 import re, sys
 line = sys.argv[1]
 f = re.findall(r'\[[^\]]*\]|\"(?:\\\\.|[^\"\\\\])*\"|\S+', line)
-esc = lambda i: 'yes' if len(f) >= i and '\\\\\"' in f[i-1] else 'no'
-print(len(f), esc(1), esc(2))
-" "$T72I_REC" 2>/dev/null || echo "UNREADABLE")
+want = sys.argv[2]
+same = lambda i: 'yes' if len(f) >= i and f[i-1] == want else 'no'
+print(len(f), same(1), same(2))
+" "$T72I_REC" "$T72I_WANT" 2>/dev/null || echo "UNREADABLE")
         read -r T72I_N T72I_E1 T72I_E2 <<< "$T72I_PARSE"
         if [[ "$T72I_PARSE" == "UNREADABLE" ]]; then
             apparatus "T72i: the record parser failed; the product verdict is UNKNOWN"
         elif [[ "$T72I_N" == "25" && "$T72I_E1" == "yes" && "$T72I_E2" == "yes" ]]; then
-            pass "T72i: a quote in the bucket segment is escaped as \\\" in field 1 (bucket_owner) and field 2 (bucket) of a 25-field record (src/logging.rs:582-583, sanitize_log_field :1330)"
+            pass "T72i: a quote in the bucket segment is written percent-encoded, field 1 (bucket_owner) and field 2 (bucket) are both ${T72I_WANT}, in a 25-field record (create_access_log_entry, parse_s3_uri_for_host, src/logging.rs)"
         else
-            fail "T72i: UNESCAPED or BROKEN: a quote in the bucket segment gives ${T72I_N} fields, escaped: field1=${T72I_E1} field2=${T72I_E2} (src/logging.rs:582-583); record: ${T72I_REC:0:300}"
+            fail "T72i: NOT PERCENT-ENCODED or BROKEN: a quote in the bucket segment gives ${T72I_N} fields, field1 is ${T72I_WANT}: ${T72I_E1}, field2 is ${T72I_WANT}: ${T72I_E2} (create_access_log_entry, src/logging.rs); record: ${T72I_REC:0:300}"
         fi
     fi
 fi

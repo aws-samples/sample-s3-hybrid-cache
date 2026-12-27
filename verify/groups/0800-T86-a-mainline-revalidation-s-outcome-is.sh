@@ -20,7 +20,7 @@ echo "  GROUP_START_EPOCH T86 $(date +%s)"
 #   adding up to the total's, so a build that moves both counters on one revalidation reads FAIL IDENTITY, not PASS.
 # RED ON 3.0.7: both lines FAIL NOCOUNTER (the binary publishes neither field) after the total moved.
 # FIXED LINE COUNT: two (T86a, T86b). TEARDOWN: the object's versions are deleted direct; the rules file is removed at the end of the group (cleanup() is the backstop).
-# RUN ALONE: DV_ONLY_GROUP=T86 bash deployment-verification.sh
+# RUN ALONE: DV_ONLY_GROUP=T86 bash deployment-verification.sh --allow-destructive
 T86_PROXY="${T86_PROXY:-${DV_P1}}"
 T86_KEY="$(dv_key t86/obj.bin)"
 T86_DIRECT="${DV_DIRECT_EP}"
@@ -89,7 +89,7 @@ T86RULES
         --endpoint-url "$T86_DIRECT" --region "${DV_S3_REGION}" --no-cli-pager > /dev/null 2>&1 || echo "  T86 setup: WARNING the direct seed PUT failed"
     T86_G1=$(t86_get "${WORKDIR}/t86-g1.bin")
     T86_META=""
-    for _ in $(seq 1 24); do T86_META=$(find_cache_meta "t86/obj.bin" | head -1); [[ -n "$T86_META" ]] && break; sleep 5; done
+    for _ in $(seq 1 24); do T86_META=$(dv_meta_seen "t86/obj.bin"); [[ -n "$T86_META" ]] && break; sleep 5; done
     if [[ -z "$T86_META" ]]; then
         apparatus "T86a: no .meta appeared for ${T86_KEY} within 120 s of the fill (GET #1 exit ${T86_G1}), so there is no cached entry to revalidate; product verdict UNKNOWN"
         apparatus "T86b: no .meta appeared for ${T86_KEY} within 120 s of the fill (GET #1 exit ${T86_G1}), so there is no cached entry to revalidate; product verdict UNKNOWN"

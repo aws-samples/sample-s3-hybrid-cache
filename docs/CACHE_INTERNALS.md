@@ -452,17 +452,31 @@ the read is answered from S3 and the range is cached again with an identity. A p
 entry without one is refused the same way, and consolidation discards it instead of listing it
 ([Cache integrity](../SECURITY.md#cache-integrity)). With
 [`cache.trust_unverified_ranges`](CONFIGURATION.md#ranges-with-no-file-identity) set to `true`,
-such a range is served unchecked and such an entry is consolidated, except in the two shapes in
-which an unchecked range's bytes can be wrong:
+such a range is served without the file identity check, and such an entry is consolidated. The
+exceptions are four shapes in which the proxy does not trust the range's bytes:
 
 - A range that starts at the object's first byte and ends before its last is not served, because
   its bytes could belong to another offset.
 - A range of at most 64 KiB whose bytes are an S3 error document is not served. The proxy treats
   bytes as an error document when they start with `<?xml` or `<Error>` and hold both `<Error>`
   and `<Code>` in their first 512 bytes.
+- A range recorded as uncompressed is not served from a file of another length, or from one that
+  starts as an LZ4 frame, because that file holds other bytes, such as a compressed copy of the
+  range.
+- A range whose file name is 64 lowercase hexadecimal characters before its byte range is not
+  served, because the files of another key can carry the same name
+  ([Filename conventions](#filename-conventions)).
 
-In both cases the read is answered from S3, the range is removed and its file deleted, and the
-refill is cached with an identity.
+In each case the read is answered from S3, the range is removed and its file deleted, and the
+refill is cached with an identity. A file of the wrong length, or one that starts as an LZ4
+frame, is removed as a damaged range file is, within the heal limit described under
+[`atomic_metadata`](METRICS_REFERENCE.md#atomic_metadata). A range whose own bytes start as an LZ4
+frame, such as a whole `.lz4` object, is therefore fetched from S3 once and then served from its
+refill.
+
+Whatever the setting, a read uses cached metadata only when it was stored for the key requested.
+A whole-object GET, a range GET or a HEAD also treats metadata with neither an ETag nor a
+`Last-Modified` as expired.
 
 The identity also settles two proxies caching the same range at once. When two `Add` or `Update`
 lines in one consolidation pass name the same range with different ETags, the consolidator
@@ -476,6 +490,7 @@ removes the range when neither does.
 Each cached object has:
 
 - **Metadata** (a `.meta` file in `metadata/`):
+  - Cache key: the key the document was stored for, compared with the requested key on every read
   - Object metadata: ETag, Last-Modified, Content-Length, Content-Type
   - HTTP headers
   - Range index: the cached ranges, with start, end and file path
@@ -568,7 +583,8 @@ the file is an hour old. Reads and cache scans ignore `.wtok` files: an object w
 Cache key format: `{bucket}/{object_key}`.
 
 The cache key always starts with a `{bucket}/` prefix. For path-style requests
-(`s3.{region}.amazonaws.com/{bucket}/{key}`) the bucket is taken from the first path segment; for
+(`s3.{region}.amazonaws.com/{bucket}/{key}`) the bucket is taken from the first path segment, read
+as S3 reads it (see [Object key spelling](#object-key-spelling)); for
 the virtual-hosted styles (regional, regional dualstack, accelerate, accelerate dualstack, and
 legacy global) it is extracted from the leading label of the Host header. Every style produces
 the same cache key for the same bucket and object, so cache entries are shared across
@@ -582,14 +598,15 @@ Examples:
 
 ### Object key spelling
 
-The `{object_key}` part of a cache key is the object key S3 reads from the request path, written in one spelling: unreserved characters (`A-Z a-z 0-9 - . _ ~`) and `/` as they are, every other byte as `%XX` with uppercase hex. This is the spelling AWS SDKs and the AWS CLI send. The proxy reads a path the way S3 does, so every spelling of one object gives one cache key:
+The `{object_key}` part of a cache key is the object key S3 reads from the request path, written in one spelling: unreserved characters (`A-Z a-z 0-9 - . _ ~`) and `/` as they are, every other byte as `%XX` with uppercase hex. This is the spelling AWS SDKs and the AWS CLI send; [Naming Amazon S3 objects](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html) lists the characters AWS recommends in key names. The proxy reads a path by the percent-encoding rules of [RFC 3986](https://www.rfc-editor.org/rfc/rfc3986), with the object key as one flat name, so every spelling those rules make equivalent gives one cache key:
 
-- `%XX` in either hex case is that byte, and `%2F` is `/`.
-- A literal `+` is a space. The object `a+b` is spelled `a%2Bb`, and `a+b` in a path names the object `a b`.
-- A raw byte above `0x7F` is `?`, which is how S3 stores an object written through such a path.
-- Nothing else changes: `x/../a` and `y//z` are object keys of their own.
+- `%XX` in either hex case is that byte, so `%6B` is `k`, and `%2F` inside the key is `/`.
+- Through an Amazon S3 endpoint, a literal `+` is a space, as S3 reads it. The object `a+b` is spelled `a%2Bb`, and `a+b` in a path names the object `a b`.
+- Nothing else changes: `x/../a` and `y//z` are object keys of their own, as Amazon S3 reads them. The proxy does not remove dot segments. RFC 3986 removes them, so a path holding a `.` or `..` segment is cached only through an Amazon S3 endpoint ([Period-only path segments](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html#object-key-guidelines-period-only-segments)).
 
-A write through any spelling therefore removes the copy a read cached through any other. A path S3 refuses as malformed (a `%` not followed by two hex digits) keeps its literal spelling, which no other request's key can equal. Cache rules (`cache_rules.json` patterns) match this spelling.
+A write through any of these spellings removes the copy a read cached through any other. Cache rules (`cache_rules.json` patterns) match this spelling.
+
+A path that does not name one object on every store is never cached ([Request paths sent to the origin uncached](CACHING.md#request-paths-sent-to-the-origin-uncached)). A write through one removes the cached copy under every reading of its name, except a copy cached from a different origin. Amazon S3 decodes the path before it takes the bucket, so `//my-bucket/k` and `/my-bucket%2Fk` name `k` in `my-bucket`, and reads a raw byte above `0x7F` as `?`. RFC 3986 keeps a literal `+` and a raw byte as themselves, and removes `.` and `..` segments, which a server may do before or after it decodes `%2F`. So a write through `x/../a` or `x%2F..%2Fa` to an origin other than Amazon S3 also removes the key `a`. Some stores read `\`, raw or `%5C`, as `/`, so a write through `x%5Ca` to such an origin also removes the key `x/a`.
 
 ### Access point and MRAP cache key prefixing
 
@@ -599,11 +616,13 @@ A client signs an MRAP request with SigV4A (`AWS4-ECDSA-P256-SHA256`) or SigV4. 
 
 Per the [S3 bucket naming rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucketnamingrules.html), the suffixes `-s3alias` and `.mrap` are reserved by AWS for access point alias names and cannot appear in general purpose bucket names. Every AP and MRAP cache key folder ends in one of these suffixes, so none collides with bucket-derived cache keys.
 
-Scope: the proxy caches S3 general purpose buckets only. S3 Tables buckets, S3 directory buckets and S3 Vectors buckets are not supported.
+Scope: the proxy caches S3 general purpose buckets only. A request naming a directory bucket or an S3 Tables bucket, a name ending in `--x-s3` or `--table-s3`, is forwarded uncached ([What counts as one origin](CACHING.md#what-counts-as-one-origin)). S3 Vectors buckets are not supported.
 
 **Virtual-hosted style (AP or MRAP identity in the Host header)**
 
-Regional AP hosts match `{name}-{account_id}.s3-accesspoint.{region}.amazonaws.com`. The proxy extracts `{name}-{account_id}` and appends `-s3alias` to form the cache key folder.
+Regional AP hosts match `{name}-{account_id}.s3-accesspoint.{region}.amazonaws.com`. The proxy extracts `{name}-{account_id}` and appends `-s3alias` to form the cache key folder. A host whose first label does not end in a hyphen and a 12-digit account ID names no access point and is forwarded uncached.
+Each hostname form is matched label by label, so the hostname of a general purpose bucket whose name contains `.s3-accesspoint.`, such as `my-ap-123456789012.s3-accesspoint.s3.us-east-1.amazonaws.com`, names that bucket and keys under it.
+The Region is not part of the folder. Access point names are unique within an account and Region, so the first request through an access point hostname records its Region in the folder's `_region.json`, beside the origin marker. A request through a same-named access point in another Region is forwarded uncached, and the dualstack and plain hostnames of one Region share one entry. If the proxy cannot write `_region.json`, it forwards the request uncached and tries again on the next request.
 
 MRAP hosts match `{id}.mrap.accesspoint.s3-global.amazonaws.com`. The proxy uses `{id}.mrap`, the MRAP alias, as the cache key folder.
 
@@ -622,8 +641,8 @@ MRAP (virtual-hosted):
 The reserved suffixes also prevent collisions between the two types. A regional AP identifier and an MRAP alias that happen to be the same string produce distinct cache key folders:
 
 ```text
-Regional AP: abc123-s3alias/data/file.txt
-MRAP:        abc123.mrap/data/file.txt
+Regional AP: abc-123456789012-s3alias/data/file.txt
+MRAP:        abc-123456789012.mrap/data/file.txt
 ```
 
 **Path-style requests (AP or MRAP alias in the URL path)**
@@ -657,18 +676,18 @@ Both cache key folders end with `-s3alias`, so neither collides with bucket name
 
 Regular bucket requests produce a cache key of the form `{bucket}/{object_key}`. The proxy extracts the bucket from whichever part of the request carries it for the addressing style in use:
 
-- **Path style** (`s3.{region}.amazonaws.com/{bucket}/{key}`, `s3.amazonaws.com/{bucket}/{key}`, `s3.dualstack.{region}.amazonaws.com/{bucket}/{key}`): the bucket is the first path segment.
+- **Path style** (`s3.{region}.amazonaws.com/{bucket}/{key}`, `s3.amazonaws.com/{bucket}/{key}`, `s3.dualstack.{region}.amazonaws.com/{bucket}/{key}`): the bucket is the first path segment, read as S3 reads it (see [Object key spelling](#object-key-spelling)).
 - **Regional virtual-hosted** (`{bucket}.s3.{region}.amazonaws.com/{key}`, `{bucket}.s3.dualstack.{region}.amazonaws.com/{key}`): the bucket is the leading label of the Host header. Dots are allowed in bucket names under the general purpose naming rules (`my.company.logs.s3.us-east-1.amazonaws.com` parses to bucket `my.company.logs`).
 - **S3 Transfer Acceleration** (`{bucket}.s3-accelerate.amazonaws.com/{key}`, `{bucket}.s3-accelerate.dualstack.amazonaws.com/{key}`): the bucket is the leading label of the Host header. Acceleration requires DNS-compliant bucket names, so bucket labels containing dots are rejected as malformed.
-- **Legacy global** (`{bucket}.s3.amazonaws.com/{key}`): the bucket is the leading label of the Host header.
+- **Legacy global** (`{bucket}.s3.amazonaws.com/{key}`): the bucket is the leading label of the Host header. Dots are allowed here too, so `logs.s3.s3.amazonaws.com` parses to bucket `logs.s3`.
 
 Every style produces the same cache key for the same bucket and object. A request for `my-bucket/file.txt` through path-style, regional virtual-hosted, accelerate and legacy global endpoints hits the same cache entry, so a client that uses acceleration for writes and regional virtual-hosted requests for reads (or the reverse) shares one cached copy.
 
-For non-AWS S3-compatible hostnames (MinIO, R2 and others), and any Host the proxy does not recognize as an AWS S3 endpoint, the cache key falls back to the bare normalized path, so the host contributes nothing to it. A path-style request to such a host therefore keys on its first path segment as the bucket, exactly as it does against S3, while a virtual-hosted request to such a host leaves its bucket in the Host header, where nothing reads it into the key.
+For non-AWS S3-compatible hostnames (MinIO, R2 and others), and any Host the proxy does not recognize as an AWS S3 endpoint, the cache key falls back to the bare normalized path, so the host contributes nothing to it. A path-style request to such a host therefore keys on the path's first segment as the bucket, as a canonical path to S3 does, while a virtual-hosted request to such a host leaves its bucket in the Host header, where nothing reads it into the key.
 
 Two different S3-compatible origins serving the same path therefore resolve to the same cache key, so a distinct hostname does not give a store a cache namespace of its own. The per-bucket origin marker keeps them apart instead. Each bucket's directory in the cache records the origin its entries came from, and a request for that bucket name arriving from a different origin is forwarded to its own origin and served without being cached. To give two stores a cached copy each, address them under distinct bucket names. See [One bucket name at two origins](CACHING.md#one-bucket-name-at-two-origins).
 
-The path-style access point and Multi-Region Access Point keys above are host-free in the same way: the alias in the first path segment is the bucket. Only a virtual-hosted access point or MRAP hostname contributes a prefix (`{name}-{account}-s3alias`, `{alias}.mrap`) from the Host header.
+The path-style access point and Multi-Region Access Point keys above are host-free in the same way: the alias in the first path segment is the bucket. Only a virtual-hosted access point or MRAP hostname contributes a prefix (`{name}-{account}-s3alias`, `{alias}.mrap`) from the Host header. A bucket named `{name}-{account_id}-s3alias` in any other request is forwarded uncached, because no access point alias has that form.
 
 Path resolution:
 
@@ -737,7 +756,10 @@ Metadata files: `{sanitized_object_key}.meta`
 
 - The object key is percent-encoded for file system safety.
 - Special characters (/, \, :, *, ?, ", <, >, |, %) are encoded.
-- Long keys (over 200 characters after encoding) use the BLAKE3 hash as the file name.
+- Long keys (over 200 bytes after encoding) use the 64-character hex BLAKE3 hash of the object key
+  as the file name.
+- Each `.meta` records the cache key it was stored for. A read whose key differs treats the file
+  as absent and fetches from S3, so a read never uses a `.meta` stored for another key.
 
 Range files: `{sanitized_object_key}_{start}-{end}.bin`
 
@@ -1117,10 +1139,8 @@ Fields:
 
   **Every deletion of a range file must debit, and must release the range's dedup entry.** A path
   that removes a `.bin` and does not debit leaves the figure holding bytes the disk no longer
-  has. The two write paths that replace an object's content
-  (`store_put_as_write_cached_range_with_ttl` on a re-PUT, and `store_full_object_as_range_witnessed`
-  when it supersedes partial ranges) both route through `remove_range_files` and
-  `debit_removed_ranges` for this reason.
+  has. A re-PUT, which replaces an object's content, routes through `remove_range_files_in` and
+  `debit_removed_ranges_in` in `store_streamed_write_cache_metadata` for this reason.
 
   Two rules are easy to get half-right:
 
@@ -1298,7 +1318,10 @@ Its freshness is the stalest shard's, not the current time.
 `write_cache.staged_shard_authority_age_secs` is the age the bound is judged on, and the one to
 alarm on. `write_cache.staged_authority_age_secs` is the freshest shard's age, and only answers
 whether the fold is getting anything done. `write_cache.staged_fold_shards_beyond_max_age` counts
-shards past the bound and should read zero.
+shards past the bound and should read zero. Each shard's age is read from its checkpoint on the cache
+volume. After the fleet has been stopped, both figures therefore count the stopped time until the
+fold revisits each shard, stalest first, within about 24 hours of running. Hold alarms on them for a day
+after such a restart.
 
 ## HEAD cache cleanup
 

@@ -278,9 +278,10 @@ impl DashboardServerClone {
                         .status(StatusCode::BAD_REQUEST)
                         .header("Content-Type", "application/json")
                         .header("Cache-Control", "no-cache")
-                        .body(format!(
-                            r#"{{"error": "Invalid parameters", "code": 400, "message": "{}"}}"#,
-                            validation_error.replace('"', "\\\"")
+                        .body(json_error_body(
+                            "Invalid parameters",
+                            400,
+                            &validation_error,
                         ))
                         .map_err(|e| {
                             error!("Failed to build validation error response: {}", e);
@@ -1231,7 +1232,7 @@ function renderCacheStats(data) {
             'RAM entries that expired and required a disk re-read. These count as RAM misses but may still be disk hits.')
         : '';
     const staleHandleDisplay = (data.metadata_cache?.stale_handle_errors || 0) > 0 
-        ? statWarn('Stale Handle Errors', formatNumber(data.metadata_cache?.stale_handle_errors || 0),
+        ? stat('Stale Handle Errors', formatNumber(data.metadata_cache?.stale_handle_errors || 0),
             'Stale file handles (ESTALE) seen while reading metadata files from shared storage (NFS/EFS), counting each retry. Reads that stayed stale after 3 retries were fetched from S3. Same figure as cache.metadata_read_stale_handles_total on /metrics; per-instance.')
         : '';
     const lastConsolidationDisplay = data.last_consolidation 
@@ -2256,14 +2257,15 @@ impl ApiHandler {
             Ok(entries) => entries,
             Err(e) => {
                 error!("Failed to read log files: {}", e);
-                // Return 500 with error details
+                // The detail is logged above; the body carries a fixed message.
                 return Response::builder()
                     .status(StatusCode::INTERNAL_SERVER_ERROR)
                     .header("Content-Type", "application/json")
                     .header("Cache-Control", "no-cache")
-                    .body(format!(
-                        r#"{{"error": "Failed to read log files", "code": 500, "message": "{}"}}"#,
-                        e.to_string().replace('"', "\\\"")
+                    .body(json_error_body(
+                        "Failed to read log files",
+                        500,
+                        "The log files could not be read",
                     ))
                     .map_err(|e| {
                         error!("Failed to build error response: {}", e);
@@ -3032,6 +3034,11 @@ fn displayed_hedging_enabled(rule: &crate::bucket_settings::CacheRule) -> Option
     rule.hedging_enabled
         .map(|on| on && rule.hedge_max_per_request != Some(0))
 }
+/// Build a JSON error body with `serde_json`, so quotes, backslashes and control
+/// characters in `message` are escaped.
+fn json_error_body(error: &str, code: u16, message: &str) -> String {
+    serde_json::json!({ "error": error, "code": code, "message": message }).to_string()
+}
 /// Validate log query parameters
 pub fn validate_log_params(params: &LogQueryParams) -> Option<String> {
     // Check limit bounds
@@ -3180,6 +3187,17 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A message holding a quote, a backslash and a newline still yields valid JSON that
+    /// round-trips the message.
+    #[test]
+    fn json_error_body_escapes_the_message() {
+        let message = "bad \"value\" in C:\\path\nline two";
+        let body = json_error_body("Invalid parameters", 400, message);
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("valid JSON");
+        assert_eq!(parsed["message"], message);
+        assert_eq!(parsed["code"], 400);
+        assert_eq!(parsed["error"], "Invalid parameters");
+    }
     /// A rule with `hedging_enabled: true` and `hedge_max_per_request: 0` resolves as hedging
     /// off, so the bucket stats show it off; a nonzero budget, and a rule that does not set
     /// the switch, read as before.

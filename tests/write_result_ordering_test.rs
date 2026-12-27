@@ -39,6 +39,12 @@ use s3_proxy::S3ClientApi;
 
 const AUTH: &str = "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260101/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=0000"; // gitleaks:allow
 const TEST_BOUND: Duration = Duration::from_secs(60);
+/// How long an uploaded part may take to be recorded after the client's answer: the product's
+/// own bounds added. The part's background commit first waits for the write-cache setup
+/// (`WRITE_CACHE_SETUP_BOUND`, 5 s), then runs the part finalize under its 30 s timeout
+/// (`finalize_and_record_cached_part`). A host whose disk is slow enough to exceed this has
+/// made the product give up on the part, not the fixture's fixed wait run short.
+const PART_RECORD_BOUND: Duration = Duration::from_secs(35);
 /// The proxy's upstream idle bound: longer than the origin's gap between whitespace bytes.
 const PATIENT_IDLE: Duration = Duration::from_secs(2);
 /// The proxy's upstream idle bound for the abort tests.
@@ -245,6 +251,27 @@ async fn proxy(
         cache_manager.create_configured_disk_cache_manager(),
     ));
     cache_manager.initialize().await.expect("cache init");
+    // A write waits at most `PUT_ROUTER_READ_BOUND` (250 ms) for its bucket's origin-marker
+    // claim and for the first PUT capacity snapshot, and past either it is forwarded uncached,
+    // which this fixture's staging precondition would read as a failure. Settle the claim and
+    // take the first snapshot here, as `HttpProxy` startup takes the snapshot before it serves.
+    let warm_up_bound = std::time::Duration::from_secs(30);
+    assert_ne!(
+        cache_manager
+            .origin_verdict_within(&KEY[1..], &origin_host, warm_up_bound)
+            .await,
+        s3_proxy::origin_identity::OriginVerdict::Unresolved,
+        "fixture: the bucket's origin-marker claim settles within {warm_up_bound:?}"
+    );
+    cache_manager.start_put_usage_refresher().await;
+    let warm_up_deadline = std::time::Instant::now() + warm_up_bound;
+    while cache_manager.put_capacity_usage().await.is_none() {
+        assert!(
+            std::time::Instant::now() < warm_up_deadline,
+            "fixture: no PUT capacity snapshot within {warm_up_bound:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     disk_cache_manager
         .write()
         .await
@@ -617,7 +644,7 @@ async fn finalized_complete(window_fill: bool) {
     .await;
     assert_eq!(uploaded.status, Some(StatusCode::OK), "fixture: UploadPart");
     let staging = s3_proxy::signed_put_handler::mpu_upload_dir(p.dir.path(), UPLOAD);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PART_RECORD_BOUND;
     while !part_recorded(&staging) && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

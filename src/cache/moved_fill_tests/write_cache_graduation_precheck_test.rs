@@ -12,8 +12,7 @@
 //!
 //! The `.meta` opens one cached GET makes, and the key's metadata slot-lock file opens (one per
 //! `try_acquire_lock`), are counted with an inotify watch on the file's directory.
-#[path = "common/proxy_rig.rs"]
-mod proxy_rig;
+use super::proxy_rig;
 
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -22,11 +21,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::cache::{CacheEvictionAlgorithm, CacheManager};
+use crate::config::Config;
 use bytes::Bytes;
 use hyper::StatusCode;
 use proxy_rig::{Rig, RigOptions};
-use s3_proxy::cache::{CacheEvictionAlgorithm, CacheManager};
-use s3_proxy::config::Config;
 
 const LEN: usize = 8192;
 const V2_ETAG: &str = "\"peer-staged-v2\"";
@@ -108,7 +107,7 @@ async fn peer_stage(peer: &CacheManager, key: &str, data: &[u8], etag: &str) -> 
     peer.invalidate_cache_unified_for_operation(key, "PUT")
         .await
         .expect("peer invalidation");
-    peer.store_put_as_write_cached_range(
+    peer.put_guarded_for_test(
         key,
         data,
         etag.to_string(),
@@ -398,7 +397,7 @@ struct SlotOpens {
 
 impl SlotOpens {
     fn watch(rig: &Rig, key: &str) -> Self {
-        let slot = s3_proxy::metadata_lock_manager::slot_lock_path(rig.dir.path(), key);
+        let slot = crate::metadata_lock_manager::slot_lock_path(rig.dir.path(), key);
         let dir = slot.parent().unwrap();
         // The slot directory is created on the first acquisition; the watch needs it now.
         std::fs::create_dir_all(dir).unwrap();
@@ -523,7 +522,7 @@ async fn meta_opens_per_cached_get(range: Option<&str>, fill_whole: bool) -> usi
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn meta_opens_per_cached_full_object_get() {
     let opens = meta_opens_per_cached_get(None, true).await;
-    eprintln!("W1023 .meta opens per cached full-object GET: {opens}");
+    eprintln!(".meta opens per cached full-object GET: {opens}");
     assert!(opens >= 1, "the verdict reads the disk .meta");
     assert!(
         opens <= 4,
@@ -534,7 +533,7 @@ async fn meta_opens_per_cached_full_object_get() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn meta_opens_per_cached_range_get() {
     let opens = meta_opens_per_cached_get(Some("bytes=0-1023"), false).await;
-    eprintln!("W1023 .meta opens per cached range GET: {opens}");
+    eprintln!(".meta opens per cached range GET: {opens}");
     assert!(opens >= 1, "the verdict reads the disk .meta");
     assert!(
         opens <= 4,
@@ -545,14 +544,14 @@ async fn meta_opens_per_cached_range_get() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn meta_opens_per_cached_range_get_of_whole_object() {
     let opens = meta_opens_per_cached_get(Some("bytes=0-1023"), true).await;
-    eprintln!("W1023 .meta opens per cached range GET of a whole cached object: {opens}");
+    eprintln!(".meta opens per cached range GET of a whole cached object: {opens}");
     assert!(opens >= 1, "the verdict reads the disk .meta");
 }
 
 /// The fill-visibility figures `/metrics` reports for this proxy.
 async fn fill_visibility(
-    mm: &s3_proxy::metrics::MetricsManager,
-) -> s3_proxy::metrics::FillVisibilityMetrics {
+    mm: &crate::metrics::MetricsManager,
+) -> crate::metrics::FillVisibilityMetrics {
     mm.collect_metrics()
         .await
         .fill_visibility
@@ -574,7 +573,7 @@ async fn fold_of_a_tracked_fill_counts_dropped_folded() {
     // The wiring `HttpProxy` does at start, which the rig does not: without it the fold's
     // `.meta` write reaches no `CacheManager` and nothing but the fold drops the entry.
     rig.cache_manager.set_cache_manager_in_consolidator().await;
-    let mut mm = s3_proxy::metrics::MetricsManager::new();
+    let mut mm = crate::metrics::MetricsManager::new();
     mm.set_cache_manager(Arc::clone(&rig.cache_manager));
     let path = "/bucket/tracked-fill-folded";
     let key = Rig::cache_key(path);

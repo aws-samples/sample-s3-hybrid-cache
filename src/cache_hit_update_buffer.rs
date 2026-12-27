@@ -793,26 +793,17 @@ mod tests {
         assert_eq!(result.entries_flushed, 2);
         assert_eq!(result.errors, 0);
 
-        // Verify journal file exists
-        let journal_path = temp_dir
-            .path()
-            .join("metadata")
-            .join("_journals")
-            .join("test-instance.journal");
-        assert!(journal_path.exists());
-
-        // Verify content
-        let content = tokio::fs::read_to_string(&journal_path).await.unwrap();
-        let lines: Vec<&str> = content.lines().collect();
+        // Verify the flush wrote both lines to this instance's journals
+        let lines = journal_lines(temp_dir.path(), "test-instance");
         assert_eq!(lines.len(), 2);
 
         // Parse and verify entries
-        let entry1: JournalEntry = serde_json::from_str(lines[0]).unwrap();
+        let entry1: JournalEntry = serde_json::from_str(&lines[0]).unwrap();
         assert_eq!(entry1.cache_key, "test-bucket/obj1");
         assert_eq!(entry1.operation, JournalOperation::AccessUpdate);
         assert_eq!(entry1.access_increment, Some(1));
 
-        let entry2: JournalEntry = serde_json::from_str(lines[1]).unwrap();
+        let entry2: JournalEntry = serde_json::from_str(&lines[1]).unwrap();
         assert_eq!(entry2.cache_key, "test-bucket/obj2");
         assert_eq!(entry2.operation, JournalOperation::AccessUpdate);
         assert_eq!(entry2.access_increment, Some(3));
@@ -924,14 +915,7 @@ mod tests {
                 .unwrap();
         }
         let result = buffer.force_flush().await.unwrap();
-        let journal = temp_dir
-            .path()
-            .join("metadata/_journals/test-instance.journal");
-        let content = std::fs::read_to_string(&journal).unwrap();
-        let entries: Vec<JournalEntry> = content
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
+        let entries = journal_entries(temp_dir.path(), "test-instance");
         let access: Vec<&JournalEntry> = entries
             .iter()
             .filter(|e| e.operation == JournalOperation::AccessUpdate)
@@ -1003,16 +987,7 @@ mod tests {
         );
         let result = buffer.force_flush().await.unwrap();
         assert_eq!((result.entries_flushed, result.lines_written), (HITS, 1));
-        let content = std::fs::read_to_string(
-            temp_dir
-                .path()
-                .join("metadata/_journals/test-instance.journal"),
-        )
-        .unwrap();
-        let entries: Vec<JournalEntry> = content
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
+        let entries = journal_entries(temp_dir.path(), "test-instance");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].access_increment, Some(HITS));
     }
@@ -1047,16 +1022,7 @@ mod tests {
         std::fs::remove_file(&blocker).unwrap();
         let result = buffer.force_flush().await.unwrap();
         assert_eq!((result.entries_flushed, result.lines_written), (5, 1));
-        let content = std::fs::read_to_string(
-            temp_dir
-                .path()
-                .join("metadata/_journals/test-instance.journal"),
-        )
-        .unwrap();
-        let entries: Vec<JournalEntry> = content
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
+        let entries = journal_entries(temp_dir.path(), "test-instance");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].access_increment, Some(5));
     }
@@ -1157,16 +1123,53 @@ mod tests {
         move || start + origin.elapsed()
     }
 
-    /// The journal lines `instance`'s flushes wrote under `dir`, none if it has no journal.
-    fn journal_entries(dir: &std::path::Path, instance: &str) -> Vec<JournalEntry> {
-        let path = dir.join(format!("metadata/_journals/{instance}.journal"));
-        std::fs::read_to_string(path)
-            .map(|c| {
-                c.lines()
-                    .map(|l| serde_json::from_str(l).unwrap())
+    /// `instance`'s journals under `dir`: the primary `{instance}.journal` if it exists, then each
+    /// fresh `{instance}:{nanos}.journal` in name order. A flush that finds the primary's lock busy
+    /// writes a fresh one (`journal_manager::append_lines_locked_or_fresh`), and in a shared test
+    /// process a child that another test spawns can hold that lock, so every test that reads what
+    /// its flushes wrote reads both destinations.
+    fn journal_files(dir: &std::path::Path, instance: &str) -> Vec<std::path::PathBuf> {
+        let journals = dir.join("metadata/_journals");
+        let primary = journals.join(format!("{instance}.journal"));
+        let fresh_prefix = format!("{instance}:");
+        let mut fresh: Vec<std::path::PathBuf> = std::fs::read_dir(&journals)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                            n.starts_with(&fresh_prefix) && n.ends_with(".journal")
+                        })
+                    })
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        fresh.sort();
+        std::iter::once(primary)
+            .filter(|p| p.exists())
+            .chain(fresh)
+            .collect()
+    }
+    /// The lines of `instance`'s journals under `dir`, in [`journal_files`] order.
+    fn journal_lines(dir: &std::path::Path, instance: &str) -> Vec<String> {
+        journal_files(dir, instance)
+            .iter()
+            .flat_map(|p| {
+                std::fs::read_to_string(p)
+                    .unwrap()
+                    .lines()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+    /// The journal lines `instance`'s flushes wrote under `dir`, none if it has no journal.
+    fn journal_entries(dir: &std::path::Path, instance: &str) -> Vec<JournalEntry> {
+        journal_lines(dir, instance)
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
     }
 
     /// Spawn `buffer`'s flush task on `clock`; the returned sender stops it.
@@ -1495,15 +1498,8 @@ mod tests {
             .unwrap();
         buffer.force_flush().await.unwrap();
 
-        // Verify both entries are in journal
-        let journal_path = temp_dir
-            .path()
-            .join("metadata")
-            .join("_journals")
-            .join("test-instance.journal");
-        let content = tokio::fs::read_to_string(&journal_path).await.unwrap();
-        let lines: Vec<&str> = content.lines().collect();
-        assert_eq!(lines.len(), 2);
+        // Verify both entries are in this instance's journals
+        assert_eq!(journal_lines(temp_dir.path(), "test-instance").len(), 2);
     }
 
     #[tokio::test]
@@ -1517,13 +1513,8 @@ mod tests {
         assert_eq!(result.entries_flushed, 0);
         assert_eq!(result.errors, 0);
 
-        // Journal file should not be created
-        let journal_path = temp_dir
-            .path()
-            .join("metadata")
-            .join("_journals")
-            .join("test-instance.journal");
-        assert!(!journal_path.exists());
+        // No journal file should be created
+        assert!(journal_files(temp_dir.path(), "test-instance").is_empty());
     }
 
     // Property-based tests using quickcheck
@@ -1612,17 +1603,11 @@ mod tests {
             }
 
             // Property 4: Journal file should exist with correct content
-            let journal_path = temp_dir
-                .path()
-                .join("metadata")
-                .join("_journals")
-                .join("test-instance.journal");
-
-            if !journal_path.exists() {
+            if journal_files(temp_dir.path(), "test-instance").is_empty() {
                 return TestResult::error("Journal file was not created");
             }
 
-            let content = tokio::fs::read_to_string(&journal_path).await.unwrap();
+            let content = journal_lines(temp_dir.path(), "test-instance").join("\n");
             let entry: JournalEntry = match serde_json::from_str(content.trim()) {
                 Ok(e) => e,
                 Err(e) => {

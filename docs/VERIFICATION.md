@@ -100,7 +100,8 @@ Optional inputs turn on the groups that need them. Each group in the catalog nam
 
 - `s3.copy_seed_object`, a 5 GiB object, for the CopyObject group.
 - `buckets.sse_c` and `buckets.cold`, extra test buckets, for the SSE-C and cold-start groups. Tag them like the main bucket.
-- `origins.*`, an S3-compatible server and the names of two environment variables that hold its credentials, for the groups that use a second origin. The suite never creates or deletes a bucket on it.
+- `origins.*`, an S3-compatible server and the names of two environment variables that hold its credentials, for the groups that use a second origin. The suite never creates or deletes a bucket on it. Set `origins.s3_compatible_ca_bundle` to a PEM file that signs the origin's TLS certificates, and the suite's own direct requests to its TLS endpoints verify against it with `--ca-bundle`; unset, they verify against the system trust store.
+- `origins.s3_compatible_skip_tls_verify`, default `false`. Set it to `true` for a test origin with a self-signed certificate and no CA bundle, and the suite's own direct requests to its TLS endpoints skip certificate verification. A CA bundle takes precedence.
 - `tls.enabled` and `tls.ca_file` for the TLS proxy listener, whose certificate the client must trust.
 - `cache_volume.path`, `logs.access_log_dir`, `logs.app_log_dir` and `proxy_config.file`, the paths on the client of the cache volume, the logs and `config.yaml`.
 - `mrap.*`, an existing Multi-Region Access Point over one test bucket.

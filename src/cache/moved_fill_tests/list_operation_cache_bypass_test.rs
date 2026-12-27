@@ -29,7 +29,8 @@ async fn test_list_objects_bypasses_cache() -> Result<(), Box<dyn std::error::Er
     let mut query_params: HashMap<String, String> = HashMap::new();
     query_params.insert("list-type".to_string(), "2".to_string());
 
-    let (should_bypass, op_type, _reason) = HttpProxy::should_bypass_cache(path, &query_params);
+    let (should_bypass, op_type, _reason) =
+        HttpProxy::should_bypass_cache(path, &query_params, None);
 
     assert!(
         should_bypass,
@@ -53,7 +54,8 @@ async fn test_list_object_versions_bypasses_cache() -> Result<(), Box<dyn std::e
     let mut query_params: HashMap<String, String> = HashMap::new();
     query_params.insert("versions".to_string(), "".to_string());
 
-    let (should_bypass, op_type, _reason) = HttpProxy::should_bypass_cache(path, &query_params);
+    let (should_bypass, op_type, _reason) =
+        HttpProxy::should_bypass_cache(path, &query_params, None);
 
     assert!(should_bypass, "ListObjectVersions should bypass cache");
     assert_eq!(
@@ -74,7 +76,8 @@ async fn test_list_multipart_uploads_bypasses_cache() -> Result<(), Box<dyn std:
     let mut query_params: HashMap<String, String> = HashMap::new();
     query_params.insert("uploads".to_string(), "".to_string());
 
-    let (should_bypass, op_type, _reason) = HttpProxy::should_bypass_cache(path, &query_params);
+    let (should_bypass, op_type, _reason) =
+        HttpProxy::should_bypass_cache(path, &query_params, None);
 
     assert!(should_bypass, "ListMultipartUploads should bypass cache");
     assert_eq!(
@@ -94,7 +97,8 @@ async fn test_list_buckets_bypasses_cache() -> Result<(), Box<dyn std::error::Er
     let path = "/";
     let query_params: HashMap<String, String> = HashMap::new();
 
-    let (should_bypass, op_type, _reason) = HttpProxy::should_bypass_cache(path, &query_params);
+    let (should_bypass, op_type, _reason) =
+        HttpProxy::should_bypass_cache(path, &query_params, None);
 
     assert!(should_bypass, "ListBuckets (root path) should bypass cache");
     assert_eq!(
@@ -277,7 +281,8 @@ async fn test_head_bucket_bypasses_cache() -> Result<(), Box<dyn std::error::Err
     let path = "/";
     let query_params: HashMap<String, String> = HashMap::new();
 
-    let (should_bypass, op_type, _reason) = HttpProxy::should_bypass_cache(path, &query_params);
+    let (should_bypass, op_type, _reason) =
+        HttpProxy::should_bypass_cache(path, &query_params, None);
 
     // Root path "/" should bypass cache (it's ListBuckets)
     assert!(should_bypass, "Root path should bypass cache");

@@ -28,7 +28,7 @@ echo "  GROUP_START_EPOCH T85 $(date +%s)"
 #   T85d FAIL NOCAP; T85e PASS (the restore works on any binary).
 # Runs before T46, after every other group: its two restarts reset P1's per-process counters and consume T39b's cold state.
 # FIXED LINE COUNT: five (T85a-T85e) in every state.
-# RUN ALONE: DV_ONLY_GROUP=T85 bash deployment-verification.sh
+# RUN ALONE: DV_ONLY_GROUP=T85 bash deployment-verification.sh --allow-destructive
 T85_PROXY="${T85_PROXY:-${DV_P1}}"
 T85_CFG="${T85_CFG:-${DV_FLEET_CONFIG}}"
 T85_CAP=4

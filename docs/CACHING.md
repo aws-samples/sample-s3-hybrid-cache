@@ -168,8 +168,9 @@ For example:
   age is within the new TTL.
 - Changing `read_cache_enabled` from `true` to `false` deletes the key's cached entry (range files
   and metadata) at the first GET or HEAD after the rule takes effect, then forwards the request to
-  S3. No manual cache wipe is needed. A GET that was already fetching from S3 when the rule took
-  effect can still store its response after that delete. That entry is never served while the rule
+  S3. No manual cache wipe is needed. A GET that was already fetching from S3 when that delete ran
+  does not store its response. When the key had nothing cached at that first GET or HEAD, there is
+  no delete, and such a GET can still store its response. That entry is never served while the rule
   is `false`, and a later GET or HEAD for the key deletes it.
 
 ### When the read cache is off
@@ -187,7 +188,7 @@ Client GET/HEAD → Proxy → S3 → response streamed to the client, not cached
 - The first GET or HEAD after the rule takes effect deletes the key's cached data: its range `.bin`
   files and `.meta` metadata, including the HEAD entry. Later GETs and HEADs delete whatever is
   still cached for the key, such as the response of a GET that was already fetching from S3 when
-  the rule took effect and finished storing it after the first delete.
+  the rule took effect and stored it because the key had nothing cached to delete.
 - A conditional request that `evaluate_conditions_from_cache: true` would answer from cache is
   forwarded too, and triggers the same deletion.
 
@@ -223,39 +224,78 @@ turned off.
 `x-amz-server-side-encryption-customer-key-md5`. The proxy cannot decrypt SSE-C data, and the cache
 key is the path alone. Caching plaintext fetched under one key and serving it under another key, or
 none, would leak data. The proxy forwards SSE-C requests to S3 unchanged, and S3 enforces the key
-match. Existing non-SSE-C entries for the same path stay cached. An SSE-C request to that path goes
-to S3, and S3's response decides what the client sees.
+match. An SSE-C request to a path with a cached copy goes to S3, and S3's response decides what the
+client sees. The proxy never caches an SSE-C object, so an answer naming another ETag than the
+cached copy's, or a `404`, removes that copy.
 
-**Part-scoped HEAD**: a HEAD with `partNumber` is forwarded to S3 with no cache lookup and no cache
-write, under the bypass reason `part-scoped-head`. S3 answers such a request with that part's
+**Part-scoped HEAD**: a HEAD with `partNumber` is forwarded to S3, never answered from the cache and
+never cached, under the bypass reason `part-scoped-head`. S3 answers such a request with that part's
 `Content-Length` and a `Content-Range`, but the cache key carries no query string. Caching the
 response under the whole-object key would record one part's length as the object's length, so a
 client that sizes an object from HEAD would read only that many bytes. Answering a part-scoped HEAD
 from a whole-object entry would return the object's length with no part count, so the proxy never
-looks one up.
+answers one from the cache. S3's answer carries the object's ETag, so another ETag than the cached copy's, or a
+`404`, removes the cached copy. The part's length is never recorded.
 
 **Response-header overrides**: a GET or HEAD carrying `response-cache-control`,
 `response-content-disposition`, `response-content-encoding`, `response-content-language`,
-`response-content-type` or `response-expires` is forwarded with no cache lookup and no cache write,
-under the bypass reason `response_header_override`. S3 rewrites the response headers to match the
+`response-content-type` or `response-expires` is forwarded, never answered from the cache and never
+cached, under the bypass reason `response_header_override`. S3 rewrites the response headers to match the
 query, and the cache key is the path alone, so a cached answer would hand those headers to every
-later reader of the object.
+later reader of the object. S3's answer carries the object's own ETag, so another ETag than the
+cached copy's, or a `404`, removes the cached copy.
 
 **Multi-range GETs** (`Range: bytes=0-1,5-6`): forwarded to S3 uncached, under the bypass reason
 `multi_range`. S3 ignores a multi-range `Range` and returns `200` with the whole object, and the
-proxy returns the same.
+proxy returns the same. That answer names the current ETag, so another ETag than the cached copy's,
+or a `404`, removes the cached copy.
 
 **Unrecognized query parameters**, on GET and HEAD: a request reads or fills the cache only when
-every query parameter is `versionId`, `partNumber`, `x-id` or a presigned URL authentication
-parameter (`X-Amz-Algorithm`, `X-Amz-Credential`, `X-Amz-Date`, `X-Amz-Expires`,
-`X-Amz-SignedHeaders`, `X-Amz-Signature`, `X-Amz-Security-Token`, `X-Amz-Region-Set`,
-`AWSAccessKeyId`, `Signature`, `Expires`). Any other parameter sends the request to S3 uncached,
-under the bypass reason `unrecognised_query`, so an object subresource or operation the proxy does
-not know is never cached as the object. A request with `versionId` still bypasses the cache, as
+every query parameter is `versionId`, `partNumber`, a custom access log parameter or a presigned URL
+authentication parameter. The presigned parameters are `X-Amz-Algorithm`, `X-Amz-Credential`,
+`X-Amz-Date`, `X-Amz-Expires`, `X-Amz-SignedHeaders`, `X-Amz-Signature`, `X-Amz-Security-Token`,
+`X-Amz-Region-Set`, `AWSAccessKeyId`, `Signature` and `Expires`.
+Amazon S3 ignores a query parameter whose name starts with `x-` and records it in its server access
+log, so a client can tag its requests with one
+([custom access log information](https://docs.aws.amazon.com/AmazonS3/latest/userguide/LogFormat.html#LogFormatCustom)).
+For Amazon S3 the proxy treats a name as a custom access log parameter when it starts with
+lowercase `x-`, the rest is one or more letters, digits, `-`, `.`, `_` or `~`, and the rest does not
+start with `amz` in any letter case. For any other origin the only one is `x-id`, which AWS SDKs
+append to every request. Some S3-compatible stores act on `x-` names of their own, such as Alibaba
+OSS `x-oss-process`, which returns a processed image.
+Any other parameter, including an uppercase `X-` name, an `x-amz-` or `x-amzn-` name or a
+percent-encoded name, sends the request to S3 uncached, under the bypass reason
+`unrecognised_query`. An object subresource or operation the proxy does not know is therefore never
+cached as the object. A request with `versionId` still bypasses the cache, as
 [Versioned request handling](#versioned-request-handling) describes.
+**Request headers outside S3's request syntax**, on GET and HEAD to an origin other than Amazon S3:
+a request reads or fills the cache only when every header it carries is on the list below, in any
+letter case, and its `Accept-Encoding`, if any, allows no coding other than `identity`. Any other
+request goes to the origin uncached, under the bypass reason `nonstandard_header`. Some
+S3-compatible stores answer by headers of their own: MinIO's `x-minio-extract` returns a member of a
+zip archive, and Google Cloud Storage and Alibaba OSS send compressed bytes to a client that accepts
+them. Requests to Amazon S3 are not checked.
+- S3's GetObject and HeadObject headers: `If-Match`, `If-None-Match`, `If-Modified-Since`,
+  `If-Unmodified-Since`, `If-Range`, `Range`, `x-amz-checksum-mode`, `x-amz-request-payer` and
+  `x-amz-expected-bucket-owner`
+- transport and authentication: `Host`, `Authorization`, `x-amz-date`, `x-amz-content-sha256`,
+  `x-amz-security-token`, `Date`, `Content-Length`, `Content-Type`, `Connection`, `Keep-Alive`,
+  `Proxy-Connection`, `TE`, `Expect`, `Via`, `X-Forwarded-For` and
+  `X-Forwarded-Proto`
+- SDK and tracing metadata: `User-Agent`, `x-amz-user-agent`, `x-amz-te`, `amz-sdk-invocation-id`,
+  `amz-sdk-request`, `X-Amzn-Trace-Id`, `traceparent` and `tracestate`
+- content negotiation and browser metadata: `Accept`, `Accept-Language`, `Cache-Control`, `Pragma`,
+  `Referer`, `Sec-Fetch-Site`, `Sec-Fetch-Mode`, `Sec-Fetch-Dest`, `Sec-Fetch-User`, `Sec-CH-UA`,
+  `Sec-CH-UA-Mobile`, `Sec-CH-UA-Platform`, `Priority` and `DNT`
+
+An `Accept-Encoding` is allowed when it is empty, `identity`, or a list in which every other coding,
+and `*`, has `q=0`. AWS SDKs, the AWS CLI and Mountpoint for Amazon S3 send only these headers, so
+their reads stay cached. A browser's or `curl --compressed` full-object read accepts `gzip`, so to an
+origin other than Amazon S3 it goes uncached.
 
 **Part reads are cached.** A GET with `partNumber` (GetObjectPart) is cached as a range in the
-normal range storage. It writes a real range and takes the object's length from the total in
+normal range storage. It writes a real range, or records where the part lies in a cached range of
+the same version that already holds it, and takes the object's length from the total in
 `Content-Range`, so it neither truncates a later read nor misreports the object's size. A
 `partNumber` that is not an integer from 1 to 10,000 is forwarded uncached under the bypass reason
 `invalid_part_number`, so S3 returns its own error.
@@ -265,12 +305,46 @@ normal range storage. It writes a real range and takes the object's length from 
 A `CONNECT` tunnel and the HTTPS passthrough (port 443) do not read requests, so a Select request
 sent through either reaches S3 unchanged.
 
+### Request paths sent to the origin uncached
+
+The proxy reads a request path by the percent-encoding rules of
+[RFC 3986](https://www.rfc-editor.org/rfc/rfc3986), with an S3 object key as one flat name.
+Spellings those rules treat as one name share one cache entry: hex digits in either case (`%2f`
+and `%2F`), an encoded unreserved character (`%6B` and `k`), and a reserved character inside the
+key (`%2F` and `/`, `%3B` and `;`). For Amazon S3 the proxy keeps `.` and `..` segments in the
+key, as Amazon S3 does, so `x/../a` and `a` are different keys. RFC 3986 removes those segments,
+so for any other origin a path holding one is not cached.
+
+A path that does not name one object on every store goes to the origin uncached, on every origin,
+under the bypass reason `uncacheable_path_spelling`:
+
+- a raw byte above `0x7F`, a raw `\`, or a `%` not followed by two hex digits
+- a path-style request whose bucket segment is empty (`//<bucket>/<key>`) or holds `%2F`
+  (`/<bucket>%2F<key>`)
+- a literal `+`, to an origin other than Amazon S3. Amazon S3 reads `+` as a space, and the proxy
+  caches it that way for Amazon S3.
+- a `.` or `..` segment, to an origin other than Amazon S3, in any spelling that decodes to one,
+  such as `x/%2E%2E/a` or `x%2F..%2Fa`. A store or a front end that removes these segments reads
+  `x/../a` as `a`. Amazon S3 keeps them in the key, and the proxy caches them that way for Amazon
+  S3 ([Period-only path segments](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html#object-key-guidelines-period-only-segments)).
+- a `\` spelled `%5C`, to an origin other than Amazon S3. Some stores read `\` as `/`. Amazon S3
+  keeps it in the key, and the proxy caches it that way for Amazon S3
+  ([Characters to avoid](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html#object-key-guidelines-avoid-characters)).
+
+A write through one of these paths also goes uncached, and removes the cached copy under every
+way a store can read the name, except a copy cached from a different origin. AWS SDKs and the AWS CLI encode every key so that none of these
+occurs, apart from a `.` or `..` segment or a `\` that is part of the key. A client that builds
+its own URLs stays cached when it follows
+[Naming Amazon S3 objects](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html)
+and percent-encodes every byte of the key outside `A-Z a-z 0-9 - . _ ~` and `/`.
+
 ### Cached operations
 
 - **GetObject**: a GET, with or without a `Range` header, whose query parameters are all on the
-  object-read list above.
-- **HeadObject**: a HEAD to an object path (not the root path) whose query parameters are all on
-  that list. The HEAD entry is stored in the object's `.meta` file beside the GET data, with its
+  object-read list above and, to an origin other than Amazon S3, whose headers are all on the header
+  list above.
+- **HeadObject**: a HEAD to an object path (not the root path) whose query parameters and, to an
+  origin other than Amazon S3, headers are all on those lists. The HEAD entry is stored in the object's `.meta` file beside the GET data, with its
   own TTL, `head_ttl`.
 
 ### Examples
@@ -286,6 +360,12 @@ GET /bucket/object.txt?partNumber=0                    → Bypassed (invalid_par
 GET /bucket/object.txt?response-content-type=text/html → Bypassed (response_header_override)
 GET /bucket/object.txt?uploadId=abc                    → Bypassed (ListParts)
 GET /bucket/object.txt Range: bytes=0-1,5-6            → Bypassed (multi_range)
+GET /bucket/object.txt?x-corr=1 to Amazon S3           → Cached (GetObject)
+GET /bucket/object.txt?x-corr=1 to another origin      → Bypassed (unrecognised_query)
+GET /bucket/object.txt?x-id=GetObject                  → Cached (GetObject)
+GET /bucket/object.txt Accept-Encoding: identity       → Cached (GetObject)
+GET /bucket/object.txt Accept-Encoding: gzip           → Bypassed (nonstandard_header) to another origin
+GET /bucket/a.zip/m.csv x-minio-extract: true          → Bypassed (nonstandard_header) to another origin
 HEAD /                                                 → Bypassed (HeadBucket/ListBuckets)
 HEAD /bucket/object.txt                                → Cached (HeadObject)
 HEAD /bucket/object.txt?partNumber=1                   → Bypassed (part-scoped-head)
@@ -340,6 +420,10 @@ debug, to test, or to read data that must come from S3:
 When both `Cache-Control` and `Pragma` are present, `Cache-Control` decides. When `Cache-Control`
 carries both directives, `no-store` wins. Header names and directives are matched
 case-insensitively.
+
+S3's answer to a `no-store` read is checked as any read's is: another ETag than the cached copy's,
+or a `404`, removes the cached copy. On a key whose rules turn read caching off, a read with either
+header removes the cached copy first, as any read of that key does.
 
 ### Examples
 
@@ -416,7 +500,9 @@ The proxy bypasses the cache for any GET or HEAD that carries a `versionId` quer
 reads nothing from the cache, writes nothing to it, forwards the request to S3 and returns S3's
 response. Each bypass is counted in `cache.cache_bypasses_by_reason` under `versioned_request`, and
 logged at DEBUG as `Versioned request detected, bypassing cache: path=/bucket/object`. The bypass
-is automatic and cannot be turned off. Requests without `versionId` are cached normally.
+is automatic and cannot be turned off. Requests without `versionId` are cached normally. S3's answer
+to a `versionId` request is about the version it names, so it never removes the cached copy, even
+when the request is also an SSE-C read, a part-scoped HEAD or a response-header override.
 
 ```bash
 aws s3api get-object --bucket my-bucket --key document.pdf --version-id "abc123" ./document-v1.pdf --no-cli-pager  # Bypasses the cache
@@ -460,16 +546,29 @@ and never cached. It reads no cached entry, writes none, and records no origin f
 covers:
 
 - other AWS services' hostnames, such as API Gateway and load balancers
-- S3 website endpoints, S3 Express and S3 Object Lambda
+- S3 website endpoints, S3 Express and S3 Object Lambda hostnames
 - PrivateLink `vpce` hostnames
 - the legacy `<bucket>.s3-<region>` form and the virtual-hosted FIPS form `<bucket>.s3-fips.<region>`
 - a virtual-hosted hostname containing uppercase letters
 - virtual-hosted hostnames outside `amazonaws.com`
+- any hostname under an AWS partition domain written with a trailing dot, such as
+  `<bucket>.s3.<region>.amazonaws.com.`
 
 Anyone can create a hostname under an AWS partition domain that serves arbitrary bytes. Caching
 such a response under a bucket's key would let it replace that bucket's objects for every client.
 To cache that traffic, send it to a path-style S3 endpoint instead.
-`cache.uncacheable_aws_host_bypasses_total` on `/metrics` counts requests through these hosts.
+
+A request whose bucket name ends in `--ol-s3` (an S3 Object Lambda Access Point alias), `--x-s3`
+(a directory bucket), `--op-s3` (an S3 on Outposts access point alias) or `--table-s3` (an S3
+Tables bucket) is forwarded and never cached either, in every hostname and path form and to every
+origin. AWS reserves these suffixes.
+An Object Lambda answer is the output of the access point's function, which can differ by caller,
+header and query string.
+A write through a virtual-hosted hostname containing uppercase letters removes the copy cached
+through the same hostname in lowercase, because S3 writes the same object through both. A write
+through a hostname with a trailing dot removes the copy cached through the hostname without it.
+`cache.uncacheable_aws_host_bypasses_total` on `/metrics` counts requests through these hosts and
+requests naming these buckets.
 
 In forward-proxy mode the proxy keys a request on its request-target host, while S3 answers from
 the bucket the `Host` header names. The proxy therefore answers `400 InvalidRequest` to a
@@ -478,8 +577,8 @@ and to any request carrying more than one `Host` header. A port written as `:80`
 count as the same. A client that builds both from one URL, as the AWS CLI does, is unaffected.
 
 Any other host is an origin of its own, identified by its hostname alone: `store-a.example.com` and
-`store-b.example.com` are two origins. The port and the transport are not part of the identity, so
-one host reached on two ports is one origin. The [cache-key note](CONFIGURATION.md#cache-key-note)
+`store-b.example.com` are two origins. The port, the transport and a trailing dot are not part of
+the identity, so one host reached on two ports, or written `store-a.example.com.`, is one origin. The [cache-key note](CONFIGURATION.md#cache-key-note)
 covers the matching consequence for cache keys.
 
 To make two stores on one host separate origins, give one of them a second DNS name that the
@@ -517,14 +616,18 @@ object, or HEAD headers, from the other store for up to `get_ttl` (GET) or `head
 ### A bucket that holds entries but no recorded origin
 
 The proxy records a bucket's origin the first time it handles a cacheable request for the bucket,
-so a bucket directory can hold cached entries with no recorded origin yet. Removing a bucket's
+or one of the uncached reads described below, so a bucket directory can hold cached entries with
+no recorded origin yet. Removing a bucket's
 `_origin.json` file is part of removing its cached data.
 [Upgrading to 3.0.0](UPGRADING.md#upgrading-to-300) covers the upgrade that leaves buckets in this
 state.
 
 From that state, the next cacheable request claims the bucket, and the entries already on the
 volume are attributed to the origin that request came from. They are then served to that origin's
-clients as its own, as ordinary cache hits that return whatever is on the volume. If the bucket
+clients as its own, as ordinary cache hits that return whatever is on the volume. A `no-store`
+read, an SSE-C read, a response-header override or a part-scoped HEAD of an object cached in the
+bucket claims it too, unless the read names a `versionId`. S3's answer to such a read can then
+remove the object. If the bucket
 name is in use at two origins and those entries came from the other one, the claiming origin's
 clients are served bytes their own origin never returned. Requests from the origin that did not
 claim the bucket are forwarded uncached from then on. The entries already on the volume, including
@@ -580,9 +683,17 @@ different origins and serve each other's entries.
 A request through an access point or Multi-Region Access Point hostname is cached under that access
 point, not under the bucket behind it ([cache-key forms](CONFIGURATION.md#cache-key-forms)). The
 proxy holds no AWS credentials, so it cannot look up which bucket an access point fronts. A write
-through one hostname therefore does not remove copies cached through another. After a PUT or DELETE
+through one hostname therefore does not remove copies cached through another, except between
+same-named access points in two Regions (below). After a PUT or DELETE
 through the bucket hostname, a copy cached through an access point is served until its TTL passes.
 The same holds in reverse and between two access points.
+
+Access points of one name in one account but in two Regions are two resources. The proxy
+caches the name for the Region of the first request through it, and forwards requests through the
+other Region's access point uncached, counted in `cache.origin_marker_mismatch_bypasses_total`.
+A write through either Region's access point removes the copy the two share.
+To cache both, read one of them through its access point alias, which has a cache key of its
+own.
 
 To keep reads current, do one of these:
 
@@ -684,8 +795,17 @@ The proxy invalidates a key's cached entry when:
 
 1. A HEAD, or a revalidation after `get_ttl`, gets a different ETag or Last-Modified from S3, or S3
    returns another version while the proxy fills a gap in a partly cached range. A cache-miss GET
-   that receives another version serves it to the client and removes the cached entry, or replaces
-   it when the GET caches the whole object.
+   that receives another version serves it to the client and removes the cached entry when S3's
+   answer arrives, whether or not the GET's bytes are then cached. The GET's version is cached in
+   its place only when its `Last-Modified` is later than the cached entry's. A HEAD that names
+   another version is recorded under the same rule; otherwise the entry is removed. A `404` to a
+   cache-miss GET or a HEAD removes the entry too, and so does a `416` for a range that starts
+   inside the cached object. So does a `304` naming another ETag than the cached one, to a GET or
+   HEAD carrying the client's own `If-None-Match` or `If-Modified-Since`. The same answers remove
+   the entry after a read the proxy forwards without caching. That covers `no-store`, a multi-range
+   GET, a ranged HEAD past `head_ttl`, a response-header override, a part-scoped HEAD, an SSE-C read
+   and a cached read the proxy cannot serve. A `versionId` read, and any read while the cache
+   volume is stalled, leave the entry.
 2. A PUT to the key arrives: the new upload replaces the old entry (see
    [Conflict handling](#conflict-handling)).
 3. A CompleteMultipartUpload to the key completes: the completed object replaces the old entry.
@@ -814,11 +934,12 @@ A write-cached PUT or CompleteMultipartUpload works like this:
 RAM metadata cache for a short time: an answer from it, such as a HEAD, can be up to
 `cache.metadata_cache.refresh_interval` (default `5s`) old.
 [RAM cache coherency](CACHE_FRESHNESS.md#ram-tier-coherency-contract) has the details.
-**Keys with `page_widening: true` can serve the older object just after an acknowledged write.**
-A widened read can serve a page that was cached just before a PUT, CompleteMultipartUpload or
-DELETE was acknowledged. It can do so on any proxy, including the one that took the write, until
-the next consolidation cycle records the write (`cache.shared_storage.consolidation_interval`,
-default `5s`). Step 2 above and the paragraph on GET and HEAD misses below describe keys without
+**Keys with `page_widening: true` can serve the older object just after an acknowledged write
+or a read that learns of a change.** A widened read can serve a page that was cached just before
+a PUT, CompleteMultipartUpload or DELETE was acknowledged, or before a read learned from S3 that
+the object changed. It can do so on any proxy, including the one that took the write or made the
+read, until the next consolidation cycle records the change
+(`cache.shared_storage.consolidation_interval`, default `5s`). Step 2 above and the paragraph on GET and HEAD misses below describe keys without
 `page_widening`.
 
 **Which version a cached range is served as.** A cached range is served under the headers of the

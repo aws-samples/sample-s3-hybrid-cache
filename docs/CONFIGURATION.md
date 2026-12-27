@@ -165,7 +165,9 @@ server:
 at once by the request and response bodies that the proxy buffers whole instead of
 streaming. Almost all of them are responses: range merges, page widening, buffered range
 serving, the recovery and tee fallbacks, and S3's answers to uploads and other writes, each asking
-S3 for at most 8 MiB, or the bucket rule's `page_size` for page widening. Each counts from before it is
+S3 for at most 8 MiB, or the bucket rule's `page_size` for page widening. The exception is the tee fallback of a
+`?partNumber=` GET that misses the cache, which holds the whole part while it copies it to the cache. A part
+that would pass the ceiling is still sent to the client in full, and is not cached. Each counts from before it is
 filled until its last byte has been sent to the client. S3's answer to a `DeleteObjects` request, up to about 4 MiB, is held while the
 result is replayed to the connection. Every upload streams, so a request body counts only on
 the small verbs other than GET and PUT, such as a `DeleteObjects` POST, which a fixed 1 MiB
@@ -309,6 +311,18 @@ When a whole-object revalidation finds that the object has changed, the proxy fe
 with the plain `Referer`. That client request then counts once as `revalidation, returned data`
 and once as `other request through a proxy`.
 
+A client can tag its requests with its own query parameter whose name starts with `x-`, such as
+`?x-trace=abc123`, as [Caching](CACHING.md) describes. To Amazon S3 the proxy caches such a request
+as it caches the same request without the parameter; to any other origin it sends it uncached. A
+read served from the cache appears only in the proxy's
+access log, whose `request_uri` field keeps the full query. S3's log records the parameter for the
+requests the proxy sends to S3: misses, revalidations and refetches.
+
+To pair each record in the proxy's access log with the S3 requests it caused, a client can add a
+unique token to each request's `User-Agent`. The proxy keeps the client's `User-Agent` on every
+request it sends to S3 for that request, revalidations and refetches included. The cache key does
+not include it, so the token changes nothing that is cached.
+
 For logs delivered to an S3 bucket, create the table that
 [Querying access logs for requests by using Amazon Athena](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-s3-access-logs-to-identify-requests.html)
 defines. In its `input.regex`, change the referrer group from `([^ ]*)` to `(\"[^\"]*\"|-)`,
@@ -400,7 +414,7 @@ cache:
 
 **Sizing `max_cache_size`.** Set it to at most 90% of the cache volume's capacity. Writes do not wait for eviction, which runs in the background, so a burst can push usage above the limit until eviction catches up; the 10% margin absorbs that. On a 100 GiB volume, set 90 GiB or less. [Eviction](EVICTION.md) describes how the limit is enforced.
 
-**`cache_dir`** is the root of the cache on disk, normally the cache volume's mount point. Its layout is described in [Cache directory structure](CACHE_INTERNALS.md#cache-directory-structure).
+**`cache_dir`** is the root of the cache on disk, normally the cache volume's mount point. Its layout is described in [Cache directory structure](CACHE_INTERNALS.md#cache-directory-structure). Put it on a case-sensitive file system, because object keys are case-sensitive. On macOS, whose default APFS volume is case-insensitive, create a case-sensitive APFS volume for it.
 
 **`eviction_algorithm`** takes `"tinylfu"`, the default and only algorithm, a simplified frequency-recency hybrid. `"lru"` is accepted as another name for it and logs a startup warning; set `"tinylfu"` or remove the field.
 
@@ -450,7 +464,7 @@ cache:
 
 **`cache.trust_unverified_ranges`** (`bool`, default `false`) applies to every bucket. A range whose cached metadata or pending journal entry records no file identity may hold another object version's bytes, and every range a 2.x release cached is such a range. At `false` the proxy refuses such a range, fetches it from S3 and caches it again with an identity, counted in [`atomic_metadata.unverified_ranges_refused`](METRICS_REFERENCE.md#atomic_metadata). It also discards a part layout that carries no version mark, as every layout a 2.x release or 3.0.0 recorded does, and fetches each of its parts from S3 once. See [Cache integrity](../SECURITY.md#cache-integrity).
 
-Set `true` only where objects are never overwritten in place outside the proxy, to keep a cache volume that a 2.x release populated warm after upgrading. `true` serves those ranges, but not part layouts: a part layout the proxy has not checked is still fetched from S3 once. It also serves ranges that a 2.x release from public 1.9.7 may have stored from an error reply. An S3 XML error reply is still refused. A non-XML error body, such as an intermediary's HTML error page or an S3-compatible origin's JSON error, is served as object data. Every other check stays on. Ranges that record a file identity are still checked, and fills of another version are still dropped. A range with no identity that starts at an object's first byte and ends before its last is still fetched again.
+Set `true` only where objects are never overwritten in place outside the proxy, to keep a cache volume that a 2.x release populated warm after upgrading. `true` serves those ranges, but not part layouts: a part layout the proxy has not checked is still fetched from S3 once. It also serves ranges that a 2.x release from public 1.9.7 may have stored from an error reply. An S3 XML error reply is still refused. A non-XML error body, such as an intermediary's HTML error page or an S3-compatible origin's JSON error, is served as object data. Every other check stays on. Ranges that record a file identity are still checked, and fills of another version are still dropped. A range with no identity that starts at an object's first byte and ends before its last is still fetched again. So is a range recorded as uncompressed whose file is not its listed length or starts as an LZ4 frame ([Range file identity](CACHE_INTERNALS.md#range-file-identity)). Ranges with no identity are fetched again for a key over 200 bytes after encoding and for a root key of 64 lowercase hexadecimal characters, because two keys can share those file names ([Filename conventions](CACHE_INTERNALS.md#filename-conventions)).
 
 ## Time-to-live (TTL) configuration
 
@@ -821,7 +835,7 @@ patterns that match every key.
 
 ### Rules are re-evaluated on each read
 
-Resolved settings are re-evaluated against the current rules on each read request, so a rule change applies to already-cached objects once the proxy has re-read the rules (see the staleness threshold and 100 ms read bound above), not only to newly written objects. Freshness is judged against the current resolved TTL: for GET, the time since the object was cached or last confirmed by a `304` from S3, against `get_ttl`; for HEAD, the time since the last HEAD refresh against `head_ttl`. A tightened TTL therefore applies to entries already cached. The stored `expires_at` still applies as well: an entry past it is revalidated before it is served. For example, tightening a key's resolved `get_ttl` from `1h` to `5m` expires cached objects once 5 minutes have passed since they were cached or last revalidated. `get_ttl: "0s"` makes a later GET revalidate against S3 once the rules are re-read. After a `304`, the next revalidation of that object happens one `get_ttl` later, not on every read. Setting `read_cache_enabled: false` stops serving the key from cache and eagerly deletes the cached entry (range files + metadata) on the first GET/HEAD after the rule takes effect. A GET that was already fetching from S3 when the rule took effect can still store its response; that entry is not served while the rule is `false`, and a later GET/HEAD for the key deletes it. No restart or manual cache wipe is required.
+Resolved settings are re-evaluated against the current rules on each read request, so a rule change applies to already-cached objects once the proxy has re-read the rules (see the staleness threshold and 100 ms read bound above), not only to newly written objects. Freshness is judged against the current resolved TTL: for GET, the time since the object was cached or last confirmed by a `304` from S3, against `get_ttl`; for HEAD, the time since the last HEAD refresh against `head_ttl`. A tightened TTL therefore applies to entries already cached. The stored `expires_at` still applies as well: an entry past it is revalidated before it is served. For example, tightening a key's resolved `get_ttl` from `1h` to `5m` expires cached objects once 5 minutes have passed since they were cached or last revalidated. `get_ttl: "0s"` makes a later GET revalidate against S3 once the rules are re-read. After a `304`, the next revalidation of that object happens one `get_ttl` later, not on every read. Setting `read_cache_enabled: false` stops serving the key from cache and eagerly deletes the cached entry (range files + metadata) on the first GET/HEAD after the rule takes effect. A GET that was already fetching from S3 when that delete ran does not store its response. When the key had nothing cached at that first GET/HEAD, there is no delete, and such a GET can still store its response; that entry is not served while the rule is `false`, and a later GET/HEAD for the key deletes it. No restart or manual cache wipe is required.
 
 ### Validation
 
@@ -1007,7 +1021,7 @@ Two fields bound a metadata lock acquisition, in different ways:
 | `lock_acquire_wait_budget` | How long a budgeted acquisition waits | `5s` (range `1s` to `300s`) |
 | `lock_max_retries` | How many times a retrying acquisition retries, which with its backoff also bounds how long it waits | `5` (range 1 to 20) |
 
-Range fills, multipart uploads cached on write, eviction and cleanup use the budget. A PUT cached on write, a whole-object cache write, the invalidations after a write, removing a cached HEAD response and repairing an entry whose ETag marks an empty object retry instead. They wait 100 ms before the first retry, doubling to at most 5 s. The default 5 retries give up after about 3.1 s and 20 after about 76 s, plus the time the attempts themselves take. Each proxy queues its own waiters for one lock and grants it to them in arrival order. Only the waiter whose turn it is tries the lock, with non-blocking attempts, so no thread waits in the kernel while another proxy holds it. A retrying operation passes its turn on between attempts. When the budget or the retries run out, the waiting operation gives up and nothing on disk has changed. A cache write that gives up, such as a range fill, is not cached and the client's response is unaffected. The invalidation that follows a write or DELETE through the proxy is retried in the background until it lands. If removing a cached HEAD response gives up, the proxy logs a warning and does not retry it. A sustained non-zero `atomic_metadata.metadata_lock_wait_budget_expired_total` means budgeted operations are giving up rather than waiting, and the budget is short for how long locks are held on your volume. `cache.metadata_lock_retry_exhausted_total` counts the retrying operations that gave up.
+Range fills, including those of a whole-object GET, multipart uploads cached on write, eviction and cleanup use the budget. A PUT cached on write, the invalidations after a write, removing a cached HEAD response and repairing an entry whose ETag marks an empty object retry instead. They wait 100 ms before the first retry, doubling to at most 5 s. The default 5 retries give up after about 3.1 s and 20 after about 76 s, plus the time the attempts themselves take. Each proxy queues its own waiters for one lock and grants it to them in arrival order. Only the waiter whose turn it is tries the lock, with non-blocking attempts, so no thread waits in the kernel while another proxy holds it. A retrying operation passes its turn on between attempts. When the budget or the retries run out, the waiting operation gives up and nothing on disk has changed. A cache write that gives up, such as a range fill, is not cached and the client's response is unaffected. The invalidation that follows a write or DELETE through the proxy is retried in the background until it lands. If removing a cached HEAD response gives up, the proxy logs a warning and does not retry it. A sustained non-zero `atomic_metadata.metadata_lock_wait_budget_expired_total` means budgeted operations are giving up rather than waiting, and the budget is short for how long locks are held on your volume. `cache.metadata_lock_retry_exhausted_total` counts the retrying operations that gave up.
 
 The proxy never takes a lock by deciding that its holder is dead, and no field enables that. A `flock` cannot go stale: the kernel releases it when the holding process exits, and the NFS server releases it when the holder's lease expires, whatever the budget. Neither EFS nor FSx states its lease duration, so size the budget from the waits you can measure. A range fill waits behind every fill of the same object queued before it, so during one large download a fill can wait many times the mean hold time, `metadata_lock_hold_time_ms_total` divided by `metadata_lock_acquisitions_successful`. A rising `atomic_metadata.metadata_lock_wait_budget_expired_total` with a short mean hold time means fills of one object are queuing for its lock. A lock released at lease expiry can also lose one metadata update; [Journal-based metadata writes](SHARED_STORAGE.md#journal-based-metadata-writes) explains when.
 
@@ -1565,6 +1579,9 @@ logging:
   access_log_flush_interval: "5s"       # default
   access_log_buffer_size: 1000          # default
 ```
+
+When the `RUST_LOG` environment variable is set, it overrides `log_level`.
+
 
 The proxy writes access logs in a format based on the [S3 server access log format](https://docs.aws.amazon.com/AmazonS3/latest/userguide/LogFormat.html); [Access log format](ACCESS_LOG_FORMAT.md) describes each field and where the two differ. `access_log_mode: all` logs every request. `cached_only` logs only the requests served from the cache, which never reach S3 and so are missing from S3's own access logs; use it when S3 server access logging is on, to avoid logging cache misses twice. `log_level` sets the detail of the application log, from `error` to `trace`; `info` is the recommended level.
 

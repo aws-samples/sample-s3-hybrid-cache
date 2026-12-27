@@ -8,6 +8,10 @@ logs mostly works. Two differences matter before you point a parser at it:
 - Seven fields are never populated and always hold a literal `-`. They exist for format
   compatibility.
 
+Each request the proxy reads gets a record. The HTTPS passthrough (port 443) and `CONNECT` tunnels
+relay encrypted bytes the proxy does not read, so their requests get none. S3 server access logs
+show those requests with the proxy's address as `remote_ip` and without the proxy's `Referer`.
+
 Application logs are a separate stream in a different format; see
 [Logging configuration](CONFIGURATION.md#logging-configuration).
 
@@ -20,7 +24,7 @@ spaces inside their brackets or quotes, so split on the delimiters rather than o
 | # | Field | Quoting | What the proxy writes |
 |---|---|---|---|
 | 1 | `bucket_owner` | | The bucket name, not an owner ID. The proxy cannot resolve a canonical owner |
-| 2 | `bucket` | | The bucket, from the `Host` for a virtual-hosted request and from the request URI's first path segment otherwise, as in the cache key. For a regional access point request it is `<name>-<account>-s3alias`, the proxy's cache-key name for the access point, not the access point's own alias. For a Multi-Region Access Point it is `<alias>.mrap` |
+| 2 | `bucket` | | The bucket, from the `Host` for a virtual-hosted request and from the request path otherwise, the bucket the cache key names. A path-style request to Amazon S3 is read as S3 reads it (see [Object key spelling](CACHE_INTERNALS.md#object-key-spelling)), so `//<bucket>/<key>` and `/<bucket>%2F<key>` both log `<bucket>`. The bucket is written as the cache key spells it, so a character other than a letter, digit or one of `-._~` is percent-encoded (a `"` in a bucket segment is logged as `%22`). For a regional access point request it is `<name>-<account>-s3alias`, the proxy's cache-key name for the access point, not the access point's own alias. For a Multi-Region Access Point it is `<alias>.mrap` |
 | 3 | `time` | `[...]` | `[19/Aug/2026:13:01:39 +0000]`, format `%d/%b/%Y:%H:%M:%S %z`, UTC |
 | 4 | `remote_ip` | | Client address as seen by the proxy |
 | 5 | `requester` | | Always `-` |

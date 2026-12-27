@@ -122,7 +122,9 @@ mod systemtime_serde {
         D: Deserializer<'de>,
     {
         let secs = u64::deserialize(deserializer)?;
-        Ok(UNIX_EPOCH + std::time::Duration::from_secs(secs))
+        UNIX_EPOCH
+            .checked_add(std::time::Duration::from_secs(secs))
+            .ok_or_else(|| serde::de::Error::custom("timestamp out of range"))
     }
 }
 
@@ -1072,6 +1074,15 @@ fn objects_as_delta(n: u64) -> i64 {
 /// Carried further, it would keep every cycle busy with its delta file, and would subtract
 /// from the figure the next validation scan re-grounds.
 const MAX_CARRIED_CUTS: u64 = 2;
+/// How long [`JournalConsolidator::shutdown`] waits for this process's eviction passes before its
+/// final flush. Inside the 15 s the shutdown coordinator gives that call, leaving room for the
+/// ledger drain ([`crate::write_ledger::STAGE_DRAIN_BOUND`]), the flushes and the final cycle.
+const SHUTDOWN_EVICTION_PASS_BOUND: Duration = Duration::from_secs(5);
+/// How long graceful shutdown waits for the request work that can credit or debit the size
+/// figure (`crate::shutdown::await_credit_work`) before its final flush. Waited for alongside
+/// [`SHUTDOWN_EVICTION_PASS_BOUND`], not after it, so the consolidator's shutdown keeps the same
+/// worst case inside the coordinator's 15 s bound.
+pub(crate) const SHUTDOWN_CREDIT_WORK_BOUND: Duration = Duration::from_secs(5);
 fn signed_apply(base: u64, delta: i64) -> (u64, u64) {
     let raw = i128::from(base) + i128::from(delta);
     let cut = if raw < 0 {
@@ -1124,6 +1135,10 @@ pub struct SizeAccumulator {
     /// delta applied before it was called: a concurrent flush that swapped those bytes has
     /// either written them or restored them by the time this one swaps.
     flush_gate: tokio::sync::Mutex<()>,
+    /// Set by [`Self::seal_after_final_flush`] once graceful shutdown has made its final flush.
+    sealed: AtomicBool,
+    /// Size changes applied after the seal. See [`Self::changes_after_final_flush`].
+    changes_after_final_flush: AtomicU64,
     /// Test seam: run once inside the next flush, after the swap and before the write. `true`
     /// fails that flush's write, so it restores the delta as a real write error does.
     #[cfg(test)]
@@ -1254,6 +1269,8 @@ impl SizeAccumulator {
             flush_sequence: AtomicU64::new(0),
             recent_ranges: Mutex::new(HashSet::new()),
             flush_gate: tokio::sync::Mutex::new(()),
+            sealed: AtomicBool::new(false),
+            changes_after_final_flush: AtomicU64::new(0),
             #[cfg(test)]
             mid_flush: Mutex::new(None),
         }
@@ -1327,6 +1344,7 @@ impl SizeAccumulator {
     fn credit_admitted(&self, start: u64, end: u64, compressed_size: u64) {
         self.delta
             .fetch_add(compressed_size as i64, Ordering::Relaxed);
+        self.note_after_final_flush("total_size credit", compressed_size as i64);
         // R12.3's admission numerators, on the branch that actually credits — so the rate
         // counts the same arrivals the accounted total does, and `add_range`'s dedup `else` arm
         // (another writer already holds these bytes) contributes nothing.
@@ -1350,6 +1368,7 @@ impl SizeAccumulator {
     pub(crate) fn add_write_cache(&self, compressed_size: u64) {
         self.write_cache_delta
             .fetch_add(compressed_size as i64, Ordering::Relaxed);
+        self.note_after_final_flush("write_cache_size credit", compressed_size as i64);
     }
 
     /// Decrement the total size delta. Called after range eviction.
@@ -1361,6 +1380,7 @@ impl SizeAccumulator {
     pub fn subtract(&self, compressed_size: u64) {
         self.delta
             .fetch_sub(compressed_size as i64, Ordering::Relaxed);
+        self.note_after_final_flush("total_size debit", -(compressed_size as i64));
         debug!(
             "SIZE_ACCUM subtract: -{} bytes, instance={}",
             compressed_size, self.instance_id
@@ -1407,6 +1427,7 @@ impl SizeAccumulator {
 
         self.delta
             .fetch_sub(compressed_size as i64, Ordering::Relaxed);
+        self.note_after_final_flush("total_size debit", -(compressed_size as i64));
         debug!(
             "SIZE_ACCUM subtract_range: -{} bytes, range={}-{}, was_tracked={}, instance={}",
             compressed_size, start, end, was_tracked, self.instance_id
@@ -1418,12 +1439,45 @@ impl SizeAccumulator {
     pub(crate) fn subtract_write_cache(&self, compressed_size: u64) {
         self.write_cache_delta
             .fetch_sub(compressed_size as i64, Ordering::Relaxed);
+        self.note_after_final_flush("write_cache_size debit", -(compressed_size as i64));
     }
 
     /// Add `n` (signed) to the pending `cached_objects` delta. Lock-free; the consolidation
     /// cycle applies it.
     pub(crate) fn add_cached_objects(&self, n: i64) {
         self.cached_objects_delta.fetch_add(n, Ordering::Relaxed);
+        self.note_after_final_flush("cached_objects change", n);
+    }
+
+    /// Mark graceful shutdown's final flush as made. Nothing in the consolidator flushes this
+    /// accumulator again, so a change applied after this is counted and logged
+    /// ([`Self::note_after_final_flush`]); only the coordinator's exit flush can still write it.
+    pub(crate) fn seal_after_final_flush(&self) {
+        self.sealed.store(true, Ordering::SeqCst);
+    }
+
+    /// Size changes (credits and debits of `total_size`, `write_cache_size` and
+    /// `cached_objects`) applied after [`Self::seal_after_final_flush`]. Zero except after a
+    /// graceful stop that some size-changing work outlived.
+    pub(crate) fn changes_after_final_flush(&self) -> u64 {
+        self.changes_after_final_flush.load(Ordering::SeqCst)
+    }
+
+    /// Count and log a size change that lands after the shutdown's final flush.
+    fn note_after_final_flush(&self, figure: &str, change: i64) {
+        if !self.sealed.load(Ordering::SeqCst) {
+            return;
+        }
+        let n = self
+            .changes_after_final_flush
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        warn!(
+            "SIZE_ACCUM {} of {:+} landed after the shutdown's final size flush (change {} since \
+             it), instance={}: the coordinator's exit flush writes it if it lands before that \
+             flush, and otherwise the figure misses it until the next validation scan",
+            figure, change, n, self.instance_id
+        );
     }
 
     /// The pending `cached_objects` delta (for testing/debugging).
@@ -1745,7 +1799,7 @@ pub struct JournalConsolidator {
     fold_limiter: Arc<Mutex<crate::scanner_limiter::ScannerLimiter>>,
     /// The K2 controller for this instance's ledger repair passes.
     repair_limiter: Arc<Mutex<crate::scanner_limiter::ScannerLimiter>>,
-    /// Set by [`Self::shutdown`]: no maintenance pass is spawned after it.
+    /// Set by [`Self::shutdown`]: no maintenance pass and no eviction pass is spawned after it.
     maintenance_stopped: Arc<AtomicBool>,
     /// The maintenance pass tasks spawned by [`Self::spawn_maintenance_passes`] and not yet
     /// reaped. Aborted by [`Self::shutdown`]; awaited by [`Self::await_maintenance_passes`].
@@ -3605,8 +3659,15 @@ enum LoadedMetadata {
         bool,
     ),
     /// An unloadable `.meta` was unlinked and no entry can create a document, so the key now
-    /// has none.
+    /// has none. Also returned when the `.meta` holds a document stored for another key that
+    /// shares the path and no entry can create one: the key has no document, and the other
+    /// key's is left as it is.
     RemovedWithoutReplacement,
+    /// The `.meta` holds a document stored for another key that shares the path
+    /// (`NewCacheMetadata::is_stored_for`), so this key's entries never fold onto it. This is
+    /// the fresh document built from the entries alone, written over the other key's. One
+    /// parseable `.meta` replaces another, so it does not credit `cached_objects`.
+    ReplacingForeign(Box<NewCacheMetadata>),
 }
 
 /// Test seam: unlink an armed key's `.meta` after validation and before the document guard,
@@ -4913,8 +4974,8 @@ impl JournalConsolidator {
                 file_name, instance_id, delta, wc_delta, objects_delta
             );
 
-            total_delta += delta;
-            total_wc_delta += wc_delta;
+            total_delta = total_delta.saturating_add(delta);
+            total_wc_delta = total_wc_delta.saturating_add(wc_delta);
             total_objects_delta = total_objects_delta.saturating_add(objects_delta);
             files_processed += 1;
 
@@ -6858,6 +6919,11 @@ impl JournalConsolidator {
     ///
     /// Spec: write-cache-accounting-and-eviction. Requirements: 3.1, 3.2
     async fn maybe_trigger_staging_eviction(&self, source: &'static str) {
+        // After shutdown's flag: a pass started now would debit the ranges it unlinks after the
+        // shutdown's last flush, and the process would exit with those debits unflushed.
+        if self.maintenance_stopped.load(Ordering::SeqCst) {
+            return;
+        }
         let cache_manager = {
             let guard = match self.cache_manager.lock() {
                 Ok(g) => g,
@@ -8045,6 +8111,10 @@ impl JournalConsolidator {
         if self.config.max_cache_size == 0 {
             return false;
         }
+        // After shutdown's flag, for the reason `maybe_trigger_staging_eviction` gives.
+        if self.maintenance_stopped.load(Ordering::SeqCst) {
+            return false;
+        }
 
         // Use provided size or read from disk.
         //
@@ -8656,6 +8726,20 @@ impl JournalConsolidator {
             .and_then(|g| g.as_ref().and_then(|w| w.upgrade()))
             .is_some_and(|cm| cm.staging_eviction_in_progress())
     }
+    /// Wait, at most `bound`, until neither eviction pass of this process is running: the read
+    /// tier's (`eviction_in_progress`) and the staging tier's. Returns `true` if one still was at
+    /// the bound.
+    pub async fn await_eviction_passes(&self, bound: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + bound;
+        while self.eviction_in_progress.load(Ordering::SeqCst) || self.staging_eviction_in_flight()
+        {
+            if tokio::time::Instant::now() >= deadline {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
 
     /// The staging tier's cumulative freed-bytes counter, or `None` when no cache manager is
     /// wired. In-process: one lock and one atomic load, no volume I/O.
@@ -8862,7 +8946,16 @@ impl JournalConsolidator {
     /// 9. Release global consolidation lock
     /// 10. Return ConsolidationCycleResult
     pub async fn run_consolidation_cycle(&self) -> Result<ConsolidationCycleResult> {
+        let result = self.run_consolidation_cycle_before_sweep().await;
+        // Every cycle, lock won or not: a peer's fold publishes this instance's `Add`s too.
+        self.journal_manager.sweep_unpublished_fills().await;
+        result
+    }
+    /// [`Self::run_consolidation_cycle`] up to its unpublished-fill sweep.
+    async fn run_consolidation_cycle_before_sweep(&self) -> Result<ConsolidationCycleResult> {
         let cycle_start = std::time::Instant::now();
+        // Before discovery reads any journal line (`UnpublishedFills::note_folded`).
+        let fold_seq = self.journal_manager.unpublished_fills().next_seq();
         // This instance's removals since the last cycle (graduations, DELETEs, overwrites, heals,
         // expiries) become its removal debits on the shared volume, before the idle check, so an
         // idle cycle still publishes them. One small rewrite, and none when nothing was removed.
@@ -9259,7 +9352,7 @@ impl JournalConsolidator {
                     // consume the entire cycle budget (Req 2.2).
                     let result = tokio::time::timeout(
                         per_key_budget,
-                        self.consolidate_object_with_files(&cache_key, key_lines),
+                        self.consolidate_object_with_files(&cache_key, key_lines, fold_seq),
                     )
                     .await;
                     (cache_key, result)
@@ -9488,7 +9581,11 @@ impl JournalConsolidator {
     /// Without this, Instance A could read entries, Instance B could read the same entries,
     /// then both would consolidate and clean up, causing entries to be lost.
     pub async fn consolidate_object(&self, cache_key: &str) -> Result<ConsolidationResult> {
-        let result = self.consolidate_object_with_files(cache_key, None).await;
+        // Before the fold reads the key's journal lines (`UnpublishedFills::note_folded`).
+        let fold_seq = self.journal_manager.unpublished_fills().next_seq();
+        let result = self
+            .consolidate_object_with_files(cache_key, None, fold_seq)
+            .await;
         self.flush_pending_tail_delta().await;
         result
     }
@@ -9576,6 +9673,7 @@ impl JournalConsolidator {
         &self,
         cache_key: &str,
         key_lines: Option<&KeyLines>,
+        fold_seq: u64,
     ) -> Result<ConsolidationResult> {
         debug!("Starting consolidation for cache key: {}", cache_key);
 
@@ -9604,7 +9702,7 @@ impl JournalConsolidator {
             }
         };
         let result = self
-            .consolidate_object_locked(cache_key, key_lines, &lock)
+            .consolidate_object_locked(cache_key, key_lines, &lock, fold_seq)
             .await;
         let volume_call = self.key_volume_call_permit().await;
         crate::metadata_lock_manager::release_off_worker_holding(lock, volume_call).await;
@@ -9672,6 +9770,7 @@ impl JournalConsolidator {
         cache_key: &str,
         key_lines: Option<&KeyLines>,
         lock: &crate::metadata_lock_manager::MetadataLock,
+        fold_seq: u64,
     ) -> Result<ConsolidationResult> {
         // Now that we hold the lock, read journal entries.
         // Use the pre-built index when available (avoids re-scanning all journal files).
@@ -9864,13 +9963,14 @@ impl JournalConsolidator {
         }
 
         // Load existing metadata or create new, using object_metadata from journal entries if available
-        let (mut metadata, healed_from, creates_document) = match self
+        let (mut metadata, healed_from, creates_document, replaces_foreign) = match self
             .load_or_create_metadata_with_journal_entries(cache_key, &valid_entries)
             .await
         {
             Ok(LoadedMetadata::Document(metadata, healed_from, created)) => {
-                (*metadata, healed_from, created)
+                (*metadata, healed_from, created, false)
             }
+            Ok(LoadedMetadata::ReplacingForeign(metadata)) => (*metadata, None, true, true),
             Ok(LoadedMetadata::RemovedWithoutReplacement) => {
                 let mut entries_to_remove = valid_entries;
                 entries_to_remove.extend(stale_entries);
@@ -9988,7 +10088,7 @@ impl JournalConsolidator {
         );
 
         // Write updated metadata to disk
-        if let Err(e) = self.write_metadata_to_disk(&metadata, lock).await {
+        if let Err(e) = self.write_metadata_to_disk(&metadata, lock, fold_seq).await {
             let error_msg = format!("Failed to write metadata: {}", e);
             warn!(
                 "Consolidation failed: cache_key={}, error={}",
@@ -10041,7 +10141,7 @@ impl JournalConsolidator {
             consolidated_entries: entries_to_remove, // Include both valid and stale entries for journal cleanup
             size_delta,
             write_cache_delta,
-            is_new_object: creates_document,
+            is_new_object: creates_document && !replaces_foreign,
         };
 
         debug!(
@@ -10096,87 +10196,6 @@ impl JournalConsolidator {
         tokio::task::spawn_blocking(move || discover_journal_keys_blocking(&journals_dir, max_keys))
             .await
             .map_err(|e| ProxyError::CacheError(format!("Journal discovery task failed: {}", e)))?
-    }
-    /// Get all journal entries for a cache key from all instance journal files
-    pub async fn get_all_entries_for_cache_key(
-        &self,
-        cache_key: &str,
-    ) -> Result<Vec<JournalEntry>> {
-        let journals_dir = self.cache_dir.join("metadata").join("_journals");
-
-        if !journals_dir.exists() {
-            return Ok(Vec::new());
-        }
-
-        let mut all_entries = Vec::new();
-
-        // Scan all journal files
-        let journal_files = std::fs::read_dir(&journals_dir).map_err(|e| {
-            ProxyError::CacheError(format!("Failed to read journals directory: {}", e))
-        })?;
-
-        for journal_entry in journal_files {
-            let journal_entry = journal_entry.map_err(|e| {
-                ProxyError::CacheError(format!("Failed to read journal directory entry: {}", e))
-            })?;
-
-            let journal_path = journal_entry.path();
-
-            if !journal_path.is_file() {
-                continue;
-            }
-
-            let file_name = match journal_path.file_name().and_then(|n| n.to_str()) {
-                Some(name) => name,
-                None => continue,
-            };
-
-            if !file_name.ends_with(".journal") {
-                continue;
-            }
-
-            // Read and filter entries for this cache key
-            match tokio::fs::read_to_string(&journal_path).await {
-                Ok(content) => {
-                    for line in content.lines() {
-                        if line.trim().is_empty() {
-                            continue;
-                        }
-                        match serde_json::from_str::<JournalEntry>(line) {
-                            Ok(entry) => {
-                                if entry.cache_key == cache_key {
-                                    all_entries.push(entry);
-                                }
-                            }
-                            Err(e) => {
-                                debug!(
-                                    "Failed to parse journal entry: file={:?}, error={}",
-                                    journal_path, e
-                                );
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    // Stale file handle and other transient errors are expected on shared storage
-                    debug!(
-                        "Failed to read journal file (get_entries): file={:?}, error={}",
-                        journal_path, e
-                    );
-                }
-            }
-        }
-
-        // Sort entries by timestamp for proper ordering
-        all_entries.sort_by_key(|a| a.timestamp);
-
-        debug!(
-            "Found {} journal entries for cache_key={} from instance journals",
-            all_entries.len(),
-            cache_key
-        );
-
-        Ok(all_entries)
     }
 
     /// Validate journal entries, categorizing them based on range file existence and age
@@ -11346,6 +11365,34 @@ impl JournalConsolidator {
     /// When creating new metadata (no existing .meta file), this function will use the `object_metadata`
     /// from the first journal entry that has it. This ensures that response_headers from the S3 response
     /// are preserved even when the .meta file is created by journal consolidation rather than directly.
+    /// The fold's starting point for a parsed `.meta`: the document, when it was stored for
+    /// `cache_key`. A document stored for another key that shares the path
+    /// (`NewCacheMetadata::is_stored_for`) is never folded onto. The entries build a fresh
+    /// document, as for an absent `.meta`, and when none can create one the other key's
+    /// document is left as it is.
+    fn loaded_document(
+        cache_key: &str,
+        metadata: NewCacheMetadata,
+        journal_entries: &[JournalEntry],
+    ) -> LoadedMetadata {
+        if metadata.is_stored_for(cache_key) {
+            return LoadedMetadata::Document(Box::new(metadata), None, false);
+        }
+        debug!(
+            "The .meta at this key's path was stored for another key; not folding onto it: \
+             cache_key={}, stored_key={}, entries={}",
+            cache_key,
+            metadata.cache_key,
+            journal_entries.len()
+        );
+        if !journal_entries.iter().any(entry_can_create_document) {
+            return LoadedMetadata::RemovedWithoutReplacement;
+        }
+        LoadedMetadata::ReplacingForeign(Box::new(Self::new_metadata_from_journal_entries(
+            cache_key,
+            journal_entries,
+        )))
+    }
     async fn load_or_create_metadata_with_journal_entries(
         &self,
         cache_key: &str,
@@ -11354,21 +11401,31 @@ impl JournalConsolidator {
         let metadata_path = self.get_metadata_file_path(cache_key)?;
 
         if self.key_path_exists(metadata_path.clone()).await {
-            // Load existing metadata
-            let content = tokio::fs::read_to_string(&metadata_path)
-                .await
-                .map_err(|e| {
-                    ProxyError::CacheError(format!("Failed to read metadata file: {}", e))
-                })?;
-
-            let parse_error = match serde_json::from_str::<NewCacheMetadata>(&content) {
-                Ok(metadata) => {
-                    return Ok(LoadedMetadata::Document(Box::new(metadata), None, false))
+            // Load existing metadata. A file whose bytes are not UTF-8 was read whole and is
+            // judged as one that does not parse.
+            let content = match tokio::fs::read_to_string(&metadata_path).await {
+                Ok(content) => Some(content),
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => None,
+                Err(e) => {
+                    return Err(ProxyError::CacheError(format!(
+                        "Failed to read metadata file: {}",
+                        e
+                    )))
                 }
-                Err(e) => e,
             };
-            // Unparseable. A legacy `CacheEntry` shape or a stable parse failure is treated as
-            // absent: it is unlinked under the slot lock the caller holds, and the entries are
+
+            let parse_error = match content
+                .as_deref()
+                .map(serde_json::from_str::<NewCacheMetadata>)
+            {
+                Some(Ok(metadata)) => {
+                    return Ok(Self::loaded_document(cache_key, metadata, journal_entries))
+                }
+                Some(Err(e)) => e.to_string(),
+                None => "stream did not contain valid UTF-8".to_string(),
+            };
+            // Unparseable. A legacy `CacheEntry` shape, a stable parse failure or bytes that are
+            // not UTF-8 are treated as absent: it is unlinked under the slot lock the caller holds, and the entries are
             // folded as for a key with no `.meta` (only a fill carrying `object_metadata`
             // creates a document). Leaving it would fail this key's consolidation every cycle.
             // A transient failure (the file changing under the read) keeps the old error, and
@@ -11380,7 +11437,7 @@ impl JournalConsolidator {
             .await
             {
                 crate::disk_cache::MetadataReadOutcome::Parsed(metadata) => {
-                    return Ok(LoadedMetadata::Document(metadata, None, false));
+                    return Ok(Self::loaded_document(cache_key, *metadata, journal_entries));
                 }
                 crate::disk_cache::MetadataReadOutcome::Corrupt { reason } => {
                     if no_document_source_for_absent_meta(journal_entries, || false) {
@@ -11521,6 +11578,7 @@ impl JournalConsolidator {
         &self,
         metadata: &NewCacheMetadata,
         _lock: &crate::metadata_lock_manager::MetadataLock,
+        fold_seq: u64,
     ) -> Result<()> {
         let metadata_path = self.get_metadata_file_path(&metadata.cache_key)?;
 
@@ -11588,6 +11646,11 @@ impl JournalConsolidator {
         if let Some(tracker) = self.fill_visibility_tracker.get() {
             tracker.note_folded(&metadata.cache_key);
         }
+        self.journal_manager.unpublished_fills().note_folded(
+            &metadata.cache_key,
+            &metadata.object_metadata.etag,
+            fold_seq,
+        );
         // The disk record changed, so this instance's RAM snapshot of it is stale. Local
         // hygiene only: a peer's RAM copy stays bounded by its own refresh_interval. The RAM
         // entry only: `invalidate_metadata_cache` would also drop the fill-visibility entry,
@@ -12135,6 +12198,43 @@ impl JournalConsolidator {
             let _ = task.await;
         }
 
+        // Step -1b: wait for the eviction passes this process started before the flag was set
+        // (the flag also stops the triggers, so the final cycle below starts none). A pass debits
+        // each range it unlinks into the accumulator, so a pass still running after the flush
+        // below leaves those debits unflushed when the process exits, and `total_size` counts
+        // bytes no longer on disk until the next validation scan. Bounded, so the flush still
+        // runs inside the coordinator's timeout.
+        //
+        // Step -1c, alongside it: wait for the request work that can credit or debit the figure
+        // (`crate::shutdown::CreditWorkInFlight`): the open caching connections, which have
+        // stopped taking new requests by now, the tasks their requests detached, the GET-miss
+        // commits and the write-cache stores and finalizes. A GET-miss commit appends its journal
+        // line and then credits its range, so one that finished after the flush below left a
+        // range the next process lists and `total_size` does not count. Bounded the same way; a
+        // change that lands after the final flush is counted and logged by the accumulator.
+        let (eviction_running, credit_work) = tokio::join!(
+            self.await_eviction_passes(SHUTDOWN_EVICTION_PASS_BOUND),
+            crate::shutdown::await_credit_work(SHUTDOWN_CREDIT_WORK_BOUND),
+        );
+        if !credit_work.is_idle() {
+            warn!(
+                "Size-changing work was still running {:?} into shutdown: {} connections or \
+                 detached request tasks, {} GET-miss commits and {} write-cache stores. A change \
+                 any of them makes after the final size flush is counted and logged",
+                SHUTDOWN_CREDIT_WORK_BOUND,
+                credit_work.request_work,
+                credit_work.get_miss_commits,
+                credit_work.pending_cache_writes
+            );
+        }
+        if eviction_running {
+            warn!(
+                "An eviction pass was still running {:?} into shutdown; the ranges it removes \
+                 after the final size flush stay in total_size until the next validation scan",
+                SHUTDOWN_EVICTION_PASS_BOUND
+            );
+        }
+
         // Step 0a: drain the Write_Ledger's two append stages, so every submission still in
         // flight receives its real outcome instead of the closed channel a dropped stage task
         // produces. A closed channel is reported as a failed append, so `record_staged_range`
@@ -12191,6 +12291,17 @@ impl JournalConsolidator {
                 // Continue with shutdown even if consolidation fails
             }
         }
+        // Step 1b: flush again. The final cycle writes to the accumulator after the flush at its
+        // start: a cut its apply carries (`atomic_update_size_delta_inner`) is subtracted there,
+        // and would otherwise be lost with the process.
+        if let Err(e) = self.size_accumulator.flush().await {
+            warn!(
+                "Failed to flush size accumulator after the final cycle on shutdown: {}",
+                e
+            );
+        }
+        // From here a size change is counted and logged as landing after the final flush.
+        self.size_accumulator.seal_after_final_flush();
 
         // Step 2: Read and log final size state from disk
         // The consolidation cycle already persisted the state, so we just log it
@@ -14501,6 +14612,13 @@ mod tests {
     // SizeState Tests
     // ============================================================================
 
+    /// A `last_consolidation` too large for `SystemTime` is a parse error, not a panic.
+    #[test]
+    fn size_state_with_an_out_of_range_last_consolidation_fails_to_parse() {
+        let mut value = serde_json::to_value(SizeState::default()).unwrap();
+        value["last_consolidation"] = serde_json::json!(u64::MAX);
+        assert!(serde_json::from_value::<SizeState>(value).is_err());
+    }
     #[test]
     fn test_size_state_default() {
         let state = SizeState::default();
@@ -17481,6 +17599,87 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
+    /// Graceful shutdown's final cycle starts no staging pass. One it started would unlink staged
+    /// range files after the shutdown's last flush, and the process would exit with their debits
+    /// in the accumulator, so `total_size` would count bytes no longer on disk until the next
+    /// validation scan (the accounting model's `seed_8_under_write_load_*` cases).
+    ///
+    /// Not vacuous: on a second volume in the same state, one ordinary cycle nudges.
+    ///
+    /// Red side: the `maintenance_stopped` check removed from `maybe_trigger_staging_eviction`;
+    /// the final cycle nudges and the count reads 1.
+    #[tokio::test]
+    async fn shutdown_starts_no_staging_pass_after_its_final_flush() {
+        let control = TempDir::new().unwrap();
+        let (consolidator, _journal_manager, cache_manager) = staging_inloop_fixture(&control);
+        write_size_state_fields(&control, 0, 1_000, 0);
+        consolidator.run_consolidation_cycle().await.unwrap();
+        assert_eq!(
+            consolidator.staging_trigger_nudges(),
+            1,
+            "FIXTURE: a cycle on this volume nudges a staging pass"
+        );
+        wait_staging_idle(&cache_manager).await;
+
+        let tmp = TempDir::new().unwrap();
+        let (consolidator, _journal_manager, cache_manager) = staging_inloop_fixture(&tmp);
+        write_size_state_fields(&tmp, 0, 1_000, 0);
+        consolidator.shutdown().await.unwrap();
+        assert_eq!(
+            consolidator.staging_trigger_nudges(),
+            0,
+            "shutdown's final cycle nudged a staging pass"
+        );
+        assert!(!cache_manager.staging_eviction_in_progress());
+    }
+    /// Graceful shutdown waits for an eviction pass this process started before it, so the
+    /// pass's debit is in the shutdown's flush rather than left in the accumulator at exit.
+    ///
+    /// Red side: the `await_eviction_passes` call removed from `shutdown`; it returns while the
+    /// pass still runs, and the pass's debit is left pending.
+    #[tokio::test]
+    async fn shutdown_flushes_the_debit_of_an_eviction_pass_in_flight() {
+        let tmp = TempDir::new().unwrap();
+        let (consolidator, _journal_manager) = barren_memo_consolidator(&tmp);
+        write_size_state(&tmp, 600);
+        consolidator
+            .eviction_in_progress
+            .store(true, Ordering::SeqCst);
+        let pass = {
+            let c = Arc::clone(&consolidator);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                c.size_accumulator.subtract(500);
+                c.eviction_in_progress.store(false, Ordering::SeqCst);
+            })
+        };
+        consolidator.shutdown().await.unwrap();
+        pass.await.unwrap();
+        assert!(
+            !consolidator.size_accumulator.has_pending_delta(),
+            "the pass's debit was left unflushed after shutdown returned"
+        );
+        assert_eq!(
+            consolidator.load_size_state().await.unwrap().total_size,
+            100
+        );
+    }
+    /// A cut the final cycle's apply carries into the accumulator is flushed before shutdown
+    /// returns. The debit lands on a zero figure, so the apply cuts 500 and carries it.
+    ///
+    /// Red side: the flush after the final cycle removed; the carried 500 is left pending.
+    #[tokio::test]
+    async fn shutdown_flushes_a_cut_its_final_cycle_carries() {
+        let tmp = TempDir::new().unwrap();
+        let (consolidator, _journal_manager) = barren_memo_consolidator(&tmp);
+        write_size_state(&tmp, 0);
+        consolidator.size_accumulator.subtract(500);
+        consolidator.shutdown().await.unwrap();
+        assert!(
+            !consolidator.size_accumulator.has_pending_delta(),
+            "the carried cut was left in the accumulator after shutdown returned"
+        );
+    }
 
     /// (c): the staging tier backs off after a pass that freed nothing, the window ends, and
     /// a pass that freed bytes leaves no window.
@@ -19070,6 +19269,15 @@ mod tests {
         assert!(!planted.exists(), "the zero-valued file must be deleted");
     }
 
+    /// Two delta files whose sum overflows `i64` saturate instead of wrapping (or panicking).
+    #[tokio::test]
+    async fn collect_deltas_saturates_an_overflowing_sum() {
+        let tmp = TempDir::new().unwrap();
+        let consolidator = graduation_test_consolidator(&tmp);
+        plant_delta_file(&tmp, "a", i64::MAX);
+        plant_delta_file(&tmp, "b", i64::MAX);
+        assert_eq!(consolidator.collect_deltas().await.delta, i64::MAX);
+    }
     /// Plant another instance's `delta_*.json` carrying `delta` bytes.
     fn plant_delta_file(tmp: &TempDir, name: &str, delta: i64) -> std::path::PathBuf {
         let dir = tmp.path().join("size_tracking");
@@ -22505,7 +22713,7 @@ mod scan_gate_tests {
             .exists()
     }
 
-    /// Put `kind`'s limiter at `k = 1` from evidence, the state U4's sampling produces when level 1
+    /// Put `kind`'s limiter at `k = 1` from evidence, the state per-visit sampling produces when level 1
     /// out-performs level 2. Without evidence the gate admits every pass, because the caller is
     /// counted in `k_max` and so `n < k` (today's behaviour).
     fn force_k_one(p: &MaintenancePasses, kind: ScanKind) {

@@ -135,13 +135,13 @@ Cached ranges from AWS CLI uploads usually sit on 8 MiB boundaries, the CLI's de
 | Scenario | What the proxy does | Result |
 |---|---|---|
 | Merged data size does not match the requested range | Logs an error and falls back to a complete S3 fetch | The client receives correct data, and the cache is updated |
-| Metadata lists a range whose file is missing or unreadable, unsigned `Range` | Marks the range missing, fetches it from S3 and caches it again | No client impact |
+| Metadata lists a range whose file is missing or unreadable, unsigned `Range` | Marks the range missing, fetches it from S3 and caches it again. An answer whose `ETag`, `Content-Length` or `Content-Range` is not that range of the cached version is dropped unread, and the client's own request is forwarded to S3. S3's answer to it removes the cached object when it names another ETag or is a `404` | No client impact |
 | The same, signed `Range` | Invalidates the whole key and forwards the client's own request to S3 | No client impact |
 | A cached range file holds fewer bytes than its metadata records | Invalidates the whole key and forwards the client's own request to S3 | The client gets S3's response instead of a `500`, and that response is cached again |
-| A cached range file fails decompression | A read assembled in memory is answered from S3. A read streamed from the cache has already started its response, so it stops partway with a connection error. A streamed response that ends before the end of its cached range can complete with damaged bytes | The damaged range is removed so the next read caches it again; until then, later reads of it on that proxy are fetched from S3 |
+| A cached range file fails decompression | A read assembled in memory is answered from S3. A read streamed from the cache cannot switch to S3. It ends early with a connection error: the client gets a short body, or sees the connection close before any response head. A streamed response that ends before the end of its cached range can complete with damaged bytes | The damaged range is removed so the next read caches it again; until then, later reads of it on that proxy are fetched from S3 |
 | Some segments merge and others fail | Falls back to fetching the complete range from S3 | The response is S3's bytes, and the cache is refreshed |
 
-Every scenario above except a streamed read that finds a damaged range file falls back to S3, so the client receives correct data even when the cache operation fails. A streamed read that finds a damaged file ends its response early with a connection error, and the bytes it sent before the check failed can be wrong. A streamed response that ends before the end of its cached range does not reach the frame's checksum, so it can complete with damaged bytes. See [When the proxy can return data that differs from S3](CACHE_FRESHNESS.md#when-the-proxy-can-return-data-that-differs-from-s3) and [Damaged range files](../SECURITY.md#damaged-range-files).
+Every scenario above except a streamed read that finds a damaged range file falls back to S3, so the client receives correct data even when the cache operation fails. A streamed read that finds a damaged file ends early with a connection error: the client gets a short body, or sees the connection close before any response head. The bytes it sent before the check failed can be wrong. A streamed response that ends before the end of its cached range does not reach the frame's checksum, so it can complete with damaged bytes. See [When the proxy can return data that differs from S3](CACHE_FRESHNESS.md#when-the-proxy-can-return-data-that-differs-from-s3) and [Damaged range files](../SECURITY.md#damaged-range-files).
 
 #### Signed `Range` requests
 
@@ -156,7 +156,7 @@ A client whose SigV4 `SignedHeaders` lists `range` must reach S3 with that heade
 
 Invalidating the whole key drops its range files and its metadata through the same accounted path a version change takes, so the cache size stays correct. Every one of these cases answers the client from S3 rather than with a `500` or `502`. The hole fetcher itself refuses a signed `Range`, so a caller that missed one of the routes above still cannot send a rewritten header.
 
-The proxy checks range data from an upstream response before storing it. A body shorter than the requested range is stored as a shorter range when S3's `Content-Range`, or a `200` carrying the whole object from byte 0, shows that the object ends there. A streamed body cut short under a matching `Content-Range` is still stored as a shorter range when at least `cache.partial_range_commit_ratio` (default `0.5`) of the requested bytes arrived in order; see [Cache safety](CONNECTION_POOLING.md#cache-safety). Any other short body is not stored, and a range without an `ETag` is never stored over metadata that has one.
+The proxy checks range data from an upstream response before storing it. A buffered body shorter than the requested range is stored as a shorter range when S3's `Content-Range`, or a `200` carrying the whole object from byte 0, shows that the object ends there. A streamed body is written under the requested range. If it ends early, because the object ends there or the transfer was cut short, it is stored as a shorter range when at least `cache.partial_range_commit_ratio` (default `0.5`) of the requested bytes arrived ([Cache safety](CONNECTION_POOLING.md#cache-safety)). Any other short body is not stored, and a range without an `ETag` is never stored over metadata that has one.
 
 #### Fetching and memory
 
@@ -197,14 +197,14 @@ Part number requests
 
 ### Part number cache
 
-The proxy caches GetObject requests that carry a `partNumber` query parameter, storing each part as a range of the object.
+The proxy caches GetObject requests that carry a `partNumber` query parameter, serving each part from a cached range of the object that holds its bytes.
 
 1. **Detection**: a GET with `partNumber` is a GetObjectPart request.
 2. **Part range**: S3's `Content-Range` and `x-amz-mp-parts-count` headers give the part's exact byte range.
-3. **Storage**: the part is stored as a range, with the same storage and compression as any other range.
-4. **Lookup**: a later request for the same part number finds its byte range in the object's `part_ranges` map and is served from the cache when that range is cached. A layout without the version mark that [Part range storage](#part-range-storage) describes is discarded on its first read, and each of its parts is fetched from S3 once. With `cache.trust_unverified_ranges: true` the layout is kept ([What guards against it](../SECURITY.md#what-guards-against-it)).
+3. **Storage**: the part is stored as a range, with the same storage and compression as any other range. When a cached range of the same version begins with the part's bytes, for example part 1 of the whole object a GET cached, the proxy records the part's byte range and stores no second copy. Any other part is stored as its own range, because a range file is decoded from its first byte.
+4. **Lookup**: a later request for the same part number finds its byte range in the object's `part_ranges` map and is served from the cache when a cached range holds it, preferring a range that begins with the part. So a part hit normally decodes only the part's own bytes. When a part's own range file is gone and only a larger range holds it, the proxy holds only the part's bytes in memory but decodes that range's file from its start, so a part further into the range takes longer to serve. A layout without the version mark that [Part range storage](#part-range-storage) describes is discarded on its first read, and each of its parts is fetched from S3 once. With `cache.trust_unverified_ranges: true` the layout is kept ([What guards against it](../SECURITY.md#what-guards-against-it)).
 
-Parts use the full object's cache key (`{bucket}/{object_key}`) and are stored as ranges at their byte offsets. Parts of different sizes are supported, and the cached response keeps S3's response headers. [Part caching](#part-caching) describes how part ranges are recorded.
+Parts use the full object's cache key (`{bucket}/{object_key}`). A part that no cached range holds is stored as a range at its byte offsets. Parts of different sizes are supported, and the cached response keeps S3's response headers. [Part caching](#part-caching) describes how part ranges are recorded.
 
 Limits:
 
@@ -244,9 +244,9 @@ Headers for write-cached objects:
 A write-cached object starts on its own TTL and moves to the read TTL the first time it is read. The move happens once:
 
 - On the PUT, the TTL is `put_ttl` (default 1 hour).
-- On the first GET, the entry moves from `put_ttl` to `get_ttl`. The move runs before the freshness check, so with `get_ttl: 0` that first GET revalidates against S3.
+- On the first GET within `put_ttl`, the entry moves from `put_ttl` to `get_ttl`. The move runs before the freshness check, so with `get_ttl: 0` that first GET revalidates against S3.
 - The move needs a known `Last-Modified`. An entry whose `Last-Modified` is not yet known stays on `put_ttl`, in the write cache, until a revalidation learns it (see the `Last-Modified` header above), and then moves as part of that same operation. This keeps the revalidation trigger from clearing the flag it depends on before it fires.
-- An object not read within `put_ttl` stays cached. Its next read revalidates it with S3, and eviction reclaims such objects first when it needs room.
+- An object not read within `put_ttl` stays cached. Its next read revalidates it with S3, and a `304` to a GET moves it to `get_ttl`. Eviction reclaims such objects first when it needs room.
 
 Frequently read uploads therefore stay cached, and uploads nobody reads are reclaimed first.
 
@@ -412,7 +412,7 @@ For an eligible request:
 2. A suffix request (`Range: bytes=-N`) is converted to its absolute range once the object size is known from cached metadata, then mapped to the pages it overlaps the same way. It is never widened to a single fixed "last page", which could be smaller than the requested suffix. When the size is not yet known, the proxy requests `bytes=-P` instead, which covers the requested bytes and ends at the object's end but is not aligned to the grid. Once the size is known, later suffix reads take the aligned path.
 3. A range request with a conditional that S3 must evaluate is not widened. By default that is every conditional; with `evaluate_conditions_from_cache`, it is anything other than an `If-Match` or `If-Range` naming the cached ETag. Such a request is forwarded with the client's own range, and S3's response is returned unchanged. In that mode, an `If-Match` or `If-Range` that matches the cached ETag is widened like an unconditional request. A `206` response is sliced to the client's original range and the page is cached. A `200` with the full object is passed through unchanged, and is never sliced or cached as a page.
 4. The proxy fetches only bytes it does not hold and that no in-flight fetch for the same page is already retrieving; such fetches share the in-flight tracker used for other cache misses. When a request overlaps two pages, each page is a separate fetch. The pages are filled one at a time, each released before the next is filled, so at most one page is held in memory. A cold read that straddles two pages therefore pays two upstream round trips in sequence, where one merged request would pay one.
-5. If the page fetch fails, with an error status or a network error, the proxy retries the client's original range, serves it normally and skips caching for that request. Widening never turns a request that would otherwise succeed into a failure.
+5. If the page fetch fails, with an error status or a network error, the proxy retries the client's original range, serves it normally and skips caching for that request. Widening never turns a request that would otherwise succeed into a failure. S3's answer to the retry removes the cached object when it names another ETag or is a `404`.
 6. The client always receives exactly the bytes it requested: a `206 Partial Content` response whose `Content-Range` and `Content-Length` match its original request, sliced from the page. Its other headers are the object headers S3 sent for the version the page's bytes belong to, whether the page was fetched for this request or was already cached. They include `ETag`, `Last-Modified`, `Content-Type` and `x-amz-meta-*`; [S3 response header handling](CACHE_FRESHNESS.md#s3-response-header-handling) lists them.
 
 ### Disk footprint
@@ -420,7 +420,7 @@ For an eligible request:
 A page is stored through the same range-store path as any other cached range, with no separate on-disk format, and it works with the existing range merging and consolidation. A single small read on a widened key caches a whole page, though, not only the requested bytes, so widening increases the disk space each object takes. Size `max_cache_size` with that in mind for the keys where widening is on.
 
 ### Page size bound
-A page holds at most 64 MiB (67,108,864 bytes, a compile-time constant rather than a configuration field). One widened request holds one page in memory, and the client's own range as well while it falls back to that range. When S3 answers with more than the page, for example the whole object, the request holds S3's whole answer, which the [in-flight memory ceiling](CONFIGURATION.md#in-flight-memory-ceiling) counts.
+A page holds at most 64 MiB (67,108,864 bytes, a compile-time constant rather than a configuration field). One widened request holds one page in memory. A page read that falls back to the client's own range holds that range as well. A suffix read of unknown size, sent as `bytes=-P`, drops its answer before it fetches the client's own suffix. When S3 answers with more than the page, for example the whole object, the request holds S3's whole answer, which the [in-flight memory ceiling](CONFIGURATION.md#in-flight-memory-ceiling) counts.
 ### Coalescing and coherency
 
 Concurrent small reads that overlap the same page on one proxy share one upstream fetch, keyed on the page's bounds rather than the client's requested range, and are served from the resulting cached page. Cached pages use the object's normal `get_ttl`; there is no separate TTL per page. All the pages of an object therefore expire together, and an ETag or version mismatch removes the whole object, cached pages included, like any other cached range.

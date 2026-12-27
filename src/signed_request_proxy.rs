@@ -4116,10 +4116,19 @@ mod tests {
                 "{what}: the client-visible wording must be kept: {error}"
             );
         }
-        // Nothing listens: the request was never sent.
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = closed.local_addr().unwrap().port();
-        drop(closed);
+        // Nothing listens: the request was never sent. The socket is bound, never listening,
+        // has no SO_REUSEADDR and is held to the end of the test, so no other test's listener
+        // can be given the port and accept the connect this test needs refused.
+        let held =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        held.bind(
+            &"127.0.0.1:0"
+                .parse::<std::net::SocketAddr>()
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+        let port = held.local_addr().unwrap().as_socket().unwrap().port();
         let transport = UpstreamTransport {
             ip: "127.0.0.1".parse().unwrap(),
             port,
@@ -6557,10 +6566,15 @@ mod signed_write_health_tests {
     #[tokio::test]
     async fn a_failed_signed_write_connect_counts_against_its_address() {
         let host = "signed-write-health.test";
-        let refused: SocketAddr = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap()
-        };
+        // Bound, never listening, no SO_REUSEADDR, and held to the end of the test: the port
+        // refuses every connect, and no other test's listener can be given it. A listener
+        // dropped to free the port could be re-bound by another test running in parallel,
+        // which would accept the connect this test needs refused.
+        let held =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        held.bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
+            .unwrap();
+        let refused: SocketAddr = held.local_addr().unwrap().as_socket().unwrap();
         let pool = Arc::new(tokio::sync::RwLock::new(
             ConnectionPoolManager::new_with_config(crate::config::ConnectionPoolConfig::default())
                 .unwrap(),

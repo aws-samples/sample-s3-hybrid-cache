@@ -282,7 +282,7 @@ fn staged_bytes_are_summed_per_range_not_per_object() {
 ///
 /// - `true` — written by this release or later. Range A was stamped `Some(true)`
 ///   by the write-through PUT (`disk_cache::prepare_range_store`, or
-///   `CacheManager::store_put_as_write_cached_range_with_ttl` for the buffered
+///   `CacheManager::store_put_as_write_cached_range_guarded` for the buffered
 ///   path); range B was stamped `Some(false)` by the GET range-miss store, which
 ///   builds a fresh `ObjectMetadata` from the S3 response
 ///   (`extract_object_metadata_from_response`) and therefore carries

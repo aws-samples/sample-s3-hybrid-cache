@@ -258,7 +258,7 @@ RULESEOF
     T36_META=""
     for _ in $(seq 1 30); do
         T36_BINS=$(find_cache_bins "t36-page/object.bin")
-        T36_META=$(find_cache_meta "t36-page/object.bin")
+        T36_META=$(dv_meta_seen "t36-page/object.bin")
         [[ -n "$T36_BINS" && -n "$T36_META" ]] && break
         sleep 0.5
     done

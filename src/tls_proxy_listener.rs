@@ -219,6 +219,8 @@ impl TlsProxyListener {
         mut shutdown_signal: ShutdownSignal,
     ) -> Result<()> {
         info!("TLS proxy listener accepting on {}", self.listen_addr);
+        // Tells the open connections to stop taking requests once the accept loop has stopped.
+        let (draining_tx, draining_rx) = tokio::sync::watch::channel(false);
         let mut accept_errors = crate::accept_policy::AcceptErrorLog::new();
 
         loop {
@@ -261,6 +263,7 @@ impl TlsProxyListener {
                             let resolver = Arc::clone(&self.resolver);
                             let own_addresses = Arc::clone(&self.own_addresses);
                             let limiter = Arc::clone(&self.connection_limiter);
+                            let mut draining = draining_rx.clone();
 
                             tokio::spawn(async move {
                                 // The handshake is bounded by the header-read timeout: a client
@@ -299,6 +302,9 @@ impl TlsProxyListener {
 
                                 // Track active connection
                                 active_connections.fetch_add(1, Ordering::Relaxed);
+                                // Its requests can credit or debit the size figure until it
+                                // closes.
+                                let _cache_work = crate::shutdown::CacheWorkGuard::begin();
 
                                 let service = service_fn(move |req: Request<Incoming>| {
                                     requests_seen.fetch_add(1, Ordering::Relaxed);
@@ -389,12 +395,24 @@ impl TlsProxyListener {
                                     }
                                 });
 
-                                let result = crate::accept_policy::http1_builder(
+                                let connection = crate::accept_policy::http1_builder(
                                     limiter.header_read_timeout(),
                                 )
                                 .serve_connection(io, service)
-                                .with_upgrades()
-                                .await;
+                                .with_upgrades();
+                                tokio::pin!(connection);
+                                // At graceful shutdown the connection stops taking requests: the
+                                // one in flight finishes, then the connection closes.
+                                let mut drain_started = false;
+                                let result = loop {
+                                    tokio::select! {
+                                        result = connection.as_mut() => break result,
+                                        _ = crate::shutdown::connection_drain_requested(&mut draining), if !drain_started => {
+                                            drain_started = true;
+                                            connection.as_mut().graceful_shutdown();
+                                        }
+                                    }
+                                };
                                 if result.as_ref().is_err_and(|err| err.is_timeout()) {
                                     limiter.on_header_read_timeout(
                                         requests_started.load(Ordering::Relaxed),
@@ -431,6 +449,9 @@ impl TlsProxyListener {
             }
         }
 
+        // Stop taking requests on the open connections, so graceful shutdown's wait for
+        // size-changing work can end.
+        let _ = draining_tx.send(true);
         // Drain period: wait for in-flight connections to complete
         let drain_timeout = Duration::from_secs(5);
         let drain_start = std::time::Instant::now();

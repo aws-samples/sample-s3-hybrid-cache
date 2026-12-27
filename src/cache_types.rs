@@ -1192,6 +1192,27 @@ pub struct NewCacheMetadata {
 }
 
 impl NewCacheMetadata {
+    /// Whether this document was stored for `cache_key`, the key a read, fill or fold asks
+    /// about. Two keys of one bucket can share a `.meta` path: an object key of exactly 64
+    /// lowercase hexadecimal characters names its file with itself, and an object key longer
+    /// than 200 bytes after encoding names its file with the hex of its BLAKE3 hash
+    /// (`disk_cache::sanitize_object_key_for_filename`), and the two can be equal with equal
+    /// shard directories. A case-insensitive `cache_dir` also folds case variants onto one
+    /// name. So every reader that loads a `.meta` for a key treats a document stored for
+    /// another key as absent: a read is a miss and goes to S3, a fold starts a fresh
+    /// document, and nothing acts on the other key's entry because of the mismatch.
+    ///
+    /// Compared after the one leading `/` that `disk_cache::parse_cache_key` strips, so
+    /// `/bucket/key` and `bucket/key`, which share a path and name one object, match. Every
+    /// release that wrote a `.meta` wrote `cache_key` (the field has no default), so a
+    /// document without one does not parse and is already unreadable; a document an earlier
+    /// release wrote for this key carries this key and stays readable.
+    pub(crate) fn is_stored_for(&self, cache_key: &str) -> bool {
+        fn unrooted(key: &str) -> &str {
+            key.strip_prefix('/').unwrap_or(key)
+        }
+        unrooted(&self.cache_key) == unrooted(cache_key)
+    }
     /// The instant the live GET age is measured from: the later of `created_at` and
     /// `last_validated_at`.
     pub(crate) fn freshness_anchor(&self) -> SystemTime {
@@ -1246,6 +1267,23 @@ impl NewCacheMetadata {
     /// Whether a write expired this entry and no origin `304` has confirmed it since.
     pub(crate) fn is_write_expired(&self) -> bool {
         self.write_expired_at.is_some()
+    }
+
+    /// Whether this is a staged entry past its `put_ttl` (`write_cache_expires_at`) that no
+    /// origin `304` has confirmed since: its next read revalidates with S3, as a read entry past
+    /// `get_ttl` does. A `304` recorded after the expiry (`last_validated_at`) ends it, so the
+    /// graduation that follows the `304` can proceed.
+    pub(crate) fn is_put_ttl_expired_unvalidated(&self, now: SystemTime) -> bool {
+        self.object_metadata.is_write_cached
+            && self
+                .object_metadata
+                .write_cache_expires_at
+                .is_some_and(|expires| {
+                    now > expires
+                        && !self
+                            .last_validated_at
+                            .is_some_and(|validated| validated >= expires)
+                })
     }
 
     /// Refresh HEAD TTL and freshness anchor from the same instant.

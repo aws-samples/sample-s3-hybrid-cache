@@ -33,7 +33,8 @@ use bytes::Bytes;
 use hyper::StatusCode;
 
 use common::expired_fixture::{
-    body_of, conditional_requests, not_modified_with_last_modified, test_config, Fixture, SeedSpec,
+    body_of, conditional_requests, not_modified_with_last_modified, proxy_get, test_config,
+    Fixture, SeedSpec,
 };
 use common::{StubResponse, StubS3Client};
 use s3_proxy::origin_identity::OriginVerdict;
@@ -227,6 +228,391 @@ async fn an_expired_write_cached_entry_revalidates_and_serves_on_a_304() {
         body,
         old_bytes(len),
         "after the 304 the cached bytes must be served"
+    );
+}
+
+/// A write-cached entry WITH a `Last-Modified` (an S3-compatible origin that returns one on a
+/// PUT; Amazon S3's PUT returns none) past `put_ttl` and well within `get_ttl` is revalidated on
+/// its next read, served on the `304`, and graduated, so the read after it is served from cache
+/// with no request to the origin.
+///
+/// # RED SIDE
+///
+/// Before 3.1.1 the read's graduation call moved the entry to `get_ttl` first, so it was served
+/// with no request to the origin until `get_ttl` from its PUT. Vacuity: the entry is past
+/// `put_ttl` (`write_cache_expires_at` is a day after a write two days old), its stored expiry
+/// and live age are fresh against a seven-day `get_ttl`, and it carries a `Last-Modified`, so no
+/// other trigger can force the revalidation.
+#[tokio::test]
+async fn a_write_cached_entry_with_last_modified_past_put_ttl_revalidates_then_graduates() {
+    let config = test_config(OBJECT_SIZE);
+    let fixture = Fixture::new(config).await;
+    let cache_key = "bucket/write-cached-lm-past-put-ttl.bin";
+    let (start, end) = (0u64, OBJECT_SIZE - 1);
+    let len = OBJECT_SIZE as usize;
+    let spec = SeedSpec {
+        last_modified: "Wed, 09 Sep 2026 16:51:54 GMT".to_string(),
+        created_age: std::time::Duration::from_secs(2 * 86_400),
+        ..SeedSpec::write_cached_no_last_modified(vec![(start, end)], OBJECT_SIZE, "\"wc-lm1\"")
+    };
+    let etag = fixture.seed(cache_key, &spec);
+    fixture.invalidate_metadata_cache(cache_key).await;
+    let meta = fixture.read_meta(cache_key).expect(".meta must exist");
+    let now = std::time::SystemTime::now();
+    assert!(
+        meta.object_metadata.is_write_cached
+            && !meta.object_metadata.last_modified.is_empty()
+            && meta.expires_at > now
+            && meta
+                .object_metadata
+                .write_cache_expires_at
+                .is_some_and(|at| at < now),
+        "fixture: a write-cached entry with a Last-Modified, stored-fresh, past put_ttl"
+    );
+    let ttl = s3_proxy::bucket_settings::ResolvedSettings {
+        get_ttl: std::time::Duration::from_secs(7 * 86_400),
+        ..s3_proxy::bucket_settings::ResolvedSettings::default()
+    };
+    let stub = StubS3Client::new()
+        .with_response_for_etag(
+            etag.clone(),
+            not_modified_with_last_modified(&etag, "Wed, 09 Sep 2026 16:51:54 GMT"),
+        )
+        .with_default(
+            StubResponse::with_status(StatusCode::PARTIAL_CONTENT)
+                .with_body(Bytes::from(vec![b'B'; len]))
+                .with_header(
+                    "content-range",
+                    format!("bytes {}-{}/{}", start, end, OBJECT_SIZE),
+                )
+                .with_header("etag", "\"wc-lm2\""),
+        );
+    let range = format!("bytes={}-{}", start, end);
+    let read = || {
+        fixture.range_get(
+            cache_key,
+            &range,
+            HashMap::new(),
+            &ttl,
+            fixture.production_current_etag(cache_key),
+            stub.clone().into_trait_object(),
+        )
+    };
+    let first = body_of(read().await).await;
+    let captured = stub.captured();
+    let conditionals = conditional_requests(&captured);
+    assert!(
+        conditionals.len() == 1 && conditionals[0].if_none_match() == Some(etag.as_str()),
+        "A STAGED ENTRY PAST PUT_TTL WAS SERVED WITHOUT ASKING THE ORIGIN: its next read must \
+         send one conditional carrying the cached ETag. Captured requests: {:#?}",
+        captured
+    );
+    assert_eq!(
+        first,
+        old_bytes(len),
+        "after the 304 the cached bytes are served"
+    );
+    assert!(
+        !fixture
+            .read_meta(cache_key)
+            .expect(".meta must exist")
+            .object_metadata
+            .is_write_cached,
+        "the 304 graduates the entry"
+    );
+    fixture.invalidate_metadata_cache(cache_key).await;
+    let second = body_of(read().await).await;
+    assert_eq!(
+        stub.captured().len(),
+        captured.len(),
+        "the read after the 304 is served from cache with no request to the origin: {:#?}",
+        stub.captured()
+    );
+    assert_eq!(second, old_bytes(len));
+}
+
+/// A staged entry with a `Last-Modified` (an S3-compatible origin's PUT) past `put_ttl`, for the
+/// two `304` arm tests below: stored-fresh, live-fresh against a seven-day `get_ttl`.
+fn staged_past_put_ttl(fixture: &Fixture, cache_key: &str, etag: &str) -> String {
+    let spec = SeedSpec {
+        last_modified: "Wed, 09 Sep 2026 16:51:54 GMT".to_string(),
+        created_age: std::time::Duration::from_secs(2 * 86_400),
+        ..SeedSpec::write_cached_no_last_modified(vec![(0, OBJECT_SIZE - 1)], OBJECT_SIZE, etag)
+    };
+    let etag = fixture.seed(cache_key, &spec);
+    let meta = fixture.read_meta(cache_key).expect(".meta must exist");
+    let now = std::time::SystemTime::now();
+    assert!(
+        meta.object_metadata.is_write_cached
+            && !meta.object_metadata.last_modified.is_empty()
+            && meta.expires_at > now
+            && meta
+                .object_metadata
+                .write_cache_expires_at
+                .is_some_and(|at| at < now),
+        "fixture: a write-cached entry with a Last-Modified, stored-fresh, past put_ttl"
+    );
+    etag
+}
+fn is_write_cached(fixture: &Fixture, cache_key: &str) -> bool {
+    fixture
+        .read_meta(cache_key)
+        .expect(".meta must exist")
+        .object_metadata
+        .is_write_cached
+}
+fn seven_day_get_ttl() -> std::sync::Arc<s3_proxy::config::Config> {
+    let mut config = (*test_config(OBJECT_SIZE)).clone();
+    config.cache.get_ttl = std::time::Duration::from_secs(7 * 86_400);
+    std::sync::Arc::new(config)
+}
+
+/// The full-object `304` arm graduates the staged entry it confirmed: a GET with no `Range` of a
+/// staged entry past `put_ttl` is revalidated once, served on the `304` and moved out of the
+/// write cache, and the next GET is served from cache with no request to the origin.
+///
+/// # RED SIDE
+///
+/// Without the arm's graduation call, the GET's own graduation call, which runs before the
+/// freshness check, defers for an entry past `put_ttl`, so the entry stays staged after the
+/// `304`. Vacuity: the entry is past `put_ttl` and fresh by every other rule, so the `304` arm is
+/// what the GET reaches, and the assertion reads `is_write_cached`, the flag graduation clears.
+#[tokio::test]
+async fn the_full_object_304_graduates_a_staged_entry_past_put_ttl() {
+    let fixture = Fixture::new(seven_day_get_ttl()).await;
+    let cache_key = "bucket/staged-full-object-304.bin";
+    let etag = staged_past_put_ttl(&fixture, cache_key, "\"wc-fo1\"");
+    fixture.invalidate_metadata_cache(cache_key).await;
+    let stub = StubS3Client::new()
+        .with_response_for_etag(
+            etag.clone(),
+            not_modified_with_last_modified(&etag, "Wed, 09 Sep 2026 16:51:54 GMT"),
+        )
+        .with_default(
+            StubResponse::with_status(StatusCode::OK)
+                .with_body(Bytes::from(vec![b'B'; OBJECT_SIZE as usize]))
+                .with_header("etag", "\"wc-fo2\""),
+        );
+    let server = fixture.spawn_proxy(stub.clone().into_trait_object()).await;
+    let path = format!("/{}", cache_key);
+    let (status, _, body) = proxy_get(server.addr, &path, &[]).await;
+    let captured = stub.captured();
+    let conditionals = conditional_requests(&captured);
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        captured.len() == 1
+            && conditionals.len() == 1
+            && conditionals[0].if_none_match() == Some(etag.as_str()),
+        "the GET must send one conditional carrying the cached ETag: {:#?}",
+        captured
+    );
+    assert_eq!(
+        body,
+        old_bytes(OBJECT_SIZE as usize),
+        "the 304 serves the cached bytes"
+    );
+    assert!(
+        !is_write_cached(&fixture, cache_key),
+        "THE FULL-OBJECT 304 LEFT THE STAGED ENTRY IN THE WRITE CACHE"
+    );
+    let (status, _, body) = proxy_get(server.addr, &path, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, old_bytes(OBJECT_SIZE as usize));
+    assert_eq!(
+        stub.captured().len(),
+        1,
+        "the GET after the 304 is served from cache: {:#?}",
+        stub.captured()
+    );
+}
+
+/// The part `304` arm graduates the staged entry it confirmed. The first `?partNumber=1` GET of
+/// a staged entry past `put_ttl` goes to the origin and records part 1's layout; the second
+/// revalidates the part with one conditional, is served on the `304` and moves the entry out of
+/// the write cache; the third is served from cache with no request to the origin.
+///
+/// # RED SIDE
+///
+/// Without the arm's graduation call the entry stays staged after the `304`, as on the
+/// full-object arm. Vacuity: the entry is past `put_ttl` and fresh by every other rule, it is
+/// still staged after the first part GET, and the assertion reads `is_write_cached`.
+#[tokio::test]
+async fn the_part_304_graduates_a_staged_entry_past_put_ttl() {
+    let fixture = Fixture::new(seven_day_get_ttl()).await;
+    let cache_key = "bucket/staged-part-304.bin";
+    let part_len = OBJECT_SIZE / 2;
+    let etag = staged_past_put_ttl(&fixture, cache_key, "\"wc-pn1\"");
+    fixture.invalidate_metadata_cache(cache_key).await;
+    let stub = StubS3Client::new()
+        .with_response_for_etag(
+            etag.clone(),
+            not_modified_with_last_modified(&etag, "Wed, 09 Sep 2026 16:51:54 GMT"),
+        )
+        .with_default(
+            StubResponse::with_status(StatusCode::PARTIAL_CONTENT)
+                .with_body(Bytes::from(old_bytes(part_len as usize)))
+                .with_header(
+                    "content-range",
+                    format!("bytes 0-{}/{}", part_len - 1, OBJECT_SIZE),
+                )
+                .with_header("etag", etag.clone())
+                .with_header("last-modified", "Wed, 09 Sep 2026 16:51:54 GMT")
+                .with_header("x-amz-mp-parts-count", "2"),
+        );
+    let server = fixture.spawn_proxy(stub.clone().into_trait_object()).await;
+    let path = format!("/{}?partNumber=1", cache_key);
+
+    let (status, _, body) = proxy_get(server.addr, &path, &[]).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body.len(), part_len as usize);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while fixture
+        .read_meta(cache_key)
+        .is_none_or(|m| m.object_metadata.part_ranges.get(&1) != Some(&(0, part_len - 1)))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fixture: the first part GET recorded no layout for part 1"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        is_write_cached(&fixture, cache_key),
+        "fixture: the entry is still staged after the first part GET"
+    );
+
+    let (status, _, body) = proxy_get(server.addr, &path, &[]).await;
+    let captured = stub.captured();
+    let conditionals = conditional_requests(&captured);
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body.len(), part_len as usize);
+    assert!(
+        captured.len() == 2
+            && conditionals.len() == 1
+            && conditionals[0].if_none_match() == Some(etag.as_str()),
+        "the second part GET must revalidate with one conditional carrying the cached ETag: \
+         {:#?}",
+        captured
+    );
+    assert!(
+        !is_write_cached(&fixture, cache_key),
+        "THE PART 304 LEFT THE STAGED ENTRY IN THE WRITE CACHE"
+    );
+
+    let (status, _, body) = proxy_get(server.addr, &path, &[]).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body.len(), part_len as usize);
+    assert_eq!(
+        stub.captured().len(),
+        2,
+        "the part GET after the 304 is served from cache: {:#?}",
+        stub.captured()
+    );
+}
+
+/// A `?partNumber=1` GET of an expired document whose cached listing holds part 1 stores no
+/// copy of the part and records the part's layout. The next part GET revalidates the entry with
+/// one conditional request instead of refetching the part, and after the origin's `304` the
+/// part GET after that is served from cache with no request to the origin.
+///
+/// Pins today's behaviour for the part-store skip over an expired document: the entry
+/// revalidates, it does not refetch the part on every read.
+#[tokio::test]
+async fn an_expired_document_holding_part_one_revalidates_and_then_serves_the_part() {
+    let config = test_config(OBJECT_SIZE);
+    let fixture = Fixture::new(config).await;
+    let cache_key = "bucket/expired-part-one.bin";
+    let part_len = OBJECT_SIZE / 2;
+    let etag = fixture.seed(
+        cache_key,
+        &SeedSpec::expired(vec![(0, OBJECT_SIZE - 1)], OBJECT_SIZE, "\"pn-x1\""),
+    );
+    fixture.invalidate_metadata_cache(cache_key).await;
+    let meta = fixture.read_meta(cache_key).expect(".meta must exist");
+    assert!(
+        meta.expires_at < std::time::SystemTime::now()
+            && meta.object_metadata.part_ranges.is_empty(),
+        "fixture: an expired document listing the whole object, with no part layout"
+    );
+    let stub = StubS3Client::new()
+        .with_response_for_etag(
+            etag.clone(),
+            not_modified_with_last_modified(&etag, "Wed, 01 Jan 2025 00:00:00 GMT"),
+        )
+        .with_default(
+            StubResponse::with_status(StatusCode::PARTIAL_CONTENT)
+                .with_body(Bytes::from(old_bytes(part_len as usize)))
+                .with_header(
+                    "content-range",
+                    format!("bytes 0-{}/{}", part_len - 1, OBJECT_SIZE),
+                )
+                .with_header("etag", etag.clone())
+                .with_header("last-modified", "Wed, 01 Jan 2025 00:00:00 GMT")
+                .with_header("x-amz-mp-parts-count", "2"),
+        );
+    let server = fixture.spawn_proxy(stub.clone().into_trait_object()).await;
+    let path = format!("/{}?partNumber=1", cache_key);
+
+    let (status, _, body) = proxy_get(server.addr, &path, &[]).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body.len(), part_len as usize);
+    assert_eq!(
+        stub.captured().len(),
+        1,
+        "the first part GET goes to the origin"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let recorded = fixture
+            .read_meta(cache_key)
+            .is_some_and(|m| m.object_metadata.part_ranges.get(&1) == Some(&(0, part_len - 1)));
+        if recorded {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first part GET recorded no layout for part 1: {:?}",
+            fixture
+                .read_meta(cache_key)
+                .map(|m| m.object_metadata.part_ranges)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let ranges: Vec<(u64, u64)> = fixture
+        .read_meta(cache_key)
+        .expect(".meta must exist")
+        .ranges
+        .iter()
+        .map(|r| (r.start, r.end))
+        .collect();
+    assert_eq!(
+        ranges,
+        vec![(0, OBJECT_SIZE - 1)],
+        "the part inside the cached listing is not stored as a second copy"
+    );
+
+    let (status, _, body) = proxy_get(server.addr, &path, &[]).await;
+    let captured = stub.captured();
+    let conditionals = conditional_requests(&captured);
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body.len(), part_len as usize);
+    assert!(
+        captured.len() == 2
+            && conditionals.len() == 1
+            && conditionals[0].if_none_match() == Some(etag.as_str()),
+        "the second part GET must revalidate with one conditional carrying the cached ETag: \
+         {:#?}",
+        captured
+    );
+
+    let (status, _, body) = proxy_get(server.addr, &path, &[]).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body.len(), part_len as usize);
+    assert_eq!(
+        stub.captured().len(),
+        2,
+        "after the origin's 304 the third part GET is served from cache: {:#?}",
+        stub.captured()
     );
 }
 

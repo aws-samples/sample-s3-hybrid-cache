@@ -8,9 +8,9 @@
 //! consolidator, HEAD store and graduation make. A queued holder must hold the `flock` itself,
 //! and a proxy's cache write, whose turn in its own queue is free, must still wait for a
 //! peer's `flock`.
-use s3_proxy::config::Config;
-use s3_proxy::http_proxy::HttpProxy;
-use s3_proxy::metadata_lock_manager::{
+use crate::config::Config;
+use crate::http_proxy::HttpProxy;
+use crate::metadata_lock_manager::{
     acquire_slot_lock_within, metadata_lock_acquisitions_failed, slot_lock_path,
     try_acquire_slot_lock,
 };
@@ -57,7 +57,7 @@ async fn two_proxies_on_one_cache_volume_exclude_each_other_through_the_slot_flo
 
     // Proxy B's single attempt takes no queue turn, so only the flock can refuse it.
     let b_single = try_acquire_slot_lock(&dir_b, key);
-    let b_single_refused = matches!(b_single, Err(s3_proxy::ProxyError::LockContention(_)));
+    let b_single_refused = matches!(b_single, Err(crate::ProxyError::LockContention(_)));
     drop(b_single);
     // Proxy B's queued acquisition gives up at its budget while A holds.
     let b_queued = acquire_slot_lock_within(&dir_b, key, Duration::from_millis(300)).await;
@@ -87,7 +87,7 @@ async fn two_proxies_on_one_cache_volume_exclude_each_other_through_the_slot_flo
 ///
 /// Proxy B holds the slot with a single attempt, which takes no queue turn, so proxy A's queue
 /// for the slot is empty and grants A's turn at once. Proxy A then stores an empty object
-/// through its cache manager (`store_put_as_write_cached_range`, the arm a PUT with an empty
+/// through its cache manager (`store_put_as_write_cached_range_guarded`, the arm a PUT with an empty
 /// body takes), whose retrying acquisition the `flock` must refuse, so no `.meta` is published
 /// until B releases.
 ///
@@ -121,7 +121,7 @@ async fn proxy_a_cache_write_waits_for_proxy_b_slot_flock() {
         let cache_a = Arc::clone(&cache_a);
         async move {
             cache_a
-                .store_put_as_write_cached_range(
+                .put_guarded_for_test(
                     key,
                     &[],
                     "\"etag-a\"".to_string(),

@@ -313,8 +313,9 @@ fn run_retire_instance(parsed: std::result::Result<(String, String), clap::Error
 /// journal consolidation and lock release are all `await`ed by `ShutdownCoordinator`), and
 /// what can still be outstanding here is local file I/O that completes in milliseconds, so
 /// 5 s is three orders of magnitude of headroom. Above: the graceful path is itself bounded
-/// at 30 s, plus a 500 ms drain, giving a 35.5 s worst-case exit — well inside systemd's
-/// 90 s `TimeoutStopSec` default, so the process *exits* rather than being `SIGKILL`ed.
+/// at 30 s, plus the coordinator's 2 s exit size flush, a 500 ms drain and the 5 s access log
+/// flush at exit, giving a 42.5 s worst-case exit with this bound — well inside systemd's 90 s
+/// `TimeoutStopSec` default, so the process *exits* rather than being `SIGKILL`ed.
 const SHUTDOWN_BLOCKING_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Entry point.

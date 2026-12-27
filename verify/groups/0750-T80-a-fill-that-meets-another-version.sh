@@ -117,7 +117,7 @@ T80RULES
     put_ts=$(date +%s)
     HTTP_PROXY="$(dv_px "${STG_P1}")" NO_PROXY="169.254.169.254" aws s3api put-object --bucket "$BUCKET" --key "$k" --body "$f" --endpoint-url "$ENDPOINT" --region "${DV_S3_REGION}" >/dev/null 2>&1 || true
     for (( waited = 0; waited < 30; waited += 2 )); do
-        meta=$(find_cache_meta "t80ttl/obj.bin" | head -1)
+        meta=$(dv_meta_seen "t80ttl/obj.bin")
         [[ -n "$meta" ]] && break
         sleep 2
     done

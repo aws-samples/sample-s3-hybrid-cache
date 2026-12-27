@@ -40,7 +40,7 @@ echo "  GROUP_START_EPOCH T88 $(date +%s)"
 #   bucket's regional endpoint, so neither is path style.
 # FIXED LINE COUNT: seven (T88a-T88g) in every state. TEARDOWN: every key is deleted direct from mrap.bucket; the rules file is removed
 #   at the end of the group (cleanup() is the backstop for both).
-# RUN ALONE: DV_ONLY_GROUP=T88
+# RUN ALONE: DV_ONLY_GROUP=T88 bash deployment-verification.sh --allow-destructive
 T88_PROXY="${T88_PROXY:-${DV_P1}}"
 T88_ALIAS="${DV_MRAP_ALIAS:-}"
 T88_MBUCKET="${DV_MRAP_BUCKET%@*}"
@@ -95,14 +95,15 @@ t88_seed() {
         || echo "  T88 setup: WARNING the direct seed PUT of ${1} failed"
 }
 # t88_wait_meta KEY: wait up to 60 s for the key's .meta under the MRAP's namespace, or the bucket's when the second argument is
-#   regional; prints yes, no, or novolume when the cache volume cannot be read (the line's verdict then rests on the counters alone).
+#   regional, looking its exact path up every 5 s (dv_meta_seen; a walk can read a listing the client cached before the shard
+#   directory existed); prints yes, no, or novolume when the cache volume cannot be read (the line's verdict then rests on the
+#   counters alone).
 t88_wait_meta() {
-    local ns="$T88_ALIAS" pat i
+    local ns="$T88_ALIAS" i
     [[ "${2:-}" == regional ]] && ns="$T88_MBUCKET"
     [[ -d "$CACHE_DIR/metadata" ]] || { sleep "$(( $(dv_ci_secs) + 2 ))"; echo novolume; return 0; }
-    pat="$(scoped_key_pattern "$1")"
     for i in $(seq 1 12); do
-        find "$CACHE_DIR/metadata/$ns" -maxdepth 4 -name "*.meta" 2>/dev/null | grep -qF "$pat" && { echo yes; return 0; }
+        [[ -n "$(dv_meta_seen "$1" "$ns")" ]] && { echo yes; return 0; }
         sleep 5
     done
     echo no

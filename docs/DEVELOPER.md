@@ -66,8 +66,11 @@ implementation is `get_sharded_path` in `src/disk_cache.rs`.
 
 All cached data is stored as ranges, whatever wrote it:
 
-- A PUT is stored as range 0-N at once (the write cache is enabled by default), through
-  `CacheManager::store_put_as_write_cached_range`.
+- A PUT is streamed into range 0-N as the client uploads it, through
+  `CacheManager::open_write_cache_sink` (the write cache is enabled by default). Its metadata is
+  published by `store_streamed_write_cache_metadata` only while the key's write-order marker still
+  holds the PUT's token. A zero-length PUT is stored through
+  `store_put_as_write_cached_range_guarded`.
 - A GET stores a full object or a partial range.
 - A multipart upload's parts become ranges on completion, in
   `SignedPutHandler::finalize_multipart_upload`.
@@ -126,9 +129,15 @@ Parts are stored as ranges in the existing range storage:
 
 - `partNumber` in the query string identifies a GetObject part request.
 - The multipart metadata comes from the S3 response headers (`x-amz-mp-parts-count`,
-  `Content-Range`), and each part is stored as a range at its `Content-Range` offsets.
+  `Content-Range`), and each part is stored as a range at its `Content-Range` offsets. A part
+  that begins a cached range of the same version (part 1 of an object cached whole) is not
+  stored again; every other part is, because a range file is one LZ4 frame decoded from its
+  first byte.
 - Each part's byte range is recorded in `ObjectMetadata::part_ranges` (a
-  `HashMap<u32, (u64, u64)>`) and looked up by `CacheManager::lookup_part`.
+  `HashMap<u32, (u64, u64)>`) and looked up by `CacheManager::lookup_part`. It prefers a listing
+  that begins at the part's first byte, so it decodes only the part's bytes. From a listing that
+  begins earlier (the part's own file is gone) it decodes from that listing's first byte to the
+  part's end and keeps only the part's bytes in memory.
 - Cached parts are served with the same response headers S3 returned.
 
 Repeated requests for a part are served without contacting S3. The costs are more request
@@ -273,13 +282,28 @@ the real S3 addresses, avoids routing loops and lets the pool spread requests ac
 
 `ShutdownCoordinator` (`src/shutdown.rs`) listens for SIGINT and SIGTERM in
 `listen_for_shutdown`, broadcasts a shutdown signal to subscribed components, and runs
-`perform_shutdown` within the configured shutdown timeout:
+`perform_shutdown` within a 30 s timeout (`ShutdownCoordinator::new` in `src/main.rs`). On the
+signal the HTTP and TLS listeners stop accepting, and each open connection finishes the request in
+flight and closes instead of reading another. Each step has its own bound inside it:
 
-1. Flush the access log buffer.
-2. Run a final journal consolidation and save the size state.
-3. Release cache locks.
-4. Close the connection pools.
+1. Flush the access log buffer, for up to 5 s.
+2. Shut down the journal consolidator (`JournalConsolidator::shutdown`), for up to 15 s:
+   - Stop the maintenance passes and abort any in flight.
+   - Wait up to 5 s, at once, for an eviction pass already running and for the work that can
+     change the cache size figure: open connections, write tasks their requests detached,
+     GET-miss fills still committing, and write-cache stores and multipart finalizes. The size
+     flush that follows then includes what they cached or removed.
+   - Drain the write ledger's append stages, for up to 3 s, then flush the size accumulator.
+   - Run a final consolidation cycle, which starts no eviction pass, then flush the accumulator
+     again to save what that cycle changed.
+3. Release cache locks, for up to 10 s.
+4. Close the connection pools, for up to 15 s.
 5. Final cleanup.
+
+Work still running after the consolidator's final flush has each size change it makes counted
+and logged at WARN. The coordinator flushes those changes once more, for up to 2 s, after the
+steps above. A change after that flush stays out of the size figure until the next validation
+scan.
 
 After the coordinator finishes, `async_main` gives the server tasks 500 ms to drain and then
 flushes the access log buffer once more, so requests answered during shutdown are logged.
@@ -457,9 +481,13 @@ When the request reaches S3, the cache action follows S3's response:
 
 | S3 response | Cache action |
 |---|---|
-| `200 OK` | Invalidate the old entry, cache the new data |
-| `304 Not Modified` | Refresh the TTL, keep the entry |
-| `412 Precondition Failed` | No change |
+| `200 OK` naming the cached ETag | Keep the entry |
+| `200 OK` naming another ETag | Remove the entry. The new object may be cached in its place only when its `Last-Modified` is later |
+| `304 Not Modified` naming the cached ETag | Keep the entry. The TTL is not renewed |
+| `304 Not Modified` naming another ETag | Remove the entry |
+| `404 Not Found` | Remove the entry |
+| `412 Precondition Failed` to an `If-Match` naming the cached ETag alone | Remove the entry |
+| Any other `412`, a `5xx`, a `403` or a `401` | No change |
 
 See [Conditional headers handling](CACHE_FRESHNESS.md#conditional-headers-handling) for the full
 dispatch matrix.

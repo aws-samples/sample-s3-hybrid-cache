@@ -10,11 +10,11 @@ see different memory use, connection counts, network exposure, or on-disk layout
 binary swap. The tables below list the releases that do one of those things, so you can
 read only the ones between your current version and your target.
 
-For 3.0.0 to 3.1.0, each release's section below, from [Upgrading to 3.1.0](#upgrading-to-310) to [Upgrading to 3.0.0](#upgrading-to-300), and the guides it links carry the detail, and
+For 3.0.0 to 3.1.1, each release's section below, from [Upgrading to 3.1.1](#upgrading-to-311) to [Upgrading to 3.0.0](#upgrading-to-300), and the guides it links carry the detail, and
 the [changelog](../CHANGELOG.md) summarizes each release. For every release up to 2.8.4,
 the detail is in the [pre-3.0.0 changelog](../changelog-pre-v3.md).
 
-3.0.0 upgrades in place from any 2.8 release, and 3.0.1 to 3.1.0 from 3.0.0 or any 2.8 release; a fleet on an older release first upgrades to a 2.8 release. Where objects are overwritten in place, read [During a rolling upgrade](#during-a-rolling-upgrade), [Upgrading a fleet to 3.0.1](#upgrading-a-fleet-to-301) and [During a rolling upgrade to 3.0.7](#during-a-rolling-upgrade-to-307) before upgrading a fleet one proxy at a time.
+3.0.0 upgrades in place from any 2.8 release, and 3.0.1 to 3.1.1 from 3.0.0 or any 2.8 release; a fleet on an older release first upgrades to a 2.8 release. Where objects are overwritten in place, read [During a rolling upgrade](#during-a-rolling-upgrade), [Upgrading a fleet to 3.0.1](#upgrading-a-fleet-to-301) and [During a rolling upgrade to 3.0.7](#during-a-rolling-upgrade-to-307) before upgrading a fleet one proxy at a time.
 After 3.0.0, restart a fleet one proxy at a time. Clients that fail over, such as CRT-based ones, retry on another proxy while one restarts, and the cache volume survives restarts.
 Releases from before 1.0.0 are not covered. Upgrading from a pre-1.0.0 build is not a
 supported path; start from a fresh cache directory and a config derived from the
@@ -27,6 +27,7 @@ cannot be read.
 
 | Version | Action |
 |---|---|
+| 3.1.1 | Deployments whose clients send an S3-compatible store a literal `+`, raw non-ASCII bytes, `%5C`, a `.` or `..` segment, or a header the store acts on have a step to take. So do deployments whose clients read access points of one name in two Regions. Deployments whose clients use S3 Object Lambda Access Point aliases, S3 Tables, path-style requests to Amazon S3 or `x-` query parameters, or that graph cache counters, see changed behavior; see [Upgrading to 3.1.1](#upgrading-to-311). |
 | 3.1.0 | Fleets whose clients use a Multi-Region Access Point (MRAP) have a step to take. Deployments that serve MRAP traffic, set `cache.ram_cache_enabled`, `server.max_inflight_buffer_bytes` or `endpoint_overrides`, use `page_widening` rules, size memory from `server.max_concurrent_requests`, or graph `cache.ram_cache_*` or `cache_hit_buffer` metrics see changed behavior; see [Upgrading to 3.1.0](#upgrading-to-310). |
 | 3.0.8 | Deployments that set `connection_pool.dns_servers`, and those whose clients hold more than 10,000 connections to one proxy or more than 2,500 from one address, have a step to take; see [Upgrading to 3.0.8](#upgrading-to-308). |
 | 3.0.7 | Deployments with AWS SDK for Java 2.x clients, and fleets where objects are overwritten in place, have a step to take; see [Upgrading to 3.0.7](#upgrading-to-307). |
@@ -91,6 +92,51 @@ corrupted.
 Releases not listed above require no action and change no defaults: internal fixes,
 performance work, additive opt-in features that stay disabled until configured, and
 dependency bumps.
+
+## Upgrading to 3.1.1
+
+3.1.1 upgrades in place from 3.1.0. When upgrading from 3.0.8 or earlier, take those releases' steps as well. It caches reads to Amazon S3 that carry a client's own `x-` query parameter, and forwards uncached the requests whose answer the cache cannot share. No configuration change is needed.
+
+### Before upgrading to 3.1.1
+
+- If you run the verification suite against an S3-compatible origin whose certificate the test host does not trust, set `origins.s3_compatible_ca_bundle` to the PEM file of the CA that signs it. For a self-signed test origin, set `origins.s3_compatible_skip_tls_verify = true` instead ([Verification](VERIFICATION.md)).
+
+### After upgrading to 3.1.1
+
+- If clients sent an S3-compatible store paths holding a literal `+`, raw non-ASCII bytes, `%5C` or a `.` or `..` segment, remove that bucket's cached data once every proxy runs 3.1.1. An entry cached from such a path can hold another object's bytes ([Removing one bucket's cached data](CACHING.md#removing-one-buckets-cached-data)).
+- Do the same where clients sent such a store a header it acts on, such as `x-minio-extract`, or `Accept-Encoding: gzip`, which can leave a compressed copy cached.
+- If clients read access points of one name in two Regions, remove the cached data of `<name>-<account id>-s3alias` once every proxy runs 3.1.1 ([Removing one bucket's cached data](CACHING.md#removing-one-buckets-cached-data)). Its entries can hold either Region's object. Other access point entries stay cached and need no step.
+
+### What you will see after upgrading to 3.1.1
+- An S3-compatible store's hostname written with a trailing dot, such as `store.example.com.`, is the same origin as the hostname without it. A bucket first read through one spelling is now cached through both, so `cache.origin_marker_mismatch_bypasses_total` stops counting the other spelling's requests.
+
+- The first request through an access point hostname records its Region for that access point name. Requests through a same-named access point in another Region go to S3 uncached and count in `cache.origin_marker_mismatch_bypasses_total`.
+- Requests naming a bucket that ends in `--ol-s3` (an S3 Object Lambda Access Point alias), `--x-s3`, `--op-s3` or `--table-s3` (an S3 Tables bucket) go to S3 uncached, so S3 requests rise for such clients. They count in `cache.uncacheable_aws_host_bypasses_total`, and entries cached under such a name are not served.
+- Requests whose path does not name one object on every store go to the origin uncached, counted under `cache.cache_bypasses_by_reason.uncacheable_path_spelling`, so S3 requests rise for clients that send them. Such paths include `//<bucket>/<key>`, `/<bucket>%2F<key>` and raw non-ASCII bytes, and to an S3-compatible store `+`, `%5C` and `.` or `..` segments ([Request paths sent to the origin uncached](CACHING.md#request-paths-sent-to-the-origin-uncached)).
+- To an origin other than Amazon S3, a GET or HEAD carrying a header outside S3's request syntax and common client headers, or an `Accept-Encoding` that allows compression, goes uncached and counts under `cache.cache_bypasses_by_reason.nonstandard_header`. Browser and `curl --compressed` reads of such an origin reach it every time; AWS SDK, AWS CLI and Mountpoint reads stay cached.
+- Clients that add a query parameter whose name starts with `x-` to requests to Amazon S3 read and fill the cache, so S3 requests and bytes fall for them, and `cache.cache_bypasses_by_reason.unrecognised_query` stops counting them. S3's server access log records the parameter only for requests that reach S3; `Cache-Control: no-store`, or a zero `get_ttl` or `head_ttl`, keeps every read in it.
+- `cache.bytes_served_from_cache` adds 0 for a HEAD answered from the cache, and `cache.ttl_revalidations_total` and its `_304_` and `_200_` split count part and write-expired HEAD revalidations, so dashboards and alarms on them read differently. Per-bucket counts in `bucket_traffic` file a virtual-hosted request under the bucket in its `Host`, and count objects at a bucket's root ([Per-bucket traffic](METRICS.md#per-bucket-traffic)).
+- `metrics_collection.duration_ms_*` and `slow_collections_total` leave out the count behind `write_cache.ledger_entries`, which now runs beside the collection, so they read lower on volumes with many staging records. After a restart, `write_cache.ledger_entries` reads `null` until that count first finishes ([The endpoint](METRICS_REFERENCE.md#the-endpoint)).
+- Anonymous and presigned DELETEs carry the proxy's `Referer`, so S3 server access log queries that group by `Referer` count them as requests through a proxy ([Querying S3 server access logs](CONFIGURATION.md#querying-s3-server-access-logs)).
+- The access log's `bucket` field names the bucket S3 reads for `//<bucket>/<key>` and `/<bucket>%2F<key>`, and writes a character other than a letter, digit or one of `-._~` percent-encoded ([Access log format](ACCESS_LOG_FORMAT.md)).
+- Where objects change outside the proxy, a read whose answer from S3 names another version, or is a `404`, removes the cached copy, so the next read fetches the current object from S3. That includes reads the proxy forwards uncached, such as `Cache-Control: no-store` reads and multi-range GETs ([When the proxy can return data that differs from S3](CACHE_FRESHNESS.md#when-the-proxy-can-return-data-that-differs-from-s3)).
+- A `412` to an `If-Match` naming the cached ETag alone also removes the cached copy. When S3's answer to a check of an expired entry shows the cached version is out of date, the proxy removes the whole cached object, where it used to remove only the range it checked. A `5xx`, a `503 SlowDown` or a failed request to S3 on that check removes nothing, and the next read checks again.
+- On `SIGTERM` or `SIGINT`, each open connection on the HTTP listener and the TLS proxy listener finishes its request in flight and then closes. Client connection pools open a new connection when one closes ([Graceful shutdown](DEVELOPER.md#graceful-shutdown)).
+- With `cache.trust_unverified_ranges: true`, on a cache volume that a release before 2.3.0 and a later 2.x release both wrote, each affected range is fetched from S3 once, counted once in `range_file_corruption_detected`, and cached again. No configuration change is needed, and no valid range is refused.
+- With `cache.trust_unverified_ranges: true`, ranges a 2.x release cached for a key over 200 bytes after encoding are fetched from S3 once and cached again. So are those of a key of 64 lowercase hexadecimal characters at the root of a bucket.
+
+### During a rolling upgrade to 3.1.1
+
+3.1.0 and 3.1.1 proxies can share a cache volume, so a fleet can be upgraded one proxy at a time.
+
+- Until it is upgraded, a 3.1.0 proxy caches the requests 3.1.1 forwards uncached, such as those through an S3 Object Lambda Access Point alias, and serves them from the cache. Where clients use such names, upgrade every proxy on the volume in one pass.
+- Until it is upgraded, a 3.1.0 proxy caches a bucket whose name contains `.s3-accesspoint.` together with the access point that name spells, and same-named access points in two Regions together. 3.1.1 proxies on the volume can serve those copies. Where clients use such names, upgrade every proxy on the volume in one pass.
+- Where clients write to an S3-compatible store through both spellings of its hostname, with and without a trailing dot, upgrade every proxy on the volume in one pass. A 3.1.0 proxy that takes a write through one spelling can leave the replaced copy cached, and 3.1.1 proxies serve it through both.
+- Each proxy reports the counters of its own release, so fleet totals of `cache.bytes_served_from_cache`, `cache.ttl_revalidations_*` and `bucket_traffic` mix both meanings until every proxy runs 3.1.1.
+
+## Rolling back from 3.1.1
+
+Rolling back to 3.1.0 needs no step on the cache volume and no change to `config.yaml`. A 3.1.0 proxy starts on a volume that 3.1.1 has written and serves what 3.1.1 cached, and while it runs it behaves as [During a rolling upgrade to 3.1.1](#during-a-rolling-upgrade-to-311) describes. After upgrading again, repeat [After upgrading to 3.1.1](#after-upgrading-to-311) for buckets whose clients sent such paths or headers, or read such access points, while 3.1.0 ran.
 
 ## Upgrading to 3.1.0
 

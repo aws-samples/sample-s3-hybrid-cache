@@ -860,6 +860,7 @@ impl PreparedRangeFill {
             start,
             end,
             &object_metadata.etag,
+            object_metadata.effective_last_modified().unwrap_or(""),
             pending,
             &fill_witness,
             journal_consolidator.as_ref(),
@@ -875,6 +876,10 @@ impl PreparedRangeFill {
             None => return Ok(()),
         };
         let range_already_existed = published.range_already_existed;
+        let fill_witness = published
+            .adopted
+            .clone()
+            .unwrap_or_else(|| fill_witness.clone());
         #[cfg(test)]
         range_rename_pause::before_append(cache_key).await;
 
@@ -1186,6 +1191,16 @@ pub enum MetadataReadOutcome {
 /// 5. Parse as `NewCacheMetadata` with bounded retries (re-read on failure).
 /// 6. If parse fails and file size is stable across retries → `Corrupt{ParseFailure}`.
 /// 7. If parse fails but file size changed → `TransientMiss` (mid-write).
+/// 8. If parse fails and the file is empty at the final `stat` → `TransientMiss`, even when the
+///    first `stat` also read 0: each `stat` caught a rewrite between its truncate and its body.
+/// 9. If parse fails and a re-read returned other text than the read before it, or the file's
+///    modification time at the final `stat` differs from the one at the first parse failure →
+///    `TransientMiss`: a writer is at work, although two partial writes of a document over one
+///    page can show the same non-zero size at both `stat`s.
+/// 10. If parse fails and the file is not found at a re-read, at the final `stat` or at either
+///     modification-time read → `Missing`, as step 1 classifies it. Every `.meta` writer renames
+///     a whole document over the path, so a rewrite never leaves it absent: a file gone there
+///     was removed (another proxy's heal, say), and the caller fills as for no document.
 ///
 /// Legacy detection (`Corrupt{Legacy}`) detects files matching the old `CacheEntry` schema
 /// (has `body` + `is_put_cached`, lacks `object_metadata`). This is bounded because oversize
@@ -1264,11 +1279,11 @@ pub(crate) async fn remove_unloadable_meta_under_slot_lock(
 /// the parse-retry re-read — and nothing else: `.bin` range reads and every metadata WRITE path
 /// are not counted. The predicate is [`is_stale_file_handle`].
 ///
-/// **Non-zero is a finding worth alarming on, not a routine reading.** An `ESTALE` means the NFS
-/// client held a handle to a `.meta` the server no longer recognises — typically another proxy
-/// replaced the file between this proxy's open and its read. The read path absorbs occasional
-/// ones by retrying; a sustained rate means the shared volume is invalidating handles under load,
-/// and each one costs up to 300 ms of blocking-pool time. Read it against
+/// An `ESTALE` means the NFS client held a handle to a `.meta` the server no longer recognises,
+/// typically because another proxy replaced the file between this proxy's open and its read.
+/// Occasional ones are expected on a cache volume where proxies replace `.meta` files, and the
+/// read path absorbs them by retrying at up to 300 ms of blocking-pool time each. A sustained
+/// rate points at the cache volume or its mount options. Read it against
 /// [`METADATA_READ_STALE_HANDLE_MISSES_TOTAL`], which counts the ones that became S3 fetches.
 static METADATA_READ_STALE_HANDLES_TOTAL: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -1448,6 +1463,12 @@ fn is_stale_file_handle(e: &std::io::Error) -> bool {
 trait MetadataFileIo {
     fn len(&self, path: &Path) -> std::io::Result<u64>;
     fn read_to_string(&self, path: &Path) -> std::io::Result<String>;
+    /// The file's modification time. Taken only once a parse has failed, so a document that
+    /// parses costs no extra `stat`. The default, for a test seam that scripts none, is an error
+    /// other than not-found, which the classifier reads as no time to compare.
+    fn modified(&self, _path: &Path) -> std::io::Result<std::time::SystemTime> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// The real filesystem. The only implementation outside tests.
@@ -1459,6 +1480,67 @@ impl MetadataFileIo for StdMetadataFileIo {
     }
     fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
         std::fs::read_to_string(path)
+    }
+    fn modified(&self, path: &Path) -> std::io::Result<std::time::SystemTime> {
+        std::fs::metadata(path).and_then(|m| m.modified())
+    }
+}
+
+/// What [`read_and_parse_metadata_with_io`] parses in place of a file whose bytes are not UTF-8:
+/// non-empty, so it is not taken for a file caught mid-write, and no JSON document, so it fails
+/// the parse as such a file does. The file was read whole, so it is judged as any other
+/// document that does not parse: retried, then corrupt if its size held.
+const NOT_UTF8_CONTENT: &str = "\u{FFFD}";
+
+/// `io.read_to_string(path)`, with a file whose bytes are not UTF-8 read as [`NOT_UTF8_CONTENT`].
+fn read_metadata_text(io: &dyn MetadataFileIo, path: &Path) -> std::io::Result<String> {
+    match io.read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Ok(NOT_UTF8_CONTENT.to_string()),
+        read => read,
+    }
+}
+
+/// Test seam: a `.meta` path armed here is unlinked at the classifier's first parse failure of
+/// it, once the modification time is taken, as another proxy's heal removes the document while
+/// this proxy's classifier is inside its retry window. Each arming fires once.
+#[cfg(test)]
+pub(crate) mod classifier_removal_seam {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static ARMED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static FIRED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    /// Unlink `path` at the next first parse failure the classifier meets on it.
+    pub(crate) fn arm(path: &Path) {
+        ARMED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(path.to_path_buf());
+    }
+
+    /// Whether an arming of `path` fired and unlinked it.
+    pub(crate) fn fired(path: &Path) -> bool {
+        FIRED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|p| p == path)
+    }
+
+    pub(super) fn after_first_parse_failure(path: &Path) {
+        let mut armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(i) = armed.iter().position(|p| p == path) else {
+            return;
+        };
+        armed.swap_remove(i);
+        drop(armed);
+        if std::fs::remove_file(path).is_ok() {
+            FIRED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(path.to_path_buf());
+        }
     }
 }
 
@@ -1511,7 +1593,7 @@ fn read_and_parse_metadata_with_io(
 
     loop {
         read_attempts += 1;
-        match io.read_to_string(path) {
+        match read_metadata_text(io, path) {
             Ok(c) => {
                 if c.is_empty() && read_attempts <= MAX_RETRIES {
                     // Empty file — likely transient mid-write on shared storage
@@ -1577,6 +1659,10 @@ fn read_and_parse_metadata_with_io(
     // Step 5+6: parse with bounded retries
     let mut parse_attempts = 0u32;
     let mut current_content = content;
+    // Whether a re-read returned other text than the read before it, and the modification time
+    // at the first parse failure (step 9): either moving shows a writer at work.
+    let mut text_moved = false;
+    let mut failed_at_mtime: Option<Option<std::time::SystemTime>> = None;
 
     loop {
         parse_attempts += 1;
@@ -1585,6 +1671,17 @@ fn read_and_parse_metadata_with_io(
                 return MetadataReadOutcome::Parsed(Box::new(meta));
             }
             Err(_e) => {
+                if failed_at_mtime.is_none() {
+                    match io.modified(path) {
+                        // Removed since the read (step 10).
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            return MetadataReadOutcome::Missing;
+                        }
+                        mtime => failed_at_mtime = Some(mtime.ok()),
+                    }
+                    #[cfg(test)]
+                    classifier_removal_seam::after_first_parse_failure(path);
+                }
                 if parse_attempts < MAX_RETRIES {
                     // Might be a partial read during in-progress write — retry
                     std::thread::sleep(std::time::Duration::from_millis(
@@ -1592,12 +1689,19 @@ fn read_and_parse_metadata_with_io(
                     ));
 
                     // Re-read the file
-                    match io.read_to_string(path) {
+                    match read_metadata_text(io, path) {
                         Ok(new_content) => {
+                            if new_content != current_content {
+                                text_moved = true;
+                            }
                             current_content = new_content;
                             continue;
                         }
                         Err(e) => {
+                            if e.kind() == std::io::ErrorKind::NotFound {
+                                // Removed since the read before (step 10).
+                                return MetadataReadOutcome::Missing;
+                            }
                             if is_stale_file_handle(&e) {
                                 // Observed, but not a miss: the parse retries on the content it
                                 // already holds, and the outcome is decided by that parse.
@@ -1613,8 +1717,53 @@ fn read_and_parse_metadata_with_io(
                 // All retries exhausted. Classify based on file size stability.
                 // If the file size is unchanged, the parse failure is stable → corrupt.
                 // If the file size changed, it's likely mid-write → transient.
-                let current_size = io.len(path).unwrap_or(initial_size);
+                let current_size = match io.len(path) {
+                    Ok(len) => len,
+                    // Removed since the reads (step 10).
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return MetadataReadOutcome::Missing;
+                    }
+                    Err(_) => initial_size,
+                };
 
+                if current_size == 0 {
+                    // Zero length now is a rewrite caught between its truncate and its body,
+                    // the shape step 4 treats as transient. When the first stat also caught
+                    // one, the two read 0 == 0 although two rewrites ran between them, and
+                    // that is not a stable size.
+                    warn!(
+                        "[METADATA_BLOCKING] Parse failure and the file is empty now (mid-write?): path={:?}, initial_size={}",
+                        path, initial_size
+                    );
+                    return MetadataReadOutcome::TransientMiss;
+                }
+                if text_moved {
+                    // Two partial writes of a document over one page can each stop at a page
+                    // boundary, so equal sizes do not show a stable file; text that changed
+                    // between reads shows a writer.
+                    warn!(
+                        "[METADATA_BLOCKING] Parse failure and the text changed between reads (mid-write?): path={:?}, size={}",
+                        path, current_size
+                    );
+                    return MetadataReadOutcome::TransientMiss;
+                }
+                if let Some(Some(before)) = failed_at_mtime {
+                    match io.modified(path) {
+                        Ok(now) if now == before => {}
+                        // A file another proxy removed has no modification time: it is absent,
+                        // not a write in flight (step 10).
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            return MetadataReadOutcome::Missing;
+                        }
+                        _ => {
+                            warn!(
+                                "[METADATA_BLOCKING] Parse failure and the modification time moved (mid-write?): path={:?}, size={}",
+                                path, current_size
+                            );
+                            return MetadataReadOutcome::TransientMiss;
+                        }
+                    }
+                }
                 if current_size == initial_size {
                     // Size stable across retry window → confident corruption.
                     // Before returning ParseFailure, check for legacy CacheEntry schema.
@@ -2075,6 +2224,28 @@ fn wrong_range_file(
         found,
     })
 }
+/// The first four bytes of every LZ4 frame, the frame magic number `0x184D2204` little-endian.
+/// Every frame a 2.x or 3.x writer puts in a range file starts with them.
+const LZ4_FRAME_MAGIC: [u8; 4] = 0x184D_2204_u32.to_le_bytes();
+/// Why a read refused a range listed uncompressed with no file identity
+/// ([`DiskCacheManager::refuse_uncompressed_range_file`]): its file is not the listed length.
+const UNCOMPRESSED_FILE_OF_THE_WRONG_LENGTH: &str = "uncompressed file of the wrong length";
+/// The same, for a file of the listed length that starts with [`LZ4_FRAME_MAGIC`].
+const UNCOMPRESSED_FILE_STARTS_AS_A_FRAME: &str = "uncompressed file that starts as an LZ4 frame";
+/// Whether the file open on `file` starts with [`LZ4_FRAME_MAGIC`]: a positioned read of its
+/// first four bytes, which leaves the descriptor's offset at the start of the file. A shorter
+/// file, or a failed read, does not. Blocking.
+fn starts_as_lz4_frame(file: &std::fs::File) -> bool {
+    let mut head = [0u8; 4];
+    let read = crate::journal_manager::read_exact_at(file, &mut head, 0);
+    #[cfg(not(unix))]
+    {
+        use std::io::Seek;
+        let mut rewind = file;
+        let _ = rewind.seek(std::io::SeekFrom::Start(0));
+    }
+    read.is_ok() && head == LZ4_FRAME_MAGIC
+}
 /// `fstat` of the descriptor a streamed read uses. Test seam: fails for a `file_path` a test
 /// registered with [`fstat_failure_seam::fail_for`].
 fn fstat_read_descriptor(
@@ -2168,6 +2339,27 @@ pub(crate) mod serve_refusal_log {
             .as_ref()
             .and_then(|log| log.get(key).cloned())
             .unwrap_or_default()
+    }
+}
+/// Test record of the range fills that wrote a `.tmp` to the cache volume, per cache key.
+#[cfg(test)]
+pub(crate) mod range_tmp_write_log {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static LOG: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+    pub(crate) fn note(key: &str) {
+        *LOG.lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .entry(key.to_string())
+            .or_default() += 1;
+    }
+    pub(crate) fn count(key: &str) -> usize {
+        LOG.lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|log| log.get(key).copied())
+            .unwrap_or(0)
     }
 }
 /// Open the range file at `path` and `fstat` the descriptor. `Ok(Err(_))` when the file is not
@@ -2379,16 +2571,32 @@ fn global_range_heal_limiter() -> Arc<RangeHealLimiter> {
 /// tell. The range is treated as a miss, fetched from S3 and re-cached with an identity.
 /// Every 3.0.x writer records one or does not publish (R12.2). Off Unix no writer can record an
 /// identity, so nothing is refused there.
+///
+/// `cache.trust_unverified_ranges` serves such a listing, except one whose file name two cache
+/// keys can share ([`range_file_name_is_shareable`]): another key's fill may have renamed its
+/// file over that path, and with no identity nothing tells them apart.
 pub(crate) fn refuses_unverified_range(range_spec: &crate::cache_types::RangeSpec) -> bool {
     #[cfg(unix)]
     {
-        range_spec.file_identity.is_none() && !trust_unverified_ranges()
+        range_spec.file_identity.is_none()
+            && (!trust_unverified_ranges() || range_file_name_is_shareable(&range_spec.file_path))
     }
     #[cfg(not(unix))]
     {
         let _ = range_spec;
         false
     }
+}
+/// Whether a listed range file's name is one two cache keys of a bucket can both derive: the
+/// part before `_{start}-{end}.bin` is exactly 64 lowercase hexadecimal characters. An object
+/// key longer than 200 bytes after encoding names its files with the hex of its BLAKE3 hash,
+/// and a root object key of 64 lowercase hex characters names its files with itself
+/// ([`sanitize_object_key_for_filename`]); no other name can be shared.
+pub(crate) fn range_file_name_is_shareable(file_path: &str) -> bool {
+    let name = file_path.rsplit('/').next().unwrap_or(file_path);
+    name.rsplit_once('_').is_some_and(|(stem, _)| {
+        stem.len() == 64 && stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 /// Ranges not served or not cached for want of a file identity (R13.5): listings and pending
 /// journal fills refused for serving (R13.1, counted per refusal), journal fills retired by
@@ -2811,10 +3019,11 @@ async fn heal_damaged_range_once(
 ///   consolidation that folds a fill into one;
 /// - at the unlink, when a streamed GET range fill's publish removes it under the slot lock
 ///   (`publish_range_fill_under_slot_lock_at`, [`note_metadata_heal_removed`]). The fill's
-///   journal entry rebuilds the document when consolidation folds it. A publish that then
-///   declines, because the final path holds a range file under the orphan rotation's 600 s
-///   publish window, leaves the key with no document until a later fill publishes, which is
-///   not counted again.
+///   journal entry rebuilds the document when consolidation folds it. The removal stamps the
+///   key's write-order marker, so the fill publishes over a range file under the orphan
+///   rotation's 600 s publish window too; only a stamp that fails leaves such a fill to
+///   decline, and the key with no document until a later fill publishes, which is not
+///   counted again.
 ///
 /// The denominator is `cache.corruption_metadata_total`: a detection that
 /// is never followed by a fill of that key is never healed.
@@ -3318,6 +3527,70 @@ impl DiskCacheManager {
         }
     }
 
+    /// Refuse `range_spec` before a response head when it is listed uncompressed with no file
+    /// identity and the file at its path is not its listed length, or starts as an LZ4 frame:
+    /// the refusals [`Self::stream_range_data_from_with_capacity`] makes on its descriptor, for a
+    /// caller that opens the stream only after the head is sent (a chained serve's later
+    /// extents). A file of the listed length is opened and its first four bytes read, on a
+    /// blocking thread. A listing with an identity is checked against it when the stream opens.
+    /// A file that cannot be `stat`ed or opened, or an unsafe `file_path`, returns `Ok`, and the
+    /// stream that follows reports it.
+    pub(crate) async fn check_uncompressed_range_file(
+        &self,
+        range_spec: &crate::cache_types::RangeSpec,
+    ) -> Result<()> {
+        if range_spec.compression_algorithm != crate::compression::CompressionAlgorithm::None
+            || range_spec.file_identity.is_some()
+            || !is_safe_relative_file_path(&range_spec.file_path)
+        {
+            return Ok(());
+        }
+        let path = self.cache_dir.join("ranges").join(&range_spec.file_path);
+        let Some(stamp) = RangeFileStamp::at(&path) else {
+            return Ok(());
+        };
+        let (stamp, refused) = if stamp.len != range_spec.uncompressed_size {
+            (stamp, UNCOMPRESSED_FILE_OF_THE_WRONG_LENGTH)
+        } else {
+            let probe = path.clone();
+            let opened = tokio::task::spawn_blocking(move || {
+                let file = std::fs::File::open(&probe)?;
+                let meta = file.metadata()?;
+                Ok::<_, std::io::Error>((RangeFileStamp::of(&meta), starts_as_lz4_frame(&file)))
+            })
+            .await;
+            let Ok(Ok((opened, true))) = opened else {
+                return Ok(());
+            };
+            (opened, UNCOMPRESSED_FILE_STARTS_AS_A_FRAME)
+        };
+        if damaged_range_mark_matches(&path, &stamp) {
+            return Err(self.refuse_marked_damaged_range(range_spec, stamp).await);
+        }
+        Err(self
+            .refuse_uncompressed_range_file(range_spec, &path, stamp, refused)
+            .await)
+    }
+    /// Refuse `range_spec`, listed uncompressed with no file identity, whose file at `path`
+    /// (opened or `stat`ed with `stamp`) holds other bytes than the extent's, for the reason
+    /// `refused` names: it is not the listed length, or it starts as an LZ4 frame. Count it, mark
+    /// it and heal it under the heal limit, as [`Self::load_range_data`] refuses a wrong decoded
+    /// length, so the read goes to S3 and the refill lists the extent with its identity.
+    async fn refuse_uncompressed_range_file(
+        &self,
+        range_spec: &crate::cache_types::RangeSpec,
+        path: &Path,
+        stamp: RangeFileStamp,
+        refused: &str,
+    ) -> ProxyError {
+        note_range_file_corruption(&range_spec.file_path, refused);
+        mark_damaged_range_file(path, stamp);
+        self.heal_damaged_range(range_spec, Some(stamp)).await;
+        ProxyError::CacheError(format!(
+            "Uncompressed range file {} holds {} bytes, its listing {}: {} (cache miss - will fetch from S3)",
+            range_spec.file_path, stamp.len, range_spec.uncompressed_size, refused
+        ))
+    }
     /// Refuse a read of `range_spec`'s file, which a read on this proxy found damaged
     /// ([`DamagedRangeMarks`]), and retry its heal under the heal limit: a range only a pending
     /// journal `Add` named is healed once a consolidation pass lists it, and one the limit left
@@ -3561,7 +3834,9 @@ impl DiskCacheManager {
     /// resolves an extent no `.meta` lists takes its spec from here with `label` the ETag its
     /// response head carries, so another version's own `Add`, whose file identity matches its
     /// file, is never served under that head. An empty `label` (an ETag-less origin)
-    /// matches only an `Add` that recorded no ETag.
+    /// matches only an `Add` that recorded no ETag. When no journal holds the extent, the
+    /// `.meta` it may have been folded into is read once more
+    /// ([`Self::pending_journal_range_for_label`]).
     pub async fn find_pending_journal_range_for_etag(
         &self,
         cache_key: &str,
@@ -3581,6 +3856,15 @@ impl DiskCacheManager {
     /// What the pending journals hold for exactly `start..=end` relative to `label`, from one
     /// scan: an `Add` of that version, only `Add`s of other versions, or nothing. A
     /// conflicting extent counts as nothing, as [`Self::find_pending_journal_ranges`] treats it.
+    ///
+    /// Callers ask after a document they read did not list the extent. A fold renames the
+    /// `.meta` in, listing the extents it folded, before the cycle's clean-up removes their
+    /// journal lines, so a caller whose document read came before the rename and whose journal
+    /// read here comes after the clean-up finds the extent in neither. When the journals hold
+    /// nothing for it, the `.meta` is read once more, and its listing is the spec only when that
+    /// document names `label`'s version (the head the caller's serve already carries) and lists
+    /// the extent servable ([`crate::http_proxy::reread_extent_spec`]). An empty `label` names
+    /// no version, so it takes nothing from the `.meta`.
     pub(crate) async fn pending_journal_range_for_label(
         &self,
         cache_key: &str,
@@ -3588,6 +3872,12 @@ impl DiskCacheManager {
         end: u64,
         label: &str,
     ) -> PendingForLabel {
+        #[cfg(test)]
+        crate::fill_visibility_tracker::fold_straddle_seam::run(
+            crate::fill_visibility_tracker::fold_straddle_seam::Site::PendingJournalRange,
+            cache_key,
+        )
+        .await;
         let Ok(candidates) = self
             .pending_journal_ranges_classified(cache_key, start, end)
             .await
@@ -3609,6 +3899,24 @@ impl DiskCacheManager {
             #[cfg(test)]
             serve_refusal_log::note(cache_key, "pending_add_of_another_version");
             return PendingForLabel::OtherVersion;
+        }
+        if !label.is_empty() {
+            if let Ok((Some(folded), _)) = self.get_metadata_unnoted(cache_key).await {
+                if crate::revalidation::etags_equal_ignoring_quotes(
+                    &folded.object_metadata.etag,
+                    label,
+                ) {
+                    if let crate::http_proxy::ExtentSpecReread::Listed(spec) =
+                        crate::http_proxy::reread_extent_spec(Some(&folded), start, end)
+                    {
+                        debug!(
+                            "Extent {}-{} was folded into the .meta of the head's version since the caller's read: cache_key={}",
+                            start, end, cache_key
+                        );
+                        return PendingForLabel::Found(spec);
+                    }
+                }
+            }
         }
         PendingForLabel::Absent
     }
@@ -4328,6 +4636,30 @@ impl DiskCacheManager {
         )
         .await
     }
+    /// Whether the key's `.meta` on disk, of the version `fill_etag` names (quote-insensitive),
+    /// lists exactly `start..=end` with its range file present: the state in which the publish
+    /// drops a fill (`publish_range_fill_under_slot_lock_at`). Read without the slot lock.
+    fn exact_extent_already_listed(
+        &self,
+        cache_key: &str,
+        start: u64,
+        end: u64,
+        fill_etag: &str,
+    ) -> bool {
+        std::fs::read_to_string(self.get_new_metadata_file_path(cache_key))
+            .ok()
+            .and_then(|content| {
+                serde_json::from_str::<crate::cache_types::NewCacheMetadata>(&content).ok()
+            })
+            .filter(|meta| meta.is_stored_for(cache_key))
+            .is_some_and(|meta| {
+                crate::revalidation::etags_equal_ignoring_quotes(
+                    &meta.object_metadata.etag,
+                    fill_etag,
+                ) && meta.ranges.iter().any(|r| r.start == start && r.end == end)
+                    && self.get_new_range_file_path(cache_key, start, end).exists()
+            })
+    }
     /// A range store in two parts. This is the part that needs the manager: validation, the
     /// danger-band admission, compression and the `.tmp` write.
     ///
@@ -4455,6 +4787,7 @@ impl DiskCacheManager {
             let existing_etag = std::fs::read_to_string(&metadata_file_path)
                 .ok()
                 .and_then(|content| serde_json::from_str::<NewCacheMetadata>(&content).ok())
+                .filter(|existing| existing.is_stored_for(cache_key))
                 .map(|existing| existing.object_metadata.etag)
                 .filter(|etag| !etag.is_empty());
             if let Some(existing_etag) = existing_etag {
@@ -4469,13 +4802,26 @@ impl DiskCacheManager {
             }
         }
 
+        // An extent already listed exactly under this fill's version, with its range file
+        // present, is a fill the publish drops. Declined here, before the compression and the
+        // `.tmp` write, so the refill writes nothing to the cache volume. A listing removed in
+        // the meantime makes the next read a miss, which fills it.
+        if self.exact_extent_already_listed(cache_key, start, end, &object_metadata.etag) {
+            debug!(
+                "Declining to cache range {}-{} for key={}: the extent is already listed under \
+                 the same ETag and its range file is present",
+                start, end, cache_key
+            );
+            return Ok(None);
+        }
+
         // ===================================================================
         // P1 — the danger-band publication guard (cache-eviction-at-scale task 36).
         //
         // This is the boundary, not a call site: this function has two production callers
         // (`store_range_shared_witnessed`, which has four in `http_proxy.rs`, and
         // `store_part_as_range_witnessed`) and is where the range GET-miss fill (P5) and page
-        // widening (P6) land, so one check here covers three of U4's nine paths and no
+        // widening (P6) land, so one check here covers three of the capacity guard's nine paths and no
         // alternate route bypasses it. The full-object store is not one of them: it is
         // guarded as P4 in `CacheManager::store_full_object_as_range_witnessed`.
         //
@@ -4485,7 +4831,7 @@ impl DiskCacheManager {
         // so a declined fill does not pay for an LZ4 pass it will throw away.
         //
         // Declining returns `Ok(())` — the caching is skipped and the client's request is
-        // untouched, the same degradation `store_put_as_write_cached_range_with_ttl` takes
+        // untouched, the same degradation `store_put_as_write_cached_range_guarded` takes
         // on a `disk_safety_refusal`. Three of P5's four call sites are `tokio::spawn`ed
         // and ignore the result; the fourth (page widening's absolute-range case) is
         // awaited but assembles its Page in memory from the fetched buffers rather than by
@@ -4593,6 +4939,8 @@ impl DiskCacheManager {
         }
         #[cfg(test)]
         race_range_dir_removal();
+        #[cfg(test)]
+        range_tmp_write_log::note(cache_key);
         // Write to temporary file (keep it as .tmp until metadata is updated). Synced here,
         // before either arm below, because the direct arm renames the `.meta` naming this
         // file before the `.bin` itself; see `write_synced`.
@@ -4771,7 +5119,7 @@ impl DiskCacheManager {
             )));
         }
 
-        // P3a — the GET-response incremental tee, U4's primary GET-facing publication path
+        // P3a — the GET-response incremental tee, the primary GET-facing publication path
         // and the one with no guard of any kind before task 36. Also the range write
         // underneath the write-cache streaming sink (P3b/P7), which is separately gated by
         // `disk_safety_refusal` at `open_write_cache_sink`.
@@ -5156,6 +5504,7 @@ impl PreparedIncrementalCommit {
                     range_spec.start,
                     range_spec.end,
                     &object_metadata.etag,
+                    object_metadata.effective_last_modified().unwrap_or(""),
                     pending,
                     &fill_witness,
                     journal_consolidator.as_ref(),
@@ -5168,6 +5517,10 @@ impl PreparedIncrementalCommit {
             }
             IncrementalPublish::Published(existed) => (existed, None),
         };
+        let fill_witness = published
+            .as_ref()
+            .and_then(|p| p.adopted.clone())
+            .unwrap_or_else(|| fill_witness.clone());
         #[cfg(test)]
         range_rename_pause::before_append(&cache_key).await;
         let (start, end, compressed_size) =
@@ -5298,7 +5651,7 @@ impl DiskCacheManager {
     ///
     /// `commit_incremental_range_shared` uses this for the byte-finalize step and then
     /// writes the journal entry + size deltas. The write-cache PUT path
-    /// (`CacheManager::store_put_as_write_cached_range_with_ttl` via
+    /// (`CacheManager::store_put_as_write_cached_range_guarded` via
     /// `WriteCacheRangeSink::finalize`) uses it directly and writes its `.meta`
     /// immediately through `store_new_metadata`, preserving read-after-write cache
     /// semantics — the journal-only commit defers the `.meta` until consolidation,
@@ -5456,7 +5809,7 @@ impl DiskCacheManager {
         // nothing about the object's tier — it takes no `ObjectMetadata`. Every caller
         // records membership before the range is persisted, and each is commented at
         // that point: `commit_incremental_range_shared` (for the journal write),
-        // `CacheManager::store_put_as_write_cached_range_with_ttl` and
+        // `CacheManager::store_put_as_write_cached_range_guarded` and
         // `store_streamed_write_cache_metadata` (both via `WriteCacheRangeSink::finalize`,
         // before their `store_new_metadata`). Adding an `is_write_cached` parameter here
         // purely to move the assignment would give this function a decision it has no
@@ -5701,6 +6054,10 @@ impl DiskCacheManager {
     /// 2. Parses JSON to NewCacheMetadata structure via spawn_blocking (off async runtime)
     /// 3. Handles corrupted metadata gracefully (returns None, logs error)
     /// 4. Returns None if metadata file doesn't exist
+    ///    In a GET or HEAD it records what it found as the request's lookup of the key. A
+    ///    `.meta` it could not stat, read or parse is not absence: the request's record of the
+    ///    key is dropped instead, so the answer step reads the key itself
+    ///    (`CacheManager::act_on_origin_answer`). Only a missing file records no document.
     /// 5. Checks expiration and returns None if expired
     /// 6. Records metrics for corruption events
     ///
@@ -5710,6 +6067,29 @@ impl DiskCacheManager {
         &self,
         cache_key: &str,
     ) -> Result<Option<crate::cache_types::NewCacheMetadata>> {
+        let looked_up_at = crate::cache::begin_request_lookup(cache_key);
+        match self.get_metadata_unnoted(cache_key).await {
+            Ok((doc, unreadable)) => {
+                crate::cache::note_request_lookup(
+                    cache_key,
+                    doc.as_ref(),
+                    unreadable,
+                    looked_up_at,
+                );
+                Ok(doc)
+            }
+            Err(e) => {
+                crate::cache::note_request_lookup(cache_key, None, true, looked_up_at);
+                Err(e)
+            }
+        }
+    }
+    /// The document, and whether the `.meta` was there but could not be stat'ed, read or parsed
+    /// (a `.meta` removed between the stat and the read is absent).
+    async fn get_metadata_unnoted(
+        &self,
+        cache_key: &str,
+    ) -> Result<(Option<crate::cache_types::NewCacheMetadata>, bool)> {
         let operation_start = std::time::Instant::now();
         let sanitized_key = self.sanitize_cache_key_new(cache_key);
 
@@ -5720,8 +6100,18 @@ impl DiskCacheManager {
 
         let metadata_file_path = self.get_new_metadata_file_path(cache_key);
 
-        // Fast path: check if metadata file exists before acquiring semaphore
-        let file_exists = metadata_file_path.exists();
+        // Fast path: check if metadata file exists before acquiring semaphore. A stat that fails
+        // (EIO, ESTALE, EACCES) is not absence: `Path::exists` reports it as no file.
+        let file_exists = match metadata_file_path.try_exists() {
+            Ok(exists) => exists,
+            Err(e) => {
+                warn!(
+                    "[METADATA_LOOKUP] Failed to stat metadata file, treating as cache miss: cache_key={}, path={:?}, error={}",
+                    cache_key, metadata_file_path, e
+                );
+                return Ok((None, true));
+            }
+        };
         debug!(
             "[METADATA_LOOKUP] Checking metadata file: cache_key={}, sanitized_key={}, path={:?}, exists={}",
             cache_key, sanitized_key, metadata_file_path, file_exists
@@ -5732,7 +6122,7 @@ impl DiskCacheManager {
                 "[METADATA_LOOKUP] Metadata file not found: cache_key={}, sanitized_key={}, path={:?}, result=cache_miss",
                 cache_key, sanitized_key, metadata_file_path
             );
-            return Ok(None);
+            return Ok((None, false));
         }
 
         // Acquire semaphore permit to bound concurrent blocking metadata ops
@@ -5768,7 +6158,7 @@ impl DiskCacheManager {
                     "[METADATA_LOOKUP] Metadata file missing (raced with delete?): cache_key={}, path={:?}",
                     cache_key, metadata_file_path
                 );
-                Ok(None)
+                Ok((None, false))
             }
             MetadataReadOutcome::TransientMiss => {
                 warn!(
@@ -5782,7 +6172,7 @@ impl DiskCacheManager {
                         .record_corrupted_metadata_simple()
                         .await;
                 }
-                Ok(None)
+                Ok((None, true))
             }
             MetadataReadOutcome::Corrupt { reason } => {
                 warn!(
@@ -5796,7 +6186,17 @@ impl DiskCacheManager {
                         .record_corrupted_metadata_simple()
                         .await;
                 }
-                Ok(None)
+                Ok((None, true))
+            }
+            MetadataReadOutcome::Parsed(metadata) if !metadata.is_stored_for(cache_key) => {
+                // Another key's document at this key's path
+                // (`NewCacheMetadata::is_stored_for`): a miss, and it is left in place.
+                debug!(
+                    "[METADATA_LOOKUP] The .meta at this key's path was stored for another key, \
+                     treating as cache miss: cache_key={}, stored_key={}, path={:?}",
+                    cache_key, metadata.cache_key, metadata_file_path
+                );
+                Ok((None, false))
             }
             MetadataReadOutcome::Parsed(metadata) => {
                 // Record metadata file size
@@ -5844,7 +6244,7 @@ impl DiskCacheManager {
                     total_duration.as_secs_f64() * 1000.0
                 );
 
-                Ok(Some(*metadata))
+                Ok((Some(*metadata), false))
             }
         }
     }
@@ -5903,12 +6303,13 @@ async fn stamp_fresh_write_marker_off_worker(
 /// eviction take), this reads the `.meta` and:
 ///
 /// - its ETag differs from `fill_etag` (quote-insensitive): the fill read another object
-///   version from S3 than the one cached. ETags carry no order, so either may be current:
-///   remove the cached version inside this hold
-///   ([`crate::cache::CacheManager::remove_other_version_locked`]), drop the `.tmp` and return
-///   `None`, so neither version stays cached. The caller journals nothing and credits nothing.
-///   With an empty ETag on either side there is nothing to compare, and the fill is only
-///   dropped;
+///   version from S3 than the one cached. The cached version is removed inside this hold by
+///   [`crate::cache::CacheManager::apply_version_rule_locked`], the rule the fills' header-time
+///   step applies too. When `fill_last_modified` is strictly later than the cached version's,
+///   the fill is the newer version and publishes under the marker that removal stamped
+///   ([`PublishedFill::adopted`]). Otherwise drop the `.tmp` and return `None`, so neither
+///   version stays cached; the caller journals nothing and credits nothing. With an empty ETag
+///   on either side there is nothing to compare, and the fill is only dropped;
 /// - the extent is already listed under the same ETag and its `.bin` is present: drop the
 ///   `.tmp`, return `None` (no overwrite, no credit);
 /// - otherwise rename inside the hold and return `Some(range_already_existed)`.
@@ -5927,6 +6328,7 @@ async fn publish_range_fill_under_slot_lock_at(
     start: u64,
     end: u64,
     fill_etag: &str,
+    fill_last_modified: &str,
     pending: PendingRangePublish,
     fill_witness: &crate::cache::FillWitness,
     journal_consolidator: Option<&Arc<crate::journal_consolidator::JournalConsolidator>>,
@@ -5944,23 +6346,67 @@ async fn publish_range_fill_under_slot_lock_at(
         );
         return Ok(None);
     }
-    let text = std::fs::read_to_string(meta_path).ok();
-    let mut published = text
-        .as_deref()
-        .and_then(|text| serde_json::from_str::<crate::cache_types::NewCacheMetadata>(text).ok());
-    // A `.meta` that exists but does not parse (legacy `CacheEntry` shape, a stable parse
-    // failure) would be left in place by a fill that only journals, and every consolidation of
-    // the key would then fail to load it. Classify it under the slot lock already held and, if
-    // it is confidently corrupt, unlink it, so this fill publishes as if no document existed.
-    // The fill's journal entry carries `object_metadata`, so consolidation builds a fresh
-    // document holding only the ranges the journal names; the old document's range files are
-    // listed by nothing and are left to the orphan rotation. The removal counts one heal.
-    if published.is_none() && text.is_some() {
+    let read = std::fs::read_to_string(meta_path);
+    let present = !matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    let mut published = read
+        .ok()
+        .and_then(|text| serde_json::from_str::<crate::cache_types::NewCacheMetadata>(&text).ok());
+    let mut adopted = None;
+    // A `.meta` that is there but does not parse (legacy `CacheEntry` shape, a stable parse
+    // failure, bytes that are not UTF-8) would be left in place by a fill that only journals,
+    // and every consolidation of the key would then fail to load it. Classify it under the slot
+    // lock already held and, if it is confidently corrupt, unlink it, so this fill publishes as
+    // if no document existed. The fill's journal entry carries `object_metadata`, so
+    // consolidation builds a fresh document holding only the ranges the journal names; the old
+    // document's other range files are listed by nothing and are left to the orphan rotation.
+    // The removal counts one heal.
+    //
+    // A corrupt document names no version, so the removal is a damage removal, and in the same
+    // hold it stamps a fresh write-order marker that this fill adopts ([`PublishedFill::adopted`],
+    // as [`crate::cache::CacheManager::apply_version_rule_locked`] does). Every range file now at
+    // a final path of the key was renamed there before the stamp, so it predates the marker
+    // and the check below lets this fill replace it, and the fold retires every pending `Add`
+    // that witnessed an earlier token. Without the stamp, a fill over the range file the
+    // corrupt document listed (a PUT's, under 600 s old) declined and the key stayed uncached
+    // until a fill came after that file aged. A stamp that fails leaves the marker as it was,
+    // and the check decides as for any key with no document.
+    if published.is_none() && present {
         match remove_unloadable_meta_under_slot_lock(meta_path, cache_key).await {
             MetadataReadOutcome::Parsed(meta) => published = Some(*meta),
-            MetadataReadOutcome::Corrupt { .. } => note_metadata_heal_removed(cache_key),
+            MetadataReadOutcome::Corrupt { .. } => {
+                note_metadata_heal_removed(cache_key);
+                let token = crate::cache::WriteToken::fresh();
+                match crate::cache::stamp_write_marker_locked(meta_path, cache_key, &token, &_slot)
+                {
+                    Ok(()) => {
+                        if let Some(consolidator) = journal_consolidator {
+                            consolidator
+                                .journal_manager()
+                                .unpublished_fills()
+                                .forget(cache_key);
+                        }
+                        fill_witness.after_version_change(cache_key, false).await;
+                        adopted = Some(fill_witness.adopting(&token));
+                    }
+                    Err(e) => debug!(
+                        "The heal's write-order stamp failed; the fill publishes only over no \
+                         range file or an old one: key={}, error={}",
+                        cache_key, e
+                    ),
+                }
+            }
             MetadataReadOutcome::Missing | MetadataReadOutcome::TransientMiss => {}
         }
+    }
+    // A document stored for another key that shares this path
+    // (`NewCacheMetadata::is_stored_for`) is no document of this key's: the fill publishes as
+    // over an absent `.meta`, so the check below still keeps it off a recent file, and the
+    // fold that lists it starts a fresh document.
+    if published
+        .as_ref()
+        .is_some_and(|doc| !doc.is_stored_for(cache_key))
+    {
+        published = None;
     }
     // No parseable `.meta` and the final path already holds a
     // file younger than the orphan rotation's publish window. That file is another fill's,
@@ -6024,38 +6470,45 @@ async fn publish_range_fill_under_slot_lock_at(
         if !crate::revalidation::etags_equal_ignoring_quotes(&meta.object_metadata.etag, fill_etag)
         {
             if !meta.object_metadata.etag.is_empty() && !fill_etag.is_empty() {
-                let was_staged = crate::cache::CacheManager::remove_other_version_locked(
+                match crate::cache::CacheManager::apply_version_rule_locked(
                     cache_dir,
                     cache_key,
                     meta_path,
                     &meta,
+                    Some(fill_last_modified).filter(|v| !v.is_empty()),
                     journal_consolidator,
                     &_slot,
+                    fill_witness,
                 )
-                .await;
-                drop(_slot);
-                fill_witness
-                    .after_version_change(cache_key, was_staged)
-                    .await;
-                info!(
-                    "Range fill read another object version than the cached one; the cached \
-                     version was removed and neither is cached: key={}, range={}-{}, \
-                     meta_etag={}, fill_etag={}",
+                .await
+                {
+                    crate::cache::VersionRuleOutcome::AnswerCurrent(witness) => {
+                        adopted = Some(witness);
+                    }
+                    crate::cache::VersionRuleOutcome::Removed { .. } => {
+                        drop(_slot);
+                        debug!(
+                            "Range fill dropped (another version than the cached one, not \
+                             known to be newer): key={}, range={}-{}, fill_etag={}",
+                            cache_key, start, end, fill_etag
+                        );
+                        return Ok(None);
+                    }
+                }
+            } else {
+                debug!(
+                    "Range fill dropped (version differs from published .meta): key={}, \
+                     range={}-{}, meta_etag={}, fill_etag={}",
                     cache_key, start, end, meta.object_metadata.etag, fill_etag
                 );
                 return Ok(None);
             }
-            debug!(
-                "Range fill dropped (version differs from published .meta): key={}, \
-                     range={}-{}, meta_etag={}, fill_etag={}",
-                cache_key, start, end, meta.object_metadata.etag, fill_etag
-            );
-            return Ok(None);
         }
         // An unservable listing also drops the fill: the extent reads as missing until
         // consolidation unlinks and unlists it (`retire_unservable_extents`), after which a
-        // fill publishes normally.
-        if meta.ranges.iter().any(|r| r.start == start && r.end == end)
+        // fill publishes normally. Not after the removal above, which unlisted everything.
+        if adopted.is_none()
+            && meta.ranges.iter().any(|r| r.start == start && r.end == end)
             && pending.final_path.exists()
         {
             debug!(
@@ -6077,6 +6530,7 @@ async fn publish_range_fill_under_slot_lock_at(
         range_already_existed,
         final_path,
         _slot,
+        adopted,
     }))
 }
 
@@ -6239,6 +6693,13 @@ pub fn get_miss_commit_backlog() -> &'static Arc<tokio::sync::Semaphore> {
 pub fn get_miss_commit_backlog_slots() -> usize {
     get_miss_commit_backlog_state().0
 }
+/// GET-miss fills holding a commit-backlog slot now: each can still credit the size figure when
+/// its commit finishes. Graceful shutdown waits for this to reach zero
+/// (`crate::shutdown::await_credit_work`).
+pub(crate) fn get_miss_commits_in_flight() -> usize {
+    let (slots, backlog) = get_miss_commit_backlog_state();
+    slots.saturating_sub(backlog.available_permits())
+}
 
 /// A slot in the GET-miss commit backlog, taken without waiting. `None` when every slot is
 /// held: the caller serves the response uncached and calls
@@ -6364,6 +6825,9 @@ pub(crate) struct PublishedFill {
     pub(crate) range_already_existed: bool,
     final_path: PathBuf,
     _slot: crate::metadata_lock_manager::MetadataLock,
+    /// The witness of the marker this publish stamped when it removed an older cached version
+    /// for this fill's newer one; the journal `Add` and the fill-visibility record carry it.
+    pub(crate) adopted: Option<crate::cache::FillWitness>,
 }
 
 impl PublishedFill {
@@ -7447,7 +7911,20 @@ impl DiskCacheManager {
         let metadata = metadata
             .filter(|m| !crate::cache::CacheManager::is_append_md5_entry(&m.object_metadata));
 
-        // If no metadata, check journals for pending ranges (shared storage mode)
+        // If no metadata, check journals for pending ranges (shared storage mode), and return
+        // what they hold as coverage.
+        //
+        // A fold cannot put this read before its rename and the journal read below after its
+        // clean-up. Every production caller passes a document (`lookup_part_inner`,
+        // `RangeHandler::confirm_absence_against_shared_storage`) or is
+        // `RangeHandler::find_cached_ranges`, which passes none only after its own read found a
+        // `.meta`, and a fold replaces a `.meta` by rename and never removes one. So a `.meta`
+        // this read misses was removed since the caller's read: by an invalidation, or by an
+        // eviction, which stamps no write-order marker. The journals can then still hold that
+        // version's pending extents, and they are returned here. They are not served: the serve
+        // resolves each extent again against the document its head names, taking a journal `Add`
+        // only of that ETag (`pending_journal_range_for_label`), and with no document that
+        // refuses them, so the cost is a refetch from S3.
         if metadata.is_none() {
             let journal_ranges = self
                 .find_pending_journal_ranges(cache_key, requested_start, requested_end)
@@ -7851,6 +8328,20 @@ impl DiskCacheManager {
             let decompressed_data = if range_spec.compression_algorithm
                 == crate::compression::CompressionAlgorithm::None
             {
+                // As the stream refuses it: a listing with no identity over a file that starts
+                // as an LZ4 frame holds a frame, whatever its length.
+                if range_spec.file_identity.is_none()
+                    && compressed_data.starts_with(&LZ4_FRAME_MAGIC)
+                {
+                    return Err(self
+                        .refuse_uncompressed_range_file(
+                            range_spec,
+                            &range_file_path,
+                            file_stamp,
+                            UNCOMPRESSED_FILE_STARTS_AS_A_FRAME,
+                        )
+                        .await);
+                }
                 compressed_data
             } else if let Some(data) =
                 decode_lz4_frames_exact(&compressed_data, range_spec.uncompressed_size)
@@ -8022,6 +8513,32 @@ impl DiskCacheManager {
         path.exists() && marked_damaged_range_file(&path).is_none()
     }
 
+    /// Whether `metadata` lists a range holding all of `start..=end` that a lookup takes as
+    /// coverage, with its range file present: not an append-md5 entry of a release before 3.0.7,
+    /// not unservable, not a listing [`Self::find_cached_ranges`] refuses, and not the listing of
+    /// a part layout entry the part lookup refuses. The caller compares the document's version.
+    pub(crate) fn lists_servable_extent_containing(
+        &self,
+        metadata: &crate::cache_types::NewCacheMetadata,
+        start: u64,
+        end: u64,
+    ) -> bool {
+        let content_length = metadata.object_metadata.content_length;
+        !crate::cache::CacheManager::is_append_md5_entry(&metadata.object_metadata)
+            && metadata.ranges.iter().any(|r| {
+                r.start <= start
+                    && r.end >= end
+                    && !r.unservable
+                    && !unverified_listing_refused(r, content_length)
+                    && !crate::cache::CacheManager::listing_pairs_untrusted_part_entry(
+                        &metadata.object_metadata,
+                        r.start,
+                        r.end,
+                    )
+                    && self.range_spec_file_present(r)
+            })
+    }
+
     /// Stream range data from disk in chunks (Requirement 5.1, 5.4)
     ///
     /// For uncompressed data, streams directly from the file in `chunk_size` chunks.
@@ -8158,7 +8675,7 @@ impl DiskCacheManager {
             .map_err(|e| ProxyError::CacheError(format!("Failed to open range file: {}", e)))?;
 
         // Convert to std::fs::File for FrameDecoder (sync Read trait)
-        let mut std_file = file.into_std().await;
+        let std_file = file.into_std().await;
         // The file this stream reads must be the one its listing describes: `fstat` of
         // this descriptor, before the first byte, so a refused file is a clean miss. A failed
         // `fstat` is a miss too, as on the buffered path, and is not healed: it says nothing
@@ -8182,6 +8699,59 @@ impl DiskCacheManager {
         if damaged_range_mark_matches(&range_file_path, &open_stamp) {
             return Err(self
                 .refuse_marked_damaged_range(range_spec, open_stamp)
+                .await);
+        }
+        // An uncompressed file is the extent's bytes, so its length is the listing's uncompressed
+        // size. A `None` listing over a file of any other length is damaged: refused here, before
+        // the first byte, and marked and healed as `load_range_data` refuses it, so the read goes
+        // to S3 and the refill lists the extent with its identity. The usual cause is a range a
+        // release before 2.3.0 cached raw, whose file a 2.x refill replaced with an LZ4 frame: no
+        // consolidator lists an extent already listed, so the `None` listing stays over the frame.
+        // Without this, a slice that ends before the extent's end would send the frame's bytes as
+        // the object's, and a whole-extent read would send them all before its length check.
+        if compression_algorithm == crate::compression::CompressionAlgorithm::None
+            && meta.len() != expected_size
+        {
+            return Err(self
+                .refuse_uncompressed_range_file(
+                    range_spec,
+                    &range_file_path,
+                    open_stamp,
+                    UNCOMPRESSED_FILE_OF_THE_WRONG_LENGTH,
+                )
+                .await);
+        }
+        // A file of the listed length can still be an LZ4 frame: a 2.x refill with compression
+        // on can write a frame exactly as long as the raw range. Such a listing with no identity
+        // is refused the same way when its file starts as a frame, from four bytes of this
+        // descriptor read on a blocking thread. A raw range whose own bytes start that way is
+        // refused once: its refill is listed `Lz4` with an identity, which reads nothing here.
+        let (mut std_file, starts_as_frame) = if compression_algorithm
+            == crate::compression::CompressionAlgorithm::None
+            && range_spec.file_identity.is_none()
+        {
+            tokio::task::spawn_blocking(move || {
+                let frame = starts_as_lz4_frame(&std_file);
+                (std_file, frame)
+            })
+            .await
+            .map_err(|e| {
+                ProxyError::CacheError(format!(
+                    "Range file check task failed for {}: {}",
+                    range_spec.file_path, e
+                ))
+            })?
+        } else {
+            (std_file, false)
+        };
+        if starts_as_frame {
+            return Err(self
+                .refuse_uncompressed_range_file(
+                    range_spec,
+                    &range_file_path,
+                    open_stamp,
+                    UNCOMPRESSED_FILE_STARTS_AS_A_FRAME,
+                )
                 .await);
         }
         let skipped = if compression_algorithm == crate::compression::CompressionAlgorithm::None
@@ -8477,6 +9047,12 @@ impl DiskCacheManager {
         let metadata =
             serde_json::from_str::<crate::cache_types::NewCacheMetadata>(&metadata_content)
                 .map_err(|e| ProxyError::CacheError(format!("Failed to parse metadata: {}", e)))?;
+        if !metadata.is_stored_for(cache_key) {
+            return Err(ProxyError::CacheError(format!(
+                "The metadata file holds a document stored for another key ({})",
+                metadata.cache_key
+            )));
+        }
 
         Ok(metadata)
     }
@@ -8642,225 +9218,6 @@ impl DiskCacheManager {
         Ok(())
     }
 
-    /// Remove an invalidated range after conditional validation (lazy expiration)
-    /// Implements Requirements 1.4, 1.6, 4.1, 4.2, 4.4
-    ///
-    /// This method should be called during cache lookup when conditional validation
-    /// (If-Modified-Since) returns 200 OK, indicating the cached data is stale.
-    ///
-    /// This method:
-    /// 1. Acquires exclusive file lock on metadata file
-    /// 2. Reads current metadata
-    /// 3. Verifies the range is expired
-    /// 4. Deletes the .bin file for the range
-    /// 5. Removes the range from metadata
-    /// 6. If no ranges remain, deletes the metadata file
-    /// 7. Releases lock
-    /// 8. Debits the range file it unlinked from this instance's size accumulator, by the
-    ///    bytes the unlink removed, and from the write-cache figure when the `.meta` it read
-    ///    classifies the range staged
-    pub async fn remove_invalidated_range(
-        &self,
-        cache_key: &str,
-        range_start: u64,
-        range_end: u64,
-    ) -> Result<()> {
-        let operation_start = std::time::Instant::now();
-        info!(
-            "Starting invalidated range removal: key={}, range={}-{}, operation=remove_invalidated_range",
-            cache_key, range_start, range_end
-        );
-
-        let metadata_path = self.get_new_metadata_file_path(cache_key);
-        // The lock lives in the SHARED slot namespace (`metadata_lock_manager::slot_lock_path`),
-        // not at a per-key `{key}.meta.lock`. A per-key lock file that nobody writes a payload
-        // into was the state the retired stale-detection branches judged stale, and every such
-        // branch then unlinked the live holder's file. The slot file is never unlinked.
-
-        // Check if metadata file exists
-        if !metadata_path.exists() {
-            debug!(
-                "Metadata file not found for range removal: key={}, path={:?}, result=skip",
-                cache_key, metadata_path
-            );
-            return Ok(());
-        }
-
-        // Acquire the key's metadata slot lock, held as a guard for the rest of the function.
-        // Bounded by the configured wait budget and taken on the blocking pool.
-        let lock_start = std::time::Instant::now();
-        let _meta_lock = self.acquire_meta_slot_lock(cache_key).await?;
-
-        let lock_duration = lock_start.elapsed();
-        debug!(
-            "Acquired exclusive lock for range removal: key={}, wait_time={:.2}ms",
-            cache_key,
-            lock_duration.as_secs_f64() * 1000.0
-        );
-
-        // Read metadata
-        let mut metadata = match self.load_metadata_new(cache_key).await {
-            Ok(meta) => meta,
-            Err(e) => {
-                error!(
-                    "Failed to load metadata for range removal: key={}, error={}",
-                    cache_key, e
-                );
-                return Err(e);
-            }
-        };
-
-        // Whether this call unlinked the (parseable) `.meta`, which debits `cached_objects`.
-        let mut meta_unlinked = false;
-        // The bytes this call's unlink of the range file removed, and the range's staged bytes
-        // when the `.meta` read above classifies it staged.
-        let mut unlinked: Option<(u64, Option<u64>)> = None;
-
-        // Find the specific expired range
-        let range_to_remove = metadata
-            .ranges
-            .iter()
-            .find(|r| r.start == range_start && r.end == range_end)
-            .cloned();
-
-        if let Some(range) = range_to_remove {
-            info!(
-                "Removing range: key={}, range={}-{}, file={}",
-                cache_key, range_start, range_end, range.file_path
-            );
-
-            // Delete .bin file for this range (Requirement 9.4)
-            let range_path = self.cache_dir.join("ranges").join(&range.file_path);
-            if range_path.exists() {
-                // The bytes this unlink removes, read just before it, under the slot lock held
-                // above; the listing's size when the stat fails.
-                let on_disk = std::fs::metadata(&range_path)
-                    .map(|m| m.len())
-                    .unwrap_or(range.compressed_size);
-                match std::fs::remove_file(&range_path) {
-                    Ok(_) => {
-                        unlinked = Some((
-                            on_disk,
-                            crate::cache_types::is_staged_range_spec(
-                                &range,
-                                metadata.object_metadata.is_write_cached,
-                            )
-                            .then_some(range.compressed_size),
-                        ));
-                        debug!(
-                            "Deleted range binary file: key={}, range={}-{}, path={:?}",
-                            cache_key, range_start, range_end, range_path
-                        );
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Failed to delete range binary file: key={}, range={}-{}, path={:?}, error={}",
-                            cache_key, range_start, range_end, range_path, e
-                        );
-                        // Continue anyway - metadata will be updated
-                    }
-                }
-            } else {
-                debug!(
-                    "Range binary file already deleted: key={}, range={}-{}, path={:?}",
-                    cache_key, range_start, range_end, range_path
-                );
-            }
-
-            // Remove this range from metadata
-            metadata
-                .ranges
-                .retain(|r| !(r.start == range_start && r.end == range_end));
-
-            debug!(
-                "Range removed from metadata: key={}, range={}-{}, remaining_ranges={}",
-                cache_key,
-                range_start,
-                range_end,
-                metadata.ranges.len()
-            );
-
-            if metadata.ranges.is_empty() {
-                // No ranges left, delete metadata file (Requirement 1.7, 9.5)
-                match std::fs::remove_file(&metadata_path) {
-                    Ok(_) => {
-                        meta_unlinked = true;
-                        info!(
-                            "Deleted metadata file (no ranges remaining): key={}, path={:?}",
-                            cache_key, metadata_path
-                        );
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Failed to delete metadata file: key={}, path={:?}, error={}",
-                            cache_key, metadata_path, e
-                        );
-                    }
-                }
-            } else {
-                // Update metadata with remaining ranges
-                let json = serde_json::to_string_pretty(&metadata).map_err(|e| {
-                    error!(
-                        "Failed to serialize metadata after range removal: key={}, error={}",
-                        cache_key, e
-                    );
-                    ProxyError::CacheError(format!("Failed to serialize metadata: {}", e))
-                })?;
-
-                // Temp + rename, under the slot lock held above: a peer or this proxy's
-                // collector reading the `.meta` now sees the old document or the new one whole,
-                // never the empty file an in-place `std::fs::write` leaves between its truncate
-                // and its write.
-                write_atomic(&metadata_path, json.as_bytes())
-                    .await
-                    .inspect_err(|e| {
-                        error!(
-                            "Failed to write metadata after range removal: key={}, path={:?}, error={}",
-                            cache_key, metadata_path, e
-                        );
-                    })?;
-
-                debug!(
-                    "Metadata updated after range removal: key={}, remaining_ranges={}",
-                    cache_key,
-                    metadata.ranges.len()
-                );
-            }
-        } else {
-            debug!(
-                "Range not found for removal: key={}, range={}-{}, result=skip",
-                cache_key, range_start, range_end
-            );
-        }
-
-        // The debits for the unlinked range file and (parseable) `.meta`, after the slot is
-        // released: `decrement_cached_objects` takes `size_state.lock`, and the slot is the
-        // innermost lock. A file already absent is not debited: whoever removed it debited it.
-        drop(_meta_lock);
-        if let Some(consolidator) = &self.journal_consolidator {
-            if let Some((bytes, staged)) = unlinked {
-                let accumulator = consolidator.size_accumulator();
-                accumulator.subtract_range(cache_key, range_start, range_end, bytes);
-                if let Some(staged) = staged {
-                    accumulator.subtract_write_cache(staged);
-                }
-            }
-            if meta_unlinked {
-                consolidator.decrement_cached_objects(1).await;
-            }
-        }
-        let total_duration = operation_start.elapsed();
-        info!(
-            "Invalidated range removal completed: key={}, range={}-{}, total_duration={:.2}ms",
-            cache_key,
-            range_start,
-            range_end,
-            total_duration.as_secs_f64() * 1000.0
-        );
-
-        Ok(())
-    }
-
     /// Check if a cached object is expired and needs conditional validation.
     /// Evaluates GET freshness against a caller-supplied TTL (`current_get_ttl`)
     /// rather than the stored `expires_at`. This ensures that a tightened or zeroed
@@ -8902,11 +9259,14 @@ impl DiskCacheManager {
         let metadata_path = self.get_new_metadata_file_path(cache_key);
 
         // Read and parse metadata, treating any failure as expired
-        let metadata_content = match tokio::fs::read_to_string(&metadata_path).await {
-            // A `.meta` exists. Whether it supersedes a fill-visibility entry is decided after
-            // the parse below, because a HEAD-only `.meta` of the same version does not.
-            Ok(content) => content,
+        let read = match tokio::fs::read_to_string(&metadata_path).await {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(test)]
+                crate::fill_visibility_tracker::fold_straddle_seam::run(
+                    crate::fill_visibility_tracker::fold_straddle_seam::Site::ExpirationCheck,
+                    cache_key,
+                )
+                .await;
                 // No `.meta` yet. If this instance committed a streamed fill of the key that the
                 // consolidator has not folded, judge it by the same rule the `.meta` would be
                 // judged by. A zero `get_ttl` never consults the tracker, so that verdict is
@@ -8933,6 +9293,19 @@ impl DiskCacheManager {
                         }
                     }
                 }
+                // A fold renames the `.meta` into place before it drops the entry it folded
+                // (`JournalConsolidator::write_metadata_to_disk`, then `note_folded`), so a check
+                // that found neither straddled a fold. Read the `.meta` once more and judge it if
+                // it is there now: disk wins.
+                tokio::fs::read_to_string(&metadata_path).await
+            }
+            other => other,
+        };
+        let metadata_content = match read {
+            // A `.meta` exists. Whether it supersedes a fill-visibility entry is decided after
+            // the parse below, because a HEAD-only `.meta` of the same version does not.
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // Metadata file doesn't exist — treat as expired (fail-safe)
                 warn!(
                     "Metadata file not found during expiration check: cache_key={}, path={:?}",
@@ -8989,6 +9362,20 @@ impl DiskCacheManager {
         // `created_at` of the two, which is what the `.meta` will carry once the fill is folded
         // onto it. A zero `get_ttl` never consults the tracker, so its verdict is the `.meta`'s
         // below (Expired).
+        if !metadata.is_stored_for(cache_key) {
+            // Another key's document at this key's path: no document of this key's.
+            debug!(
+                "The .meta at this key's path was stored for another key, expired without a \
+                 document: cache_key={}, stored_key={}",
+                cache_key, metadata.cache_key
+            );
+            return Ok(CheckedExpiration::without_document(
+                ObjectExpirationResult::Expired {
+                    last_modified: None,
+                    etag: None,
+                },
+            ));
+        }
         if let Some(tracker) = &self.fill_visibility_tracker {
             if !current_get_ttl.is_zero() && metadata.ranges.is_empty() {
                 if let Some(tracked) = tracker.lookup_over_disk_meta(cache_key, &metadata) {
@@ -9118,11 +9505,16 @@ impl DiskCacheManager {
             && metadata.object_metadata.effective_last_modified().is_none();
 
         // An entry a write that S3 answered `5xx` expired (`expire_for_write`) is revalidated
-        // whatever its age, until an origin `304` sent after the expiry clears it.
+        // whatever its age, until an origin `304` sent after the expiry clears it. So is a staged
+        // entry past `put_ttl`, until an origin `304`: `put_ttl` expiry behaves as `get_ttl`
+        // expiry. Only an origin that returns `Last-Modified` on a PUT reaches this term with a
+        // staged entry; Amazon S3's PUT returns none, so `missing_write_cache_last_modified`
+        // already holds for it.
         let expired = ttl_expired
             || missing_write_cache_last_modified
             || no_validator_at_all
-            || metadata.is_write_expired();
+            || metadata.is_write_expired()
+            || metadata.is_put_ttl_expired_unvalidated(now);
 
         if no_validator_at_all {
             warn!(
@@ -10313,7 +10705,8 @@ pub fn get_sharded_path(
 /// Run `create` and, when it fails with `NotFound` because the size fold removed the empty
 /// directory between this fill's `create_dir_all` and its temp-file create
 /// (`st_size_fold::remove_empty_shard_dirs`), create `dir` again and run it once more. One retry
-/// is enough: the fold removes only a leaf empty for an hour, and the one this re-creates is new.
+/// is enough: the fold removes only a directory last modified an hour or more ago, and the one
+/// this re-creates is new.
 pub(crate) fn retry_after_dir_removed<T>(
     dir: Option<&std::path::Path>,
     mut create: impl FnMut() -> std::io::Result<T>,
@@ -10886,9 +11279,9 @@ mod stale_file_handle_counter_tests {
     static COUNTER_LOCK: Mutex<()> = Mutex::new(());
 
     /// Injects a scripted sequence of `stat` and read results, in order.
-    struct ScriptedIo {
-        lens: Mutex<VecDeque<std::io::Result<u64>>>,
-        reads: Mutex<VecDeque<std::io::Result<String>>>,
+    pub(super) struct ScriptedIo {
+        pub(super) lens: Mutex<VecDeque<std::io::Result<u64>>>,
+        pub(super) reads: Mutex<VecDeque<std::io::Result<String>>>,
     }
 
     impl MetadataFileIo for ScriptedIo {
@@ -11163,6 +11556,228 @@ mod stale_file_handle_counter_tests {
     }
 }
 
+/// The classifier's write-in-flight shapes (step 8 and step 9 of
+/// [`read_and_parse_metadata_with_io`]): a document a peer is rewriting is never classified
+/// corrupt, so the validation pass never unlinks it, and a stable corrupt one still is.
+#[cfg(test)]
+mod metadata_write_in_flight_tests {
+    use super::stale_file_handle_counter_tests::ScriptedIo;
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    /// [`ScriptedIo`] with a scripted sequence of modification times.
+    struct TimedIo {
+        io: ScriptedIo,
+        mtimes: Mutex<VecDeque<std::io::Result<std::time::SystemTime>>>,
+    }
+    impl MetadataFileIo for TimedIo {
+        fn len(&self, path: &Path) -> std::io::Result<u64> {
+            self.io.len(path)
+        }
+        fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+            self.io.read_to_string(path)
+        }
+        fn modified(&self, _path: &Path) -> std::io::Result<std::time::SystemTime> {
+            self.mtimes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("the test scripted too few modification times")
+        }
+    }
+    fn torn(len: usize) -> String {
+        format!("{{\"object_metadata\":{{\"etag\":\"{}", "a".repeat(len))
+    }
+
+    /// A document that fails to parse is never classified corrupt when the final `stat` reads
+    /// zero length, even though the first `stat` also read zero.
+    ///
+    /// This is the interleaving a peer rewriting `{key}.meta` in place with `std::fs::write`
+    /// produces when both stats land between a rewrite's truncate and its body: the reads see
+    /// non-empty partial text, the sizes read 0 and 0, and `0 == 0` passed for a stable size,
+    /// so the validation pass unlinked a live document.
+    #[test]
+    fn zero_length_at_both_stats_is_a_write_in_flight_not_corruption() {
+        let io = ScriptedIo {
+            lens: Mutex::new(VecDeque::from([Ok(0), Ok(0)])),
+            reads: Mutex::new(VecDeque::from([
+                Ok("{\"partial\"aaaa".to_string()),
+                Ok("{\"partial\"aaaaaaaa".to_string()),
+                Ok("{\"partial\"aaaaaaaaaaaa".to_string()),
+            ])),
+        };
+        let outcome =
+            read_and_parse_metadata_with_io(Path::new("/unused/rewriting.meta"), u64::MAX, &io);
+        assert!(
+            matches!(outcome, MetadataReadOutcome::TransientMiss),
+            "a .meta that is empty at the final stat is mid-write, and Corrupt here makes the \
+             validation pass unlink a document a peer is writing: got {outcome:?}"
+        );
+    }
+
+    /// A document over one page that a peer rewrites can show the same non-zero size at both
+    /// `stat`s, each caught at a page boundary of another rewrite. The reads then return other
+    /// text each time, which a stable file never does: the classifier calls it in flight.
+    #[test]
+    fn equal_page_sizes_with_changing_text_are_a_write_in_flight() {
+        let io = ScriptedIo {
+            lens: Mutex::new(VecDeque::from([Ok(4096), Ok(4096)])),
+            reads: Mutex::new(VecDeque::from([
+                Ok(torn(10)),
+                Ok(torn(200)),
+                Ok(torn(4000)),
+            ])),
+        };
+        let outcome =
+            read_and_parse_metadata_with_io(Path::new("/unused/rewriting.meta"), u64::MAX, &io);
+        assert!(
+            matches!(outcome, MetadataReadOutcome::TransientMiss),
+            "the text changed between the reads, so a writer is at work and Corrupt here makes \
+             the validation pass unlink a document a peer is writing: got {outcome:?}"
+        );
+    }
+
+    /// The same size and the same torn text at every read, with the modification time moved
+    /// across the window: two rewrites each stopped at the same page boundary. The classifier
+    /// calls it in flight.
+    #[test]
+    fn equal_sizes_and_text_with_a_moved_mtime_are_a_write_in_flight() {
+        let t0 = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+        let io = TimedIo {
+            io: ScriptedIo {
+                lens: Mutex::new(VecDeque::from([Ok(4096), Ok(4096)])),
+                reads: Mutex::new(VecDeque::from([
+                    Ok(torn(4000)),
+                    Ok(torn(4000)),
+                    Ok(torn(4000)),
+                ])),
+            },
+            mtimes: Mutex::new(VecDeque::from([
+                Ok(t0),
+                Ok(t0 + std::time::Duration::from_millis(150)),
+            ])),
+        };
+        let outcome =
+            read_and_parse_metadata_with_io(Path::new("/unused/rewriting.meta"), u64::MAX, &io);
+        assert!(
+            matches!(outcome, MetadataReadOutcome::TransientMiss),
+            "the modification time moved across the window, so a writer is at work: got \
+             {outcome:?}"
+        );
+    }
+
+    /// Control: the same size, the same text and the same modification time across the window
+    /// is a stable corrupt document, still classified corrupt so the validation pass heals it.
+    #[test]
+    fn a_stable_size_text_and_mtime_is_still_corrupt() {
+        let t0 = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+        let io = TimedIo {
+            io: ScriptedIo {
+                lens: Mutex::new(VecDeque::from([Ok(4096), Ok(4096)])),
+                reads: Mutex::new(VecDeque::from([
+                    Ok(torn(4000)),
+                    Ok(torn(4000)),
+                    Ok(torn(4000)),
+                ])),
+            },
+            mtimes: Mutex::new(VecDeque::from([Ok(t0), Ok(t0)])),
+        };
+        let outcome =
+            read_and_parse_metadata_with_io(Path::new("/unused/corrupt.meta"), u64::MAX, &io);
+        assert!(
+            matches!(
+                outcome,
+                MetadataReadOutcome::Corrupt {
+                    reason: CorruptReason::ParseFailure
+                }
+            ),
+            "a document whose size, text and modification time held is corrupt: got {outcome:?}"
+        );
+    }
+
+    fn legacy() -> String {
+        "{\"body\":[1,2,3],\"is_put_cached\":false,\"cache_key\":\"b/k\"}".to_string()
+    }
+    fn not_found<T>() -> std::io::Result<T> {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+
+    /// A damaged document (legacy `CacheEntry` shape) that another proxy's heal removes while
+    /// the classifier retries its parse is absent, wherever the removal lands: at the re-read, at
+    /// the final `stat`, or at the final modification-time read. The suite's `T28b` met all
+    /// three in turn: the re-reads found no file and kept the text already read, the final
+    /// `stat` was read as the first size, and the missing modification time was taken for a
+    /// moved one, so a removal became a write in flight and the fill declined. Control: a
+    /// modification time that cannot be read for another reason is still in flight. Each script
+    /// also covers the reads the base needs, so the base returns its outcome rather than running
+    /// out of script.
+    ///
+    /// Vacuity traps. An adjacent value: the assertion reads the outcome the callers branch on,
+    /// and the control asserts `TransientMiss`, so a classifier that returned `Missing` for every
+    /// error fails it. A fixture that never reaches the guard: the first read returns the legacy
+    /// document, which fails the parse, so each removal is met inside the retry window, and the
+    /// first modification time is scripted, so the step 9 comparison is armed.
+    #[test]
+    fn a_damaged_document_removed_during_the_retry_window_is_absent() {
+        let t0 = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+        let len = legacy().len() as u64;
+        let at_reread = TimedIo {
+            io: ScriptedIo {
+                lens: Mutex::new(VecDeque::from([Ok(len), not_found()])),
+                reads: Mutex::new(VecDeque::from([Ok(legacy()), not_found(), not_found()])),
+            },
+            mtimes: Mutex::new(VecDeque::from([Ok(t0), not_found()])),
+        };
+        let at_final_stat = TimedIo {
+            io: ScriptedIo {
+                lens: Mutex::new(VecDeque::from([Ok(len), not_found()])),
+                reads: Mutex::new(VecDeque::from([Ok(legacy()), Ok(legacy()), Ok(legacy())])),
+            },
+            mtimes: Mutex::new(VecDeque::from([Ok(t0), not_found()])),
+        };
+        let at_mtime = TimedIo {
+            io: ScriptedIo {
+                lens: Mutex::new(VecDeque::from([Ok(len), Ok(len)])),
+                reads: Mutex::new(VecDeque::from([Ok(legacy()), Ok(legacy()), Ok(legacy())])),
+            },
+            mtimes: Mutex::new(VecDeque::from([Ok(t0), not_found()])),
+        };
+        let control = TimedIo {
+            io: ScriptedIo {
+                lens: Mutex::new(VecDeque::from([Ok(len), Ok(len)])),
+                reads: Mutex::new(VecDeque::from([Ok(legacy()), Ok(legacy()), Ok(legacy())])),
+            },
+            mtimes: Mutex::new(VecDeque::from([
+                Ok(t0),
+                Err(std::io::ErrorKind::PermissionDenied.into()),
+            ])),
+        };
+        let classify = |io: &TimedIo| match read_and_parse_metadata_with_io(
+            Path::new("/unused/healed.meta"),
+            u64::MAX,
+            io,
+        ) {
+            MetadataReadOutcome::Missing => "Missing",
+            MetadataReadOutcome::TransientMiss => "TransientMiss",
+            MetadataReadOutcome::Corrupt { .. } => "Corrupt",
+            MetadataReadOutcome::Parsed(_) => "Parsed",
+        };
+        assert_eq!(
+            [
+                classify(&at_reread),
+                classify(&at_final_stat),
+                classify(&at_mtime),
+                classify(&control),
+            ],
+            ["Missing", "Missing", "Missing", "TransientMiss"],
+            "(removed at the re-read, at the final stat, at the final modification-time read; \
+             control: a modification time unreadable for another reason): TransientMiss for a \
+             removal makes the answer step decline the GET's fill, so the key stays uncached"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11218,7 +11833,7 @@ mod tests {
         );
     }
 
-    /// R15.2 at `invalidate_all_ranges` (U1): when one `.bin` unlink fails, the `.meta`
+    /// R15.2 at `invalidate_all_ranges`: when one `.bin` unlink fails, the `.meta`
     /// survives listing exactly that extent, so the surviving file stays named. The other
     /// extent's `.bin` is removed and unlisted.
     #[tokio::test]
@@ -12687,7 +13302,7 @@ mod tests {
              another inode)"
         );
     }
-    /// U2: a journal-only fill holds the key's slot lock from the `.bin` rename through
+    /// A journal-only fill holds the key's slot lock from the `.bin` rename through
     /// its journal append. A probe taken in between (the fill paused just before the append)
     /// must fail to acquire; otherwise a slot holder can see a `.bin` that no journal line or
     /// `.meta` names yet.
@@ -12727,7 +13342,7 @@ mod tests {
         assert!(dc.get_new_range_file_path(key, 0, 1023).exists());
     }
 
-    /// U2: a journal-only fill whose journal append fails removes the `.bin` it renamed,
+    /// A journal-only fill whose journal append fails removes the `.bin` it renamed,
     /// so nothing is left that no journal line or `.meta` names.
     #[tokio::test]
     async fn journal_only_fill_removes_its_bin_when_the_journal_append_fails() {
@@ -13478,6 +14093,87 @@ mod tests {
         assert!(!cache_manager
             .get_new_range_file_path(cache_key, 0, 1023)
             .exists());
+    }
+    /// A refill of an extent already listed exactly under the same ETag, with its range file
+    /// present, writes no `.tmp`: `prepare_range_store` declines it before compressing, as the
+    /// publish would drop it. A fill of another extent of the same document still writes one.
+    ///
+    /// RED SIDE: no check before the write. The refill compresses and writes its `.tmp`, and the
+    /// publish then deletes it. Vacuity: the control fill shows the seam counting a write, and
+    /// the precondition shows the extent listed and its file present under the same ETag.
+    #[tokio::test]
+    async fn an_exactly_listed_extent_is_not_written_again() {
+        use crate::cache_types::{NewCacheMetadata, ObjectMetadata};
+        let temp_dir = TempDir::new().unwrap();
+        let mut cache_manager =
+            DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
+        cache_manager.initialize().await.unwrap();
+        let cache_key = "test-bucket/exact-refill";
+        let om = ObjectMetadata {
+            etag: "\"e1\"".to_string(),
+            content_length: 1024,
+            ..Default::default()
+        };
+        let data = vec![7u8; 1024];
+        cache_manager
+            .store_range_witnessed(
+                cache_key,
+                0,
+                1023,
+                &data,
+                om.clone(),
+                Duration::from_secs(3600),
+                true,
+            )
+            .await
+            .unwrap();
+        let meta: NewCacheMetadata = serde_json::from_str(
+            &std::fs::read_to_string(cache_manager.get_new_metadata_file_path(cache_key)).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            meta.object_metadata.etag == om.etag
+                && meta.ranges.iter().any(|r| r.start == 0 && r.end == 1023)
+                && cache_manager
+                    .get_new_range_file_path(cache_key, 0, 1023)
+                    .exists(),
+            "PRECONDITION: 0-1023 must be listed under the same ETag with its file present"
+        );
+        let before = range_tmp_write_log::count(cache_key);
+        let control = cache_manager
+            .prepare_range_store_witnessed(
+                cache_key,
+                0,
+                511,
+                &data[..512],
+                om.clone(),
+                Duration::from_secs(3600),
+                true,
+            )
+            .await
+            .unwrap();
+        let control_wrote = range_tmp_write_log::count(cache_key) - before;
+        drop(control);
+        let before = range_tmp_write_log::count(cache_key);
+        let refill = cache_manager
+            .prepare_range_store_witnessed(
+                cache_key,
+                0,
+                1023,
+                &data,
+                om.clone(),
+                Duration::from_secs(3600),
+                true,
+            )
+            .await
+            .unwrap();
+        let refill_wrote = range_tmp_write_log::count(cache_key) - before;
+        assert_eq!(
+            (control_wrote, refill.is_some(), refill_wrote),
+            (1, false, 0),
+            "(.tmp writes of a fill of another extent, the exact refill reached the publish, \
+             .tmp writes of the exact refill)"
+        );
     }
 
     #[tokio::test]
@@ -17802,6 +18498,240 @@ mod tests {
         } else {
             self_heal_stream(dcm, spec).await
         }
+    }
+
+    /// Relist `cache_key`'s range at `start` as a release before 2.3.0 listed a range it cached
+    /// with compression off (`CompressionAlgorithm::None`, `len` bytes, no file identity), and put
+    /// `file` under it. Returns the listing as the `.meta` on disk now holds it.
+    fn none_listing_over(
+        dcm: &DiskCacheManager,
+        cache_key: &str,
+        start: u64,
+        end: u64,
+        len: u64,
+        file: &[u8],
+    ) -> crate::cache_types::RangeSpec {
+        let meta_path = dcm.get_new_metadata_file_path(cache_key);
+        let mut meta: crate::cache_types::NewCacheMetadata =
+            serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+        let listing = meta
+            .ranges
+            .iter_mut()
+            .find(|r| r.start == start && r.end == end)
+            .expect("fixture: the range is listed");
+        listing.compression_algorithm = CompressionAlgorithm::None;
+        listing.compressed_size = len;
+        listing.uncompressed_size = len;
+        listing.file_identity = None;
+        let bin = dcm.cache_dir.join("ranges").join(&listing.file_path);
+        std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        std::fs::write(&bin, file).unwrap();
+        let spec = self_heal_listed(dcm, cache_key, start, end).expect("fixture: still listed");
+        assert!(
+            spec.compression_algorithm == CompressionAlgorithm::None
+                && spec.file_identity.is_none()
+                && spec.uncompressed_size == len
+                && spec.start > 0,
+            "fixture: a 2.2.4-shaped listing above byte 0: {spec:?}"
+        );
+        spec
+    }
+
+    /// Open `spec` the `shape` way (`slice`: `stream_range_data_between` of `from..to`; `whole`:
+    /// `stream_range_data`) and return the bytes it sends, or `Err` when the open refuses it, so
+    /// before any byte. A stream error after bytes is returned as the bytes sent before it.
+    async fn none_listing_read(
+        dcm: &DiskCacheManager,
+        spec: &crate::cache_types::RangeSpec,
+        shape: &str,
+        from: u64,
+        to: u64,
+    ) -> std::result::Result<Vec<u8>, String> {
+        use futures::StreamExt;
+        async fn drain(stream: impl futures::Stream<Item = Result<bytes::Bytes>>) -> Vec<u8> {
+            let mut stream = std::pin::pin!(stream);
+            let mut out = Vec::new();
+            while let Some(Ok(chunk)) = stream.next().await {
+                out.extend_from_slice(&chunk);
+            }
+            out
+        }
+        match shape {
+            "slice" => match dcm.stream_range_data_between(spec, 65_536, from, to).await {
+                Ok((stream, _)) => Ok(drain(stream).await),
+                Err(e) => Err(e.to_string()),
+            },
+            _ => match dcm.stream_range_data(spec, 65_536).await {
+                Ok(stream) => Ok(drain(stream).await),
+                Err(e) => Err(e.to_string()),
+            },
+        }
+    }
+
+    /// With `cache.trust_unverified_ranges: true` a lookup serves a range
+    /// listed with no file identity. A release before 2.3.0 with compression off listed such
+    /// ranges `CompressionAlgorithm::None`; a 2.x refill of the same extent renamed an LZ4 frame
+    /// over the file, and no consolidator lists an extent already listed, so the `None` listing
+    /// stays over the frame. The stream refuses it before its first byte, on a bounded slice and
+    /// on the whole extent, and heals it: the listing and its file are gone, so the refill lists
+    /// the extent again with an identity.
+    ///
+    /// # RED SIDE
+    ///
+    /// Without the length check the slice sends the frame's bytes from the slice's offset and
+    /// heals nothing; the whole extent sends every byte of the frame, then a length error.
+    #[tokio::test]
+    async fn a_none_tagged_listing_over_an_lz4_frame_file_is_not_streamed() {
+        let data = self_heal_payload(300_000);
+        let frame = crate::compression::CompressionHandler::encode_store_mode_frame(&data).unwrap();
+        assert_ne!(
+            frame.len(),
+            data.len(),
+            "fixture: the frame's length differs from the data's"
+        );
+        let start = 1_048_576u64;
+        let end = start + data.len() as u64 - 1;
+        let (from, to) = (1_000u64, 1_000 + 4_096);
+        let mut failures: Vec<String> = Vec::new();
+        for shape in ["slice", "whole"] {
+            let temp_dir = TempDir::new().unwrap();
+            let mut dcm =
+                DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
+            dcm.initialize().await.unwrap();
+            dcm.set_range_heal_limiter_for_test(Arc::new(RangeHealLimiter::new(
+                64,
+                std::time::Duration::from_secs(60),
+            )));
+            let cache_key = format!("heal-bucket/none-over-frame-{shape}.bin");
+            self_heal_store(&mut dcm, &cache_key, start, &data, 4 * 1_048_576).await;
+            let spec = none_listing_over(&dcm, &cache_key, start, end, data.len() as u64, &frame);
+            let bin = temp_dir.path().join("ranges").join(&spec.file_path);
+            let served = none_listing_read(&dcm, &spec, shape, from, to).await;
+            let still_listed = self_heal_listed(&dcm, &cache_key, start, end).is_some();
+            match &served {
+                Ok(bytes) => failures.push(format!(
+                    "{shape}: THE STREAM OPENED A `None` LISTING OVER AN LZ4 FRAME AND SENT {} \
+                     BYTES (the frame's own bytes: {}); listed after: {still_listed}, file \
+                     after: {}",
+                    bytes.len(),
+                    frame.windows(bytes.len().max(1)).any(|w| w == &bytes[..]),
+                    bin.exists()
+                )),
+                Err(_) if still_listed || bin.exists() => failures.push(format!(
+                    "{shape}: refused but not healed: listed after: {still_listed}, file after: {}",
+                    bin.exists()
+                )),
+                Err(_) => {}
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// The control for [`a_none_tagged_listing_over_an_lz4_frame_file_is_not_streamed`]: the same
+    /// 2.2.4-shaped listing over the raw bytes it names is still streamed, both ways, and stays
+    /// listed. A raw file's length is its uncompressed size.
+    #[tokio::test]
+    async fn a_none_tagged_listing_over_its_raw_bytes_is_still_streamed() {
+        let data = self_heal_payload(300_000);
+        let start = 1_048_576u64;
+        let end = start + data.len() as u64 - 1;
+        let (from, to) = (1_000u64, 1_000 + 4_096);
+        for shape in ["slice", "whole"] {
+            let temp_dir = TempDir::new().unwrap();
+            let mut dcm =
+                DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
+            dcm.initialize().await.unwrap();
+            let cache_key = format!("heal-bucket/none-raw-{shape}.bin");
+            self_heal_store(&mut dcm, &cache_key, start, &data, 4 * 1_048_576).await;
+            let spec = none_listing_over(&dcm, &cache_key, start, end, data.len() as u64, &data);
+            let want = if shape == "slice" {
+                data[from as usize..to as usize].to_vec()
+            } else {
+                data.clone()
+            };
+            let served = none_listing_read(&dcm, &spec, shape, from, to).await;
+            assert!(
+                served.as_ref() == Ok(&want),
+                "{shape}: A VALID RAW `None` RANGE WAS NOT SERVED: {:?}",
+                served.map(|b| b.len())
+            );
+            assert!(
+                self_heal_listed(&dcm, &cache_key, start, end).is_some(),
+                "{shape}: the valid raw range stays listed"
+            );
+        }
+    }
+
+    /// Release 3.1.1: a `None` listing with no file identity over an LZ4 frame of exactly its
+    /// listed length passes the length check: a 2.x refill with compression on can write such a
+    /// frame. Its file starts with the frame magic, so the stream (a bounded slice and the whole
+    /// extent), the chained serve's pre-head check and the buffered load each refuse it before
+    /// any byte and heal it: the listing and its file are gone. The frame is a store-mode frame
+    /// with the 4 MiB blocks a 2.x writer used, of the data's first `len - 19` bytes, which is
+    /// exactly `len` bytes long (one block).
+    ///
+    /// # RED SIDE
+    ///
+    /// Without the magic test the slice and the whole extent send the frame's bytes, the
+    /// pre-head check passes it, and the buffered load returns the frame as the extent's bytes.
+    #[tokio::test]
+    async fn a_none_tagged_listing_over_an_lz4_frame_of_its_own_length_is_refused() {
+        let data = self_heal_payload(300_000);
+        let frame = crate::compression::CompressionHandler::encode_store_mode_frame_with_blocks(
+            &data[..data.len() - 19],
+            4 * 1_048_576,
+            7,
+        )
+        .unwrap();
+        assert!(
+            frame.len() == data.len()
+                && frame.starts_with(&[0x04, 0x22, 0x4D, 0x18])
+                && frame != data,
+            "fixture: a frame of exactly the listed length, starting with the magic"
+        );
+        let start = 1_048_576u64;
+        let end = start + data.len() as u64 - 1;
+        let (from, to) = (1_000u64, 1_000 + 4_096);
+        let mut failures: Vec<String> = Vec::new();
+        for shape in ["slice", "whole", "pre-head", "buffered"] {
+            let temp_dir = TempDir::new().unwrap();
+            let mut dcm =
+                DiskCacheManager::new(temp_dir.path().to_path_buf(), true, false, 1_048_576);
+            dcm.initialize().await.unwrap();
+            dcm.set_range_heal_limiter_for_test(Arc::new(RangeHealLimiter::new(
+                64,
+                std::time::Duration::from_secs(60),
+            )));
+            let cache_key = format!("heal-bucket/none-over-own-length-frame-{shape}.bin");
+            self_heal_store(&mut dcm, &cache_key, start, &data, 4 * 1_048_576).await;
+            let spec = none_listing_over(&dcm, &cache_key, start, end, data.len() as u64, &frame);
+            let bin = temp_dir.path().join("ranges").join(&spec.file_path);
+            let served = match shape {
+                "pre-head" => dcm
+                    .check_uncompressed_range_file(&spec)
+                    .await
+                    .map(|()| Vec::new())
+                    .map_err(|e| e.to_string()),
+                "buffered" => dcm.load_range_data(&spec).await.map_err(|e| e.to_string()),
+                _ => none_listing_read(&dcm, &spec, shape, from, to).await,
+            };
+            let still_listed = self_heal_listed(&dcm, &cache_key, start, end).is_some();
+            match &served {
+                Ok(bytes) => failures.push(format!(
+                    "{shape}: A `None` LISTING OVER AN LZ4 FRAME OF ITS OWN LENGTH WAS NOT REFUSED: \
+                     {} BYTES (the frame's: {}); listed after: {still_listed}, file after: {}",
+                    bytes.len(),
+                    !bytes.is_empty() && frame.windows(bytes.len()).any(|w| w == &bytes[..]),
+                    bin.exists()
+                )),
+                Err(_) if still_listed || bin.exists() => failures.push(format!(
+                    "{shape}: refused but not healed: listed after: {still_listed}, file after: {}",
+                    bin.exists()
+                )),
+                Err(_) => {}
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// range-file-self-heal R1, R3, R6: a damaged range file found by a client read is

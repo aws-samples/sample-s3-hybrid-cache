@@ -27,8 +27,11 @@ savings.
 | PutObject, UploadPart | PUT | `put_requests` + `bytes_uploaded` |
 
 A GET is counted only when it carries an object key, so bucket-level GETs (list requests) are not
-counted. HEAD, DELETE, CreateMultipartUpload, CompleteMultipartUpload and list operations
-increment no counter.
+counted. The bucket is the one the request's cache key names, cached or not, so a virtual-hosted request
+is counted under the bucket in its `Host`, and an object at the bucket's root is counted. HEAD, DELETE, CreateMultipartUpload, CompleteMultipartUpload and list operations
+increment no counter. Requests through the HTTPS passthrough (port 443) and `CONNECT` tunnels are
+not counted either, because the proxy relays their bytes without reading them;
+[`connection_limits`](METRICS_REFERENCE.md#connection_limits) counts their connections.
 
 ### Reading the data
 
@@ -117,7 +120,10 @@ savings_cross_check = proxy.bytes_served(bucket) - s3.BytesDownloaded(bucket)
 ```
 
 The result should be close to `proxy.bytes_saved(bucket)`. A difference means requests bypassed
-the proxy and went to S3 directly, or the two counters reset at different times.
+the proxy and went to S3 directly, or the two counters reset at different times. Partly cached
+ranges and the proxy's own fetches also make a difference: an object fetched again after a
+revalidation found it changed, a `page_widening` read's whole Page, and a hedged request's second
+copy.
 
 The check is accurate only when:
 

@@ -1805,25 +1805,26 @@ impl RangeHandler {
                 )));
             }
 
-            // Check for gaps between segments
-            for i in 0..segments.len() - 1 {
-                let current_end = segments[i].output_end;
-                let next_start = segments[i + 1].output_start;
-
-                if next_start > current_end + 1 {
+            // Check for gaps between segments. Extents of one version may overlap (a listed
+            // range and a fetched span over the same bytes, which are equal), so each segment
+            // is checked against the furthest byte any earlier segment covers, not only the
+            // one sorted before it, and the merge below takes each byte once.
+            let mut covered_end = segments[0].output_end;
+            for (i, segment) in segments.iter().enumerate().skip(1) {
+                if segment.output_start > covered_end + 1 {
                     return Err(ProxyError::CacheError(format!(
-                        "Gap detected between segments: segment {} ends at {}, segment {} starts at {}",
-                        i, current_end, i + 1, next_start
+                        "Gap detected between segments: bytes up to {} are covered, segment {} starts at {}",
+                        covered_end, i, segment.output_start
                     )));
                 }
+                covered_end = covered_end.max(segment.output_end);
             }
 
-            // Check if last segment ends at requested end
-            let last_segment = &segments[segments.len() - 1];
-            if last_segment.output_end != requested_range.end {
+            // Check that the segments reach the requested end
+            if covered_end != requested_range.end {
                 return Err(ProxyError::CacheError(format!(
-                    "Gap at end: last segment ends at {}, requested ends at {}",
-                    last_segment.output_end, requested_range.end
+                    "Gap at end: segments end at {}, requested ends at {}",
+                    covered_end, requested_range.end
                 )));
             }
         } else {
@@ -2970,6 +2971,44 @@ mod tests {
         }
     }
 
+    /// Segments of one version that overlap merge with each byte taken once, including when
+    /// the segment sorted last ends before an earlier one does (for example a hole fetch of
+    /// `5002-16670` over a listed `10002-15003`). Mutation that must break it: check the end
+    /// against the last sorted segment instead of the furthest byte covered.
+    #[tokio::test]
+    async fn overlapping_segments_of_one_version_merge_each_byte_once() {
+        let handler = create_test_range_handler();
+        let data: Vec<u8> = (0..200u32).map(|b| (b * 7 % 251) as u8).collect();
+        let whole = Bytes::from(data.clone());
+        let fetched = vec![
+            (
+                RangeSpec { start: 0, end: 49 },
+                whole.slice(0..50),
+                HashMap::new(),
+            ),
+            (
+                RangeSpec {
+                    start: 50,
+                    end: 199,
+                },
+                whole.slice(50..200),
+                HashMap::new(),
+            ),
+            (
+                RangeSpec {
+                    start: 100,
+                    end: 150,
+                },
+                whole.slice(100..151),
+                HashMap::new(),
+            ),
+        ];
+        let merged = handler
+            .merge_range_segments("k", &RangeSpec { start: 0, end: 199 }, &[], &fetched)
+            .await
+            .expect("overlapping segments of one version cover the request");
+        assert_eq!(merged.data.as_ref(), data.as_slice());
+    }
     /// `bytes=0-18446744073709551615` asks for 2^64 bytes, one more than a `u64` holds. With no
     /// known size it is refused, as `bytes=0-` is, so the caller forwards it uncached; with a
     /// known size its end is clamped. A `RangeSpec` of it has a length that saturates instead of

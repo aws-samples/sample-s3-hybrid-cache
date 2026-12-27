@@ -1,6 +1,6 @@
-# cargo-nextest configuration for the unit gate (nonpublic/shell/unit-gate.sh runs
-# `cargo nextest run --release`). nextest runs every test in its own process, so process-global state
-# (statics, counters, a tracing subscriber, `*_for_tests` seams) does not leak between tests. Plain
+# cargo-nextest configuration, read by `cargo nextest run --release`. nextest runs every test in
+# its own process, so process-global state (statics, counters, a tracing subscriber,
+# `*_for_tests` seams) does not leak between tests. Plain
 # `cargo test --release` runs the same targets, a binary's tests as threads of one process, which is
 # why Cargo.toml keeps a binary of its own for each file whose tests fail beside another file's.
 # `cargo test --release --doc` runs the doctests, which nextest does not.
@@ -33,7 +33,12 @@ path = "junit.xml"
 # bounded wait through a `cfg(test)` seam, which only the library's own test binary has, so they
 # cannot have a target of their own: the consolidation cycle's slow slot-lock opens, and the
 # group-commit tests whose fills must queue behind a paused first journal-lock acquisition, and
-# the slot-queue tests whose waiters must arrive and wait behind a held slot.
+# the slot-queue tests whose waiters must arrive and wait behind a held slot, and the two moved
+# files whose bounded waits (a queued flock acquisition's refusal; a refresh interval and a
+# settle after a GET) a neighbour's load can push past their window; the moved write-result hold
+# tests, whose verdicts rest on whitespace windows and bounded waits; the uncached-forward tests
+# that time a response against the answer step's budget while a slot lock is held; and the PUT
+# tee test whose 50 ms setup the body must not outrun.
 filter = """
 (binary_id(s3-proxy) & test(=journal_consolidator::tests::a_cycle_waits_on_slow_slot_lock_opens_off_its_task))
 | (binary_id(s3-proxy) & test(=disk_cache::tests::concurrent_fill_commits_share_journal_lock_acquisitions_and_journal_before_release))
@@ -43,6 +48,12 @@ filter = """
 | (binary_id(s3-proxy) & test(=journal_consolidator::tests::an_abandoned_slot_lock_acquire_keeps_its_volume_call_permit_until_it_returns))
 | (binary_id(s3-proxy) & test(=shutdown::tests::initiate_shutdown_fails_the_consolidators_queued_grouped_fills))
 | (binary_id(s3-proxy) & test(/^metadata_lock_manager::slot_queue_tests::/))
+| (binary_id(s3-proxy) & test(/^cache::moved_fill_tests::two_proxies_one_volume_slot_lock_test::/))
+| (binary_id(s3-proxy) & test(/^cache::moved_fill_tests::write_cache_graduation_precheck_test::/))
+| (binary_id(s3-proxy) & test(/^cache::moved_fill_tests::write_result_hold_test::/))
+| (binary_id(s3-proxy) & test(/^cache::moved_fill_tests::uncached_forwards_act_test::lock_held_/))
+| (binary_id(s3-proxy) & test(/^cache::moved_fill_tests::unread_document_arms_test::lock_held_/))
+| (binary_id(s3-proxy) & test(=signed_put_handler::tests::fast_body_behind_a_healthy_put_setup_is_still_cached))
 | binary(connection_keepalive_benchmark)
 | binary(dashboard_integration_test)
 | binary(download_coordination_bug_condition_property_test)
@@ -62,11 +73,10 @@ filter = """
 | binary(inflight_ceiling_coverage_test)
 | binary(inflight_fallback_and_permit_test)
 | binary(revalidated_hit_throughput_test)
-| binary(two_proxies_one_volume_slot_lock_test)
 | binary(volume_stall_breaker_test)
 | binary(write_through_headers_and_multipart_test)
+| binary(write_result_ordering_test)
 | binary(wrong_bytes_serve_path_test)
-| binary(write_cache_graduation_precheck_test)
 """
 test-group = "timing"
 threads-required = "num-test-threads"

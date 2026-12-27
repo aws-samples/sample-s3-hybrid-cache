@@ -20,7 +20,7 @@ use s3_proxy::disk_cache::get_sharded_path;
 use s3_proxy::staged_fold::{
     age_authority_snapshot_for_tests, claim_shard, record_shard_debit_for_tests,
     run_staged_fold_over_shards, run_staged_fold_sampled, set_visit_hook_for_tests, shard_of,
-    ClaimOutcome, Shard, VisitHookPhase, AUTHORITY_SNAPSHOT_TTL_SECS,
+    ClaimOutcome, FoldOutcome, Shard, VisitHookPhase, AUTHORITY_SNAPSHOT_TTL_SECS,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -250,17 +250,13 @@ async fn companion_in_shard_of(m: &CacheManager, key: &str) -> String {
             (x >> 33) as u8
         })
         .collect();
-    m.invalidate_cache_unified_for_operation(&companion, "PUT")
-        .await
-        .unwrap();
-    m.store_put_as_write_cached_range_with_ttl(
+    m.put_after_invalidate_for_test(
         &companion,
         &data,
         "\"t4d-etag\"".to_string(),
         "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
         Some("application/octet-stream".to_string()),
         std::collections::HashMap::new(),
-        Duration::from_secs(3600),
     )
     .await
     .expect("write-cache store succeeds");
@@ -822,4 +818,192 @@ async fn a_delete_whose_meta_unlink_failed_debits_nothing() {
     })
     .await
     .expect("failed-unlink DELETE test timed out");
+}
+/// Two overlapping visits of one shard. Visit B begins first and reads the
+/// object's `.meta`. Inside it, at `BeforeInstall`, the object is removed and its debit stamped,
+/// and visit A, which began after the removal, installs the shard without the object and flushes
+/// the debit document, which drops the entry as inert to A's own install. B then installs the
+/// bytes it read, with a visit start before the removal. `peer` runs B as a second instance whose
+/// claim A took over (last-writer-wins, or a lease that ran out); otherwise B is A's own instance,
+/// as a background fold pass and a staging pass's re-fold are in one process, and A's claim
+/// succeeds over B's because a claim is never `Busy` to its own instance.
+///
+/// With `second_shard`, B's visit also covers a second shard, folded just before so that B
+/// visits it after the first.
+///
+/// Returns the census, the figure, the removed bytes, A's install count and B's retain label, then
+/// B's outcome and the second shard.
+async fn overlapping_visits(
+    peer: bool,
+    second_shard: bool,
+) -> (Reading, FoldOutcome, Option<Shard>) {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let m = manager(&dir).await;
+    let mut keys = stage(&m, 3).await;
+    let instance = instance_of(&m).await;
+    let key = keys[0].clone();
+    keys.push(companion_in_shard_of(&m, &key).await);
+    let s = shard(&key);
+    let bytes = census(&dir, std::slice::from_ref(&key));
+    let ranges = staged_ranges(&dir, &key);
+    let meta = get_sharded_path(&dir.join("metadata"), &key, ".meta").unwrap();
+    let consolidator = m.get_journal_consolidator().await.expect("consolidator");
+    let ledger = consolidator.write_ledger().clone();
+    let other = second_shard.then(|| {
+        keys.iter()
+            .map(String::as_str)
+            .map(shard)
+            .find(|o| *o != s)
+            .expect("fixture: a staged object in a second shard")
+    });
+    if let Some(o) = &other {
+        let only: BTreeSet<Shard> = [o.clone()].into_iter().collect();
+        assert!(
+            run_staged_fold_over_shards(&dir, &ledger, &instance, &only)
+                .await
+                .installed(),
+            "fixture: the second shard re-folds, so its checkpoint is the newer one"
+        );
+    }
+    let (b_ledger, b_instance) = if peer {
+        (
+            Arc::new(s3_proxy::write_ledger::WriteLedger::new(
+                dir.clone(),
+                PEER.to_string(),
+            )),
+            PEER.to_string(),
+        )
+    } else {
+        (Arc::clone(&ledger), instance.clone())
+    };
+    let a_installed = Arc::new(Mutex::new(None::<usize>));
+    {
+        let (dir, instance, s, ledger) = (
+            dir.clone(),
+            instance.clone(),
+            s.clone(),
+            Arc::clone(&ledger),
+        );
+        let a_installed = Arc::clone(&a_installed);
+        set_visit_hook_for_tests(
+            &dir.clone(),
+            VisitHookPhase::BeforeInstall,
+            Box::new(move || {
+                std::fs::remove_file(&meta).expect("the hook removes the object's .meta");
+                record_shard_debit_for_tests(
+                    &dir, &instance, &s.bucket, &s.l1, bytes, ranges, None,
+                );
+                if peer {
+                    release_claims(&dir);
+                }
+                let only: BTreeSet<Shard> = [s].into_iter().collect();
+                let installed = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        let outcome =
+                            run_staged_fold_over_shards(&dir, &ledger, &instance, &only).await;
+                        s3_proxy::staged_fold::flush_removal_debits(&dir, &instance);
+                        outcome.summary().installed.len()
+                    })
+                });
+                *a_installed.lock().unwrap() = Some(installed);
+            }),
+        );
+    }
+    let only: BTreeSet<Shard> = [s].into_iter().chain(other.clone()).collect();
+    let outcome = run_staged_fold_over_shards(&dir, &b_ledger, &b_instance, &only).await;
+    let a_installed = a_installed
+        .lock()
+        .unwrap()
+        .expect("fixture: the hook ran inside visit B");
+    let truth = census(&dir, &keys);
+    let figure = derived(&m).await;
+    let b_retain = outcome.retain_reason().map(|r| r.label());
+    (
+        (truth, figure, bytes, a_installed, b_retain),
+        outcome,
+        other,
+    )
+}
+/// The census, the figure, the removed bytes, A's install count and B's retain label.
+type Reading = (u64, u64, u64, usize, Option<&'static str>);
+fn assert_the_earlier_visit_is_refused(
+    label: &str,
+    (truth, figure, bytes, a_installed, b_retain): Reading,
+) {
+    println!(
+        "O6 {label}: truth={truth} figure={figure} bytes={bytes} a_installed={a_installed} \
+         b_retain={b_retain:?}"
+    );
+    assert_eq!(a_installed, 1, "fixture: visit A installed the shard");
+    assert!(bytes > 0, "fixture: the removed object held staged bytes");
+    assert_eq!(
+        figure, truth,
+        "OVER-COUNT: the earlier visit's install counted the removed object's {bytes} bytes \
+         with no debit applying (truth={truth}, figure={figure})"
+    );
+    assert_eq!(
+        b_retain,
+        Some("superseded_by_later_visit"),
+        "the earlier visit must retain as superseded, not fail the pass"
+    );
+}
+/// O6 with the earlier visit on a second instance.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_earlier_peer_visit_does_not_install_over_a_later_one() {
+    let (reading, _, _) = tokio::time::timeout(BOUND, overlapping_visits(true, false))
+        .await
+        .expect("O6 peer timed out");
+    assert_the_earlier_visit_is_refused("peer", reading);
+}
+/// O6 inside one process: both visits are this instance's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_earlier_own_visit_does_not_install_over_a_later_one() {
+    let (reading, _, _) = tokio::time::timeout(BOUND, overlapping_visits(false, false))
+        .await
+        .expect("O6 own timed out");
+    assert_the_earlier_visit_is_refused("own", reading);
+}
+/// O6 inside one process, with the earlier visit covering a second shard that installs. The
+/// superseded shard is retained alone: the pass still reports `Installed`, so its completion stamp,
+/// the shared fold-freshness record and the readiness memo treat it as the success it is.
+///
+/// # RED SIDE
+///
+/// With the pass reporting the first retained reason whatever it is
+/// (`summary.retained.first()`), the pass reads `Retained(superseded_by_later_visit)` although
+/// the second shard installed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_superseded_shard_does_not_retain_a_pass_that_installed_another() {
+    let (reading, outcome, other) = tokio::time::timeout(BOUND, overlapping_visits(false, true))
+        .await
+        .expect("O6 two-shard timed out");
+    let other = other.expect("fixture: a second shard");
+    let summary = outcome.summary();
+    let installed: Vec<Shard> = summary.installed.iter().map(|c| c.shard()).collect();
+    let retained: Vec<&'static str> = summary.retained.iter().map(|(_, r)| r.label()).collect();
+    println!(
+        "O6 two-shard: installed={installed:?} retained={retained:?} pass_installed={} \
+         pass_retain={:?}",
+        outcome.installed(),
+        reading.4
+    );
+    assert_eq!(
+        installed,
+        vec![other],
+        "fixture: B installed the second shard, and only it"
+    );
+    assert_eq!(
+        retained,
+        vec!["superseded_by_later_visit"],
+        "fixture: B's first shard was superseded"
+    );
+    assert!(
+        outcome.installed(),
+        "A SUPERSEDED SHARD RETAINED THE WHOLE PASS: the pass installed the second shard but \
+         reports {:?}",
+        reading.4
+    );
+    let (truth, figure, ..) = reading;
+    assert_eq!(figure, truth, "the two-shard pass must not over-count");
 }

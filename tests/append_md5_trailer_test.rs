@@ -654,7 +654,9 @@ async fn a_get_whose_entry_reads_on_the_second_attempt_is_judged() {
 
 /// A GET whose `.meta` stays unreadable through the classifier's retries (an empty file) is
 /// forwarded uncached, leaves the file for a later read, and counts a `metadata_unreadable`
-/// cache bypass.
+/// cache bypass. S3's answer is acted on: it names a version, and the cached one cannot be read,
+/// so the key stays pending until a retry reads the file, and the file is not removed while it
+/// stays unreadable, through the retries that run in the second this test waits.
 #[tokio::test]
 async fn a_get_whose_entry_stays_unreadable_is_forwarded_uncached_and_counted() {
     let rig = Rig::new(RigOptions::default()).await;

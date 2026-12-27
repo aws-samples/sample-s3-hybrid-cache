@@ -497,6 +497,22 @@ impl MetadataCache {
         }
     }
 
+    /// The ETag and object length of `cache_key`'s entry when [`Self::get`] would return it,
+    /// without touching its recency or the hit, miss and stale counters.
+    pub(crate) fn peek_version(&self, cache_key: &str) -> Option<(String, u64)> {
+        if !self.config.enabled {
+            return None;
+        }
+        let lru = self.lock();
+        let node = lru.node(lru.slot(cache_key)?);
+        (node.loaded_at.elapsed() < self.config.refresh_interval).then(|| {
+            (
+                node.metadata.object_metadata.etag.clone(),
+                node.metadata.object_metadata.content_length,
+            )
+        })
+    }
+
     /// Store metadata in the cache.
     ///
     /// If the cache is at capacity, evicts the least recently used entry.

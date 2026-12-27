@@ -510,8 +510,16 @@ impl FillVisibilityTracker {
             return false;
         }
         match tokio::fs::read_to_string(meta_path).await {
+            // A fold between the read and this lookup renames the `.meta` in and then drops the
+            // entry (`note_folded`), so this answers false. That is the answer to the question
+            // asked: from then on every read site serves the `.meta`, and none hands out the
+            // entry. No re-read is needed, because a `.meta` found by one would be the disk
+            // winning, which is false here too. The serve itself was decided by the caller (a
+            // `304`, or Mode B) and is not changed by this answer; only the count is.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.lookup(key).is_some(),
             Ok(content) => match serde_json::from_str::<NewCacheMetadata>(&content) {
+                // Another key's document at this key's path is read as an absent `.meta`.
+                Ok(disk) if !disk.is_stored_for(key) => self.lookup(key).is_some(),
                 Ok(disk) => self.lookup_over_disk_meta(key, &disk).is_some(),
                 Err(_) => {
                     self.note_disk_meta(key);
@@ -582,6 +590,61 @@ impl FillVisibilityTracker {
     }
 }
 
+/// Test seam: a hook run once at a read site that has just found no `.meta` for a key and has
+/// not yet consulted this instance's fill-visibility entry or the journals, which is where a fold
+/// (`.meta` renamed in, then the entry and the journal lines removed) can land between two reads.
+/// Keyed by site and cache key, so one test's hook cannot fire inside another test's read.
+#[cfg(test)]
+pub(crate) mod fold_straddle_seam {
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    /// The read sites the seam sits in.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(crate) enum Site {
+        /// `DiskCacheManager::check_object_expiration_with_document`, before the tracker lookup.
+        ExpirationCheck,
+        /// `CacheManager::metadata_cached_unjudged_unnoted`, before the tracker lookup.
+        MetadataCached,
+        /// `CacheManager::get_metadata_from_disk_unnoted`, before the tracker lookup.
+        MetadataFromDisk,
+        /// `HttpProxy::find_page_overlap`, before the journal read.
+        PageOverlapJournal,
+        /// `DiskCacheManager::pending_journal_range_for_label`, before the journal read: an
+        /// extent its caller's document did not list.
+        PendingJournalRange,
+    }
+    /// What a hook runs: typically a consolidation cycle.
+    pub(crate) type Hook = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+    type Hooks = HashMap<(Site, String), Hook>;
+    static HOOKS: Mutex<Option<Hooks>> = Mutex::new(None);
+    /// Run `hook` the next time a read of `cache_key` reaches `site`.
+    pub(crate) fn arm(site: Site, cache_key: &str, hook: Hook) {
+        let mut hooks = match HOOKS.lock() {
+            Ok(hooks) => hooks,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        hooks
+            .get_or_insert_with(HashMap::new)
+            .insert((site, cache_key.to_string()), hook);
+    }
+    /// Run and consume the hook armed for `site` and `cache_key`, if any.
+    pub(crate) async fn run(site: Site, cache_key: &str) {
+        let hook = {
+            let mut hooks = match HOOKS.lock() {
+                Ok(hooks) => hooks,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            hooks
+                .as_mut()
+                .and_then(|h| h.remove(&(site, cache_key.to_string())))
+        };
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,6 +703,31 @@ mod tests {
         );
     }
 
+    /// A `.meta` at the key's path stored for another key is no `.meta` of this key's, so a
+    /// held entry still vouches; the same document stored for this key wins over the entry.
+    #[tokio::test]
+    async fn cross_key_a_meta_stored_for_another_key_is_read_as_absent_by_vouches() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let t = FillVisibilityTracker::with_limits(4, u64::MAX, Duration::from_secs(60));
+        let (m, s, w) = entry_for(dir.path(), "b/k");
+        let meta_path = meta_path_for(dir.path(), "b/k");
+        let mut foreign = m.clone();
+        foreign.cache_key = "b/other".to_string();
+        std::fs::write(&meta_path, serde_json::to_string(&foreign).unwrap()).unwrap();
+        t.record(m.clone(), s, w);
+        assert!(
+            t.vouches("b/k", &meta_path).await,
+            "FillVisibilityTracker::vouches: the .meta stored for b/other at b/k's path was \
+             taken for b/k's own document and won over b/k's entry"
+        );
+        // Control: the same document stored for this key is disk winning, so the parse the
+        // guard sits behind is reached.
+        std::fs::write(&meta_path, serde_json::to_string(&m).unwrap()).unwrap();
+        assert!(
+            !t.vouches("b/k", &meta_path).await,
+            "CONTROL: a .meta stored for b/k with ranges must win over the entry"
+        );
+    }
     #[test]
     fn a_recorded_entry_is_returned_until_dropped() {
         let dir = tempfile::TempDir::new().unwrap();

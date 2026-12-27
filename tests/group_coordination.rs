@@ -10,24 +10,10 @@
 //! file stem as a path prefix (`<stem>::<test>`). `cargo test --test <this target> -- <stem>::`
 //! selects every test whose full name contains `<stem>::`, which is that file's tests plus
 //! those of any file whose stem ends in this one's.
-//!
-//! Several of the files below declare `mod common;`, so tests/common/common.rs and the
-//! fixtures it declares are loaded as a module more than once in this one crate.
-//! That is what grouping means, and the included files are deliberately unchanged,
-//! so clippy::duplicate_mod is allowed here rather than worked around by editing the
-//! 58 test files that declare it.
-#![expect(
-    clippy::duplicate_mod,
-    reason = "several member files declare `mod common;`, so the shared harness is loaded more than once"
-)]
 
 #[path = "coordinated_cache_initialization_integration_test.rs"]
 mod coordinated_cache_initialization_integration_test;
 #[path = "coordinated_cache_initialization_property_test.rs"]
 mod coordinated_cache_initialization_property_test;
-#[path = "metadata_update_operations_test.rs"]
-mod metadata_update_operations_test;
 #[path = "multi_instance_atomic_metadata_writes_integration_test.rs"]
 mod multi_instance_atomic_metadata_writes_integration_test;
-#[path = "multi_instance_integration_test.rs"]
-mod multi_instance_integration_test;

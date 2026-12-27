@@ -241,13 +241,15 @@ fn prop_non_cacheable_operations(operation_idx: u8) -> TestResult {
 
     let idx = (operation_idx as usize) % operations.len();
     let (path, query_params, expected_op) = operations[idx];
-    let (should_bypass, operation_type, _) = HttpProxy::should_bypass_cache(path, query_params);
+    let (should_bypass, operation_type, _) =
+        HttpProxy::should_bypass_cache(path, query_params, None);
 
     TestResult::from_bool(should_bypass && operation_type == Some(expected_op.to_string()))
 }
 
 fn prop_get_object_is_cacheable(_: u8) -> TestResult {
-    let (should_bypass, op, _) = HttpProxy::should_bypass_cache("/bucket/key", &HashMap::new());
+    let (should_bypass, op, _) =
+        HttpProxy::should_bypass_cache("/bucket/key", &HashMap::new(), None);
     TestResult::from_bool(!should_bypass && op.is_none())
 }
 

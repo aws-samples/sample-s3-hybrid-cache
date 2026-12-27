@@ -60,12 +60,17 @@ struct Seen {
     if_match: Option<String>,
     if_none_match: Option<String>,
     status: StatusCode,
+    /// When the request reached the origin.
+    at: std::time::Instant,
 }
 
 /// Requests numbered below `flip_after` see version 1, the rest version 2.
 /// `If-Match` that does not name the current version (or `*`) answers `412` with
 /// an S3-shaped body and request id; `If-None-Match` naming it (or `*`) answers
-/// `304` carrying the current ETag; otherwise a `206`/`200` of version bytes.
+/// `304` carrying the current ETag; otherwise a `206`/`200` of version bytes. An
+/// `If-Range` is evaluated after those, as RFC 7232 section 6 orders it: one that does
+/// not strong-match the current version turns a `Range` request into a `200` of the
+/// whole object.
 /// Request 0 is held for `delay_first` so a second request can coalesce behind it.
 ///
 /// A request with `allow_streaming` (the streamed miss and fill paths) gets its
@@ -176,6 +181,7 @@ impl s3_proxy::S3ClientApi for VersionedS3 {
                 if_match: if_match.clone(),
                 if_none_match: if_none_match.clone(),
                 status: StatusCode::CONTINUE,
+                at: std::time::Instant::now(),
             });
             seen.len() - 1
         };
@@ -237,6 +243,14 @@ impl s3_proxy::S3ClientApi for VersionedS3 {
         let outcome = match outcome {
             Some(o) => o,
             None => {
+                let if_range_holds = header(&context.headers, "if-range").is_none_or(|v| {
+                    if v.trim_start().starts_with('"') {
+                        v.trim() == etag
+                    } else {
+                        v == LAST_MODIFIED
+                    }
+                });
+                let range = if if_range_holds { range.clone() } else { None };
                 let (status, start, end) = match &range {
                     Some(r) => {
                         let r = r.trim_start_matches("bytes=");
@@ -2020,4 +2034,374 @@ async fn an_unsigned_range_waiter_serves_one_version_after_an_overwrite_through_
 #[tokio::test]
 async fn a_signed_range_waiter_serves_one_version_after_an_overwrite_through_the_proxy() {
     run_range_waiter_across_a_version_change(true, WaitEnd::LeaderGone, true, "vc-sg-proxy").await;
+}
+
+// ---------------------------------------------------------------------------
+// L9: a coalesced range waiter and the client's own If-Range
+// ---------------------------------------------------------------------------
+
+/// How long the origin holds the fetcher's request, so the waiter coalesces behind it.
+const L9_FETCH_DELAY: Duration = Duration::from_millis(500);
+
+/// The extent `0-1023` of a 4096-byte object is cached as version 1, which S3 still holds.
+/// The fetcher is a forwarded range GET of that extent, so its fetch is the flight; the
+/// waiter sends `waiter_headers`, is forwarded too, and coalesces behind it. Returns the
+/// waiter's answer and every request S3 saw.
+async fn l9_pair(
+    key: &'static str,
+    waiter_headers: HashMap<String, String>,
+) -> (Served, Vec<Seen>) {
+    let h = Arc::new(Harness::new(true).await);
+    seed_v1_extent(key, &h.cache_manager, 0, 1023, OBJECT_SIZE).await;
+    let s3 = VersionedS3::new(usize::MAX, OBJECT_SIZE, L9_FETCH_DELAY).await;
+    let (h1, s1) = (h.clone(), s3.clone());
+    let (h2, s2) = (h.clone(), s3.clone());
+    let (fetcher, waiter) = pair(
+        async move {
+            h1.range_get(
+                key,
+                "bytes=0-1023",
+                HashMap::new(),
+                ResolvedSettings::default(),
+                true,
+                s1,
+            )
+            .await
+        },
+        async move {
+            h2.range_get(
+                key,
+                "bytes=0-1023",
+                waiter_headers,
+                ResolvedSettings::default(),
+                true,
+                s2,
+            )
+            .await
+        },
+    )
+    .await;
+    let seen = s3.seen();
+    assert_eq!(
+        fetcher.status,
+        StatusCode::PARTIAL_CONTENT,
+        "fixture: the fetcher's range GET: {:?}",
+        seen
+    );
+    assert_eq!(
+        seen.len(),
+        2,
+        "PRECONDITION MISSING: the fetch and one request for the waiter: {:?}",
+        seen
+    );
+    // A waiter that did not coalesce sends its own request about 100 ms after the fetcher's,
+    // while the origin still holds that one; a coalesced waiter's validation goes out only
+    // once the fetch has been answered.
+    assert!(
+        seen[1].at.duration_since(seen[0].at) >= L9_FETCH_DELAY,
+        "PRECONDITION MISSING: the waiter's request reached S3 while the fetch was in flight, \
+         so it did not coalesce: {:?}",
+        seen
+    );
+    (waiter, seen)
+}
+
+/// A coalesced range waiter whose client sent `If-Range` naming another version gets what
+/// S3 gives that request: `200` and the whole object (RFC 7233 section 3.2). Its validation
+/// carries no proxy `If-None-Match`, which S3 would evaluate first and answer `304`.
+///
+/// # RED SIDE
+///
+/// With the proxy's `If-None-Match` injected whenever the client sent no `If-None-Match` or
+/// `If-Modified-Since`, S3 answers the validation `304` and the waiter is served the cached
+/// `206` of `0-1023`.
+#[tokio::test]
+async fn l9_range_waiter_with_stale_if_range_gets_the_whole_object() {
+    let (waiter, seen) = l9_pair(
+        "bucket/scn1-l9-stale.bin",
+        with(&[("if-range", "\"stale\"")]),
+    )
+    .await;
+    assert_eq!(
+        waiter.status,
+        StatusCode::OK,
+        "L9: a stale If-Range must get 200 and the whole object; the waiter got {} \
+         (content-range {:?}, {} bytes): {:?}",
+        waiter.status,
+        waiter.content_range,
+        waiter.body.len(),
+        seen
+    );
+    assert_eq!(waiter.content_range, None);
+    assert_eq!(waiter.body.len() as u64, OBJECT_SIZE);
+    assert_eq!(body_version(&waiter.body), Some(V1_ETAG));
+    assert_eq!(
+        seen[1].if_none_match, None,
+        "L9: the waiter's validation carried a proxy If-None-Match: {:?}",
+        seen
+    );
+}
+
+/// Control: a coalesced range waiter whose `If-Range` names the cached version still
+/// validates with the proxy's `If-None-Match`, gets S3's `304`, and is served the cached
+/// range. Green before and after the fix.
+#[tokio::test]
+async fn l9_control_range_waiter_with_matching_if_range_still_validates_with_304() {
+    let (waiter, seen) = l9_pair("bucket/scn1-l9-match.bin", with(&[("if-range", V1_ETAG)])).await;
+    assert_eq!(
+        seen[1].if_none_match.as_deref(),
+        Some(V1_ETAG),
+        "{:?}",
+        seen
+    );
+    assert_eq!(seen[1].status, StatusCode::NOT_MODIFIED, "{:?}", seen);
+    assert_eq!(waiter.status, StatusCode::PARTIAL_CONTENT, "{:?}", seen);
+    assert_eq!(waiter.content_range.as_deref(), Some("bytes 0-1023/4096"));
+    assert_eq!(waiter.body.len(), 1024);
+    assert_eq!(body_version(&waiter.body), Some(V1_ETAG));
+}
+
+/// Every other client conditional on the range waiter, with and without a stale `If-Range`,
+/// gets S3's answer: a failing `If-Match` or `If-Unmodified-Since` a `412` carrying S3's
+/// request id, and an `If-None-Match` or `If-Modified-Since` naming the current version a
+/// `304`. Driven at the waiter directly, as `l6_range_waiter_with_matching_if_none_match_gets_304`.
+#[tokio::test]
+async fn l9_range_waiter_answers_every_other_client_conditional() {
+    let cases: [(&str, &str, StatusCode); 4] = [
+        ("if-match", "\"other\"", StatusCode::PRECONDITION_FAILED),
+        (
+            "if-unmodified-since",
+            "Tue, 31 Dec 2024 00:00:00 GMT",
+            StatusCode::PRECONDITION_FAILED,
+        ),
+        ("if-none-match", V1_ETAG, StatusCode::NOT_MODIFIED),
+        ("if-modified-since", LAST_MODIFIED, StatusCode::NOT_MODIFIED),
+    ];
+    for (name, value, expected) in cases {
+        for if_range in [None, Some("\"stale\"")] {
+            let h = Harness::new(true).await;
+            let key = "bucket/scn1-l9-other.bin";
+            seed_v1_extent(key, &h.cache_manager, 0, 1023, OBJECT_SIZE).await;
+            let s3 = VersionedS3::new(usize::MAX, OBJECT_SIZE, Duration::ZERO).await;
+            let mut client = with(&[(name, value), ("range", "bytes=0-1023")]);
+            if let Some(v) = if_range {
+                client.insert("if-range".to_string(), v.to_string());
+            }
+            let s3_client: Arc<dyn s3_proxy::S3ClientApi + Send + Sync> = s3.clone();
+            let response = HttpProxy::serve_range_from_cache_validated(
+                Method::GET,
+                format!("/{}", key).parse().unwrap(),
+                "s3.us-west-2.amazonaws.com".to_string(),
+                client,
+                key.to_string(),
+                s3_proxy::range_handler::RangeSpec {
+                    start: 0,
+                    end: 1023,
+                },
+                Arc::clone(&h.cache_manager),
+                Arc::clone(&h.range_handler),
+                s3_client,
+                Arc::clone(&h.config),
+                false,
+                None,
+                &ResolvedSettings::default(),
+                &None,
+                None,
+            )
+            .await
+            .expect("Infallible");
+            let waiter = collect(response).await;
+            let seen = s3.seen();
+            println!(
+                "L9 {name}: {value} if-range={if_range:?}: waiter {} ({} bytes), S3 saw {:?}",
+                waiter.status,
+                waiter.body.len(),
+                seen
+            );
+            assert_eq!(seen.len(), 1, "{name} if-range={if_range:?}: {:?}", seen);
+            assert_eq!(
+                waiter.status, expected,
+                "{name}: {value} if-range={if_range:?}: {:?}",
+                seen
+            );
+            if expected == StatusCode::PRECONDITION_FAILED {
+                assert_eq!(
+                    waiter.request_id.as_deref(),
+                    Some(S3_412_REQUEST_ID),
+                    "{name}: the 412 is S3's"
+                );
+            } else {
+                assert!(waiter.body.is_empty(), "{name}: a 304 has no body");
+            }
+        }
+    }
+}
+
+const S3_503_REQUEST_ID: &str = "S3-MODEL-503";
+const S3_503_BODY: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message><RequestId>S3-MODEL-503</RequestId></Error>";
+
+/// An S3 that fails every request: `503 SlowDown` with an S3-shaped body and request id, or,
+/// with `transport`, a connection error and no response. The other trait methods are
+/// `model`'s.
+struct FailingS3 {
+    transport: bool,
+    requests: std::sync::atomic::AtomicUsize,
+    model: Arc<VersionedS3>,
+}
+
+#[async_trait::async_trait]
+impl s3_proxy::S3ClientApi for FailingS3 {
+    async fn forward_request(
+        &self,
+        _context: s3_proxy::S3RequestContext,
+    ) -> s3_proxy::Result<s3_proxy::S3Response> {
+        self.requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.transport {
+            return Err(s3_proxy::ProxyError::ConnectionError(
+                "connection reset by the S3 model".to_string(),
+            ));
+        }
+        let mut headers = HashMap::new();
+        headers.insert(
+            "x-amz-request-id".to_string(),
+            S3_503_REQUEST_ID.to_string(),
+        );
+        headers.insert("content-type".to_string(), "application/xml".to_string());
+        headers.insert("content-length".to_string(), S3_503_BODY.len().to_string());
+        Ok(s3_proxy::S3Response {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            headers,
+            body: Some(s3_proxy::S3ResponseBody::Buffered(Bytes::from_static(
+                S3_503_BODY.as_bytes(),
+            ))),
+            request_duration: Duration::from_millis(0),
+        })
+    }
+    fn extract_metadata_from_response(
+        &self,
+        headers: &HashMap<String, String>,
+    ) -> s3_proxy::cache_types::CacheMetadata {
+        self.model.extract_metadata_from_response(headers)
+    }
+    fn extract_object_metadata_from_response(
+        &self,
+        headers: &HashMap<String, String>,
+    ) -> s3_proxy::cache_types::ObjectMetadata {
+        self.model.extract_object_metadata_from_response(headers)
+    }
+    fn get_connection_pool(
+        &self,
+    ) -> Arc<tokio::sync::RwLock<s3_proxy::connection_pool::ConnectionPoolManager>> {
+        self.model.get_connection_pool()
+    }
+    async fn set_metrics_manager(
+        &self,
+        metrics_manager: Arc<tokio::sync::RwLock<s3_proxy::metrics::MetricsManager>>,
+    ) {
+        self.model.set_metrics_manager(metrics_manager).await
+    }
+    async fn register_endpoint(&self, endpoint: &str) {
+        self.model.register_endpoint(endpoint).await
+    }
+    async fn refresh_dns(&self) -> s3_proxy::Result<()> {
+        self.model.refresh_dns().await
+    }
+}
+
+/// A range waiter whose validation fails (S3 answers `503`, or does not answer) and whose
+/// `If-Range` names another version gets the error the same request gets uncoalesced: S3's
+/// `503` with its request id, or `502` with no response. It never gets the cached range,
+/// which is not the answer to its `If-Range`. With no `If-Range`, or one naming the cached
+/// version, the waiter is still served the cached range (the stale-if-error exception), which
+/// shows the fixture permits that exception: `get_ttl` 1 h and an entry cached just now.
+///
+/// # RED SIDE
+///
+/// With both degraded arms serving the cached range whatever the client's `If-Range`, the
+/// stale case gets the cached `206` of `0-1023`.
+#[tokio::test]
+async fn l9_range_waiter_with_stale_if_range_gets_the_error_when_validation_fails() {
+    for transport in [false, true] {
+        let failed = if transport {
+            StatusCode::BAD_GATEWAY
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        for (if_range, expected) in [
+            (Some("\"stale\""), failed),
+            (None, StatusCode::PARTIAL_CONTENT),
+            (Some(V1_ETAG), StatusCode::PARTIAL_CONTENT),
+        ] {
+            let h = Harness::new(true).await;
+            let key = "bucket/scn1-l9-failed.bin";
+            seed_v1_extent(key, &h.cache_manager, 0, 1023, OBJECT_SIZE).await;
+            let s3 = Arc::new(FailingS3 {
+                transport,
+                requests: std::sync::atomic::AtomicUsize::new(0),
+                model: VersionedS3::new(usize::MAX, OBJECT_SIZE, Duration::ZERO).await,
+            });
+            let mut client = with(&[("range", "bytes=0-1023")]);
+            if let Some(v) = if_range {
+                client.insert("if-range".to_string(), v.to_string());
+            }
+            let s3_client: Arc<dyn s3_proxy::S3ClientApi + Send + Sync> = s3.clone();
+            let response = HttpProxy::serve_range_from_cache_validated(
+                Method::GET,
+                format!("/{}", key).parse().unwrap(),
+                "s3.us-west-2.amazonaws.com".to_string(),
+                client,
+                key.to_string(),
+                s3_proxy::range_handler::RangeSpec {
+                    start: 0,
+                    end: 1023,
+                },
+                Arc::clone(&h.cache_manager),
+                Arc::clone(&h.range_handler),
+                s3_client,
+                Arc::clone(&h.config),
+                false,
+                None,
+                &ResolvedSettings::default(),
+                &None,
+                None,
+            )
+            .await
+            .expect("Infallible");
+            let waiter = collect(response).await;
+            let requests = s3.requests.load(std::sync::atomic::Ordering::SeqCst);
+            println!(
+                "L9 failed validation transport={transport} if-range={if_range:?}: waiter {} \
+                 (content-range {:?}, {} bytes), S3 requests {requests}",
+                waiter.status,
+                waiter.content_range,
+                waiter.body.len()
+            );
+            assert_eq!(
+                requests, 1,
+                "PRECONDITION MISSING: one validation request (transport={transport}, \
+                 if-range={if_range:?})"
+            );
+            assert_eq!(
+                waiter.status,
+                expected,
+                "L9: transport={transport} if-range={if_range:?}: a waiter whose If-Range the \
+                 cached ETag does not match must get the error, never the cached range; got {} \
+                 (content-range {:?}, {} bytes)",
+                waiter.status,
+                waiter.content_range,
+                waiter.body.len()
+            );
+            if expected == StatusCode::PARTIAL_CONTENT {
+                assert_eq!(waiter.content_range.as_deref(), Some("bytes 0-1023/4096"));
+                assert_eq!(body_version(&waiter.body), Some(V1_ETAG));
+            } else if !transport {
+                assert_eq!(
+                    waiter.request_id.as_deref(),
+                    Some(S3_503_REQUEST_ID),
+                    "the 503 is S3's"
+                );
+            }
+        }
+    }
 }

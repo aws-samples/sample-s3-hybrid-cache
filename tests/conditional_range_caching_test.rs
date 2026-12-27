@@ -6,10 +6,10 @@
 //! ## What these tests lock down
 //!
 //! The corrected Req 1 model dispatches a conditional request by header class:
-//!   * **Mode A (default)** forwards every conditional to S3 (headers intact, S3
+//!   * **Mode A** (`evaluate_conditions_from_cache: false`) forwards every conditional to S3 (headers intact, S3
 //!     evaluates the precondition) and caches the `200`/`206` success; `304`/`412`
 //!     pass through uncached. No conditional is ever served from a cache hit.
-//!   * **Mode B** serves an `If-Match` request from cache when the cached ETag
+//!   * **Mode B** (the default) serves an `If-Match` request from cache when the cached ETag
 //!     matches; `If-None-Match` / `If-Modified-Since` / `If-Unmodified-Since` are
 //!     forwarded like Mode A.
 //!

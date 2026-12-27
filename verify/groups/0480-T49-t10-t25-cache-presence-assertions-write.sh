@@ -29,7 +29,7 @@ elif [[ ! -d "$CACHE_DIR/metadata/$BUCKET" || ! -r "$CACHE_DIR/metadata/$BUCKET"
 else
     T49A_META=""
     for _ in $(seq 1 20); do
-        T49A_META=$(find_cache_meta "t10.bin" | head -1)
+        T49A_META=$(dv_meta_seen "t10.bin")
         [[ -n "$T49A_META" ]] && break
         sleep 1
     done
@@ -41,7 +41,7 @@ else
 
     T49B_META=""
     for _ in $(seq 1 20); do
-        T49B_META=$(find_cache_meta "t25.bin" | head -1)
+        T49B_META=$(dv_meta_seen "t25.bin")
         [[ -n "$T49B_META" ]] && break
         sleep 1
     done

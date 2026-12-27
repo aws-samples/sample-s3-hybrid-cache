@@ -250,7 +250,7 @@ pub(crate) async fn race_first_byte(
     let original_ctx = ctx.clone();
     // A caller's reservation covers one copy of a buffered body. The hedge arm can collect a
     // second copy while the original arm collects the first, so it reserves its own while it
-    // collects (`S3Client::reserve_buffered_collection`); a refusal fails the hedge arm only.
+    // collects (`S3Client::collect_buffered_body`); a refusal fails the hedge arm only.
     let mut hedge_ctx = ctx;
     hedge_ctx.body_reserved_by_caller = None;
     // --- Original arm future (with optional first-byte timeout) ---

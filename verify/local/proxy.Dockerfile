@@ -4,7 +4,7 @@
 # directory and nothing else in the checkout is sent to the builder.
 
 # Use the Rust version pinned in rust-toolchain.toml.
-FROM rust:1.98-slim-bookworm AS builder
+FROM rust:1.98-slim-bookworm@sha256:ff521445a372125ed4f76e1453a1f8098f2d05332d1601d30db1c1f62757e730 AS builder
 
 WORKDIR /build
 
@@ -27,7 +27,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     strip /build/s3-proxy
 
 # --- Runtime ---
-FROM gcr.io/distroless/cc-debian12:nonroot
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
 
 COPY --from=builder /build/s3-proxy /usr/bin/s3-proxy
 

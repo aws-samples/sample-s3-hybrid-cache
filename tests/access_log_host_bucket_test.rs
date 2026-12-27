@@ -85,6 +85,10 @@ const CASES: &[(&str, &str, &str, &str)] = &[
         "ap-1-111122223333-s3alias",
         "k.bin",
     ),
+    // The cache key reads these as S3 does (`cache.rs` `generate_cache_key`), and the log's
+    // bucket follows it.
+    ("s3.us-east-1.amazonaws.com", "//bkt/k.bin", "bkt", "k.bin"),
+    ("s3.us-east-1.amazonaws.com", "/bkt%2Fk.bin", "bkt", "k.bin"),
     ("b.s3.us-east-1.amazonaws.com", "/", "b", "-"),
     ("s3.us-east-1.amazonaws.com", "/b", "b", "-"),
 ];

@@ -21,6 +21,8 @@
     reason = "several member files declare `mod common;`, so the shared harness is loaded more than once"
 )]
 
+#[path = "anonymous_delete_referer_test.rs"]
+mod anonymous_delete_referer_test;
 #[path = "cached_read_etag_quoting_test.rs"]
 mod cached_read_etag_quoting_test;
 #[path = "changed_range_revalidation_stale_serve_test.rs"]
@@ -31,14 +33,10 @@ mod check_object_expiration_property_test;
 mod coalesced_waiter_client_conditional_test;
 #[path = "conditional_range_caching_test.rs"]
 mod conditional_range_caching_test;
-#[path = "etag_mismatch_invalidation_test.rs"]
-mod etag_mismatch_invalidation_test;
 #[path = "expired_entry_revalidation_regression_test.rs"]
 mod expired_entry_revalidation_regression_test;
 #[path = "expired_full_object_mainline_test.rs"]
 mod expired_full_object_mainline_test;
-#[path = "failed_revalidation_read_lock_test.rs"]
-mod failed_revalidation_read_lock_test;
 #[path = "fill_capture_before_send_test.rs"]
 mod fill_capture_before_send_test;
 #[path = "head_expiration_property_test.rs"]

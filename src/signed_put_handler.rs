@@ -111,6 +111,18 @@ pub(crate) const MAX_PENDING_CACHE_WRITES: usize = 1024;
 /// The process-wide permits behind [`MAX_PENDING_CACHE_WRITES`].
 static PENDING_CACHE_WRITES: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_CACHE_WRITES)));
+/// Stores holding one of the process-wide [`PENDING_CACHE_WRITES`] permits now: write-through PUT
+/// stores, multipart part stores and multipart finalizes, each of which can still credit the size
+/// figure. Graceful shutdown waits for this to reach zero (`crate::shutdown::await_credit_work`).
+pub(crate) fn pending_cache_writes_in_flight() -> usize {
+    MAX_PENDING_CACHE_WRITES.saturating_sub(PENDING_CACHE_WRITES.available_permits())
+}
+/// Test support: one of the process-wide permits, as a detached store holds it.
+#[cfg(test)]
+pub(crate) fn take_pending_cache_write_permit_for_test() -> Option<tokio::sync::OwnedSemaphorePermit>
+{
+    Arc::clone(&PENDING_CACHE_WRITES).try_acquire_owned().ok()
+}
 
 /// `skipped_puts_total` reason for a request forwarded uncached because
 /// [`MAX_PENDING_CACHE_WRITES`] stores were already pending.
@@ -4418,23 +4430,19 @@ impl SignedPutHandler {
         // The object's own representation headers, recorded at CreateMultipartUpload.
         filtered_response_headers.extend(recorded_headers);
 
-        // Read the header from the response with an empty default, matching the
-        // two single-part sites (`build_object_metadata_from_streamed_put`,
-        // `spawn_buffered_put_cache_write_task`). Behaviour-neutral against real
-        // S3 today — task 0.0 measured all three write responses as omitting
-        // this header — so this closes an asymmetry rather than fixing a live
-        // defect: without it, an S3-compatible origin that DOES send
-        // Last-Modified on CompleteMultipartUpload would have it silently
-        // retained in `filtered_response_headers` (which strips only
-        // content-type/content-length) while the typed field stayed empty
-        // forever, disagreeing with itself.
-        // Spec: write-cache-last-modified. Requirements: 1.6, 1.7
-        let last_modified = response_headers
-            .get("last-modified")
-            .or_else(|| response_headers.get("Last-Modified"))
-            .cloned()
-            .unwrap_or_default();
-
+        // NO `Last-Modified`, WHATEVER THE ORIGIN SENT. This entry is published even when it is
+        // not the key's current object: Amazon S3 answers `200` to a CompleteMultipartUpload whose
+        // CreateMultipartUpload came before a newer PUT of the key, and keeps the PUT current,
+        // because it orders a key's writes by `Last-Modified` and a multipart upload's is the
+        // time it was created. Publishing it is safe only because an entry with no
+        // `Last-Modified` is never served without asking S3 first (`expiration_verdict`,
+        // `part_document_serves_from_cache`), and the answer to that request replaces it. A
+        // `Last-Modified` taken from the Complete answer (Amazon S3 sends none; another store
+        // may) would let the entry be served on its own authority within `put_ttl`, so none is
+        // kept, in the typed field or the header map. Nothing may later give this entry a
+        // `Last-Modified` from an answer whose ETag differs from its own.
+        filtered_response_headers.retain(|k, _| !k.eq_ignore_ascii_case("last-modified"));
+        let last_modified = String::new();
         let object_metadata = ObjectMetadata {
             etag: etag.to_string(),
             last_modified,
@@ -4881,18 +4889,12 @@ impl SignedPutHandler {
         multipart_dir: &std::path::Path,
         upload_id: &str,
     ) {
-        // Parts are stored inside the upload directory, so a single remove_dir_all cleans everything
-        if let Err(e) = tokio::fs::remove_dir_all(multipart_dir).await {
-            warn!(
-                "Failed to remove multipart directory during incomplete cleanup: upload_id={}, error={}",
-                upload_id, e
-            );
-        } else {
-            info!(
-                "Cleaned up incomplete multipart cache: upload_id={}",
-                upload_id
-            );
-        }
+        // Parts are stored inside the upload directory. It is renamed aside before it is
+        // removed, as an Abort does: a part commit still running when a declined Complete
+        // lands could otherwise rename `part{N}.bin` or `part{N}.json` into the live
+        // directory while `remove_dir_all` runs, and the directory would survive until the
+        // incomplete-upload sweep.
+        remove_upload_dir_aside(multipart_dir, upload_id).await;
     }
 
     /// Sanitize a cache key for safe path construction
@@ -5394,6 +5396,23 @@ impl SignedPutHandler {
                     Some(dec) => match dec.push(frame.as_ref()) {
                         Ok(decoded) => {
                             let n = decoded.len() as u64;
+                            // Stop at the declared length: an under-declared body
+                            // must not keep growing the staged file until the
+                            // trailers are read. The upload to S3 is unaffected.
+                            if let Some(expected) = expected_decoded_len {
+                                if decoded_written.saturating_add(n) > expected {
+                                    warn!(
+                                        "Streaming cache: decoded bytes exceed the declared length, skipping cache (upload unaffected): cache_key={}, expected={}",
+                                        drain_key, expected
+                                    );
+                                    sink.discard();
+                                    tee_rx.close();
+                                    return DrainOutcome::Skip {
+                                        reason: "decoded_length_mismatch",
+                                        record_failure: false,
+                                    };
+                                }
+                            }
                             sink.write(&decoded).map(|()| n)
                         }
                         Err(e) => {
@@ -5560,7 +5579,7 @@ impl SignedPutHandler {
         // ---- Phase 4: finalize the range bytes, then write `.meta` immediately ----
         //
         // Read-after-write parity — an immediate GET after a PUT must hit: the buffered
-        // write-cache path (`store_put_as_write_cached_range_with_ttl`) finalizes the
+        // write-cache path (`store_put_as_write_cached_range_guarded`) finalizes the
         // `.bin` and then writes the `.meta` synchronously via `store_new_metadata`,
         // so an immediate post-PUT GET is a cache hit. A journal-only commit would
         // defer the `.meta` until consolidation, which would make that GET a miss.
@@ -5675,7 +5694,7 @@ impl SignedPutHandler {
                         object_metadata,
                         ttl,
                         pending_publish,
-                        Some(token),
+                        token,
                     )
                     .await
                 {
@@ -6246,6 +6265,23 @@ impl SignedPutHandler {
                 let write_result = match decoder.as_mut() {
                     Some(dec) => match dec.push(frame.as_ref()) {
                         Ok(decoded) => {
+                            // Stop at the declared length: an under-declared body
+                            // must not keep growing the staged part until the
+                            // trailers are read. The upload to S3 is unaffected.
+                            if let Some(expected) = expected_decoded_len {
+                                if staged_bytes.saturating_add(decoded.len() as u64) > expected {
+                                    warn!(
+                                        "Streaming part cache: decoded bytes exceed the declared length, skipping cache (upload unaffected): cache_key={}, upload_id={}, part_number={}, expected={}",
+                                        drain_key, drain_upload, part_number, expected
+                                    );
+                                    sink.discard();
+                                    tee_rx.close();
+                                    return PartDrainOutcome::Skip {
+                                        reason: "decoded_length_mismatch",
+                                        record_failure: false,
+                                    };
+                                }
+                            }
                             staged_bytes = staged_bytes.saturating_add(decoded.len() as u64);
                             sink.write(&decoded)
                         }
@@ -9839,8 +9875,10 @@ fn remove_part_before_finalize_renames(multipart_dir: &std::path::Path) {
 }
 
 /// Remove an upload's staging directory by renaming it aside first and removing the renamed
-/// directory. Shared by the Abort cleanup and the tracked-refusal arm of UploadPart, so neither
-/// removes the live path while a part commit that still addresses it may write into it.
+/// directory. Shared by the Abort cleanup, the tracked-refusal arm of UploadPart and
+/// `cleanup_incomplete_multipart_cache` (every declined-Complete and finalize-decline path), so
+/// none of them removes the live path while a part commit that still addresses it may write
+/// into it.
 async fn remove_upload_dir_aside(multipart_dir: &std::path::Path, upload_id: &str) {
     // Renamed aside first, then removed. A part commit still running (UploadPart answers the
     // client before its background commit) addresses every file by this upload's path, and
@@ -12588,7 +12626,7 @@ mod tests {
             "the declined upload's staging directory must be removed"
         );
     }
-    /// U2: a finalization that fails at `point`, after part 1 has moved into `ranges/`,
+    /// A finalization that fails at `point`, after part 1 has moved into `ranges/`,
     /// returns an error, publishes no `.meta` and leaves no range file in `ranges/`.
     async fn assert_finalize_failure_leaves_no_orphan(point: FinalizeFault, tag: &str) {
         let temp_dir = TempDir::new().unwrap();
@@ -12691,7 +12729,7 @@ mod tests {
         assert_finalize_failure_leaves_no_orphan(FinalizeFault::MetaRename, "metarename").await;
     }
 
-    /// EO2 (W1036) item 5: a Complete whose range or metadata leaf the size fold removes between
+    /// A Complete whose range or metadata leaf the size fold removes between
     /// the `create_dir_all` and the write still publishes, because it creates the directory again
     /// once (`disk_cache::retry_after_dir_removed`), as every other create path does.
     ///
@@ -13987,7 +14025,7 @@ mod tests {
     /// With completion writing `part_layout_verified: false`, `lookup_part` refuses the layout
     /// as one 3.0.0 may have crossed, clears it, and the GET goes to S3.
     #[tokio::test]
-    async fn a_completed_upload_serves_its_parts_from_cache() {
+    async fn a_completed_upload_records_a_verified_layout_and_no_complete_last_modified() {
         let temp_dir = TempDir::new().unwrap();
         let mut handler = create_test_handler(&temp_dir);
         let cache_key = "test-bucket/completed-parts";
@@ -14026,16 +14064,22 @@ mod tests {
             .await
             .expect("fixture: the completion publishes");
         let manager = crate::cache::zero_length_arm_orphan_tests::setup(temp_dir.path()).await;
-        let part = manager
-            .lookup_part(cache_key, 2, crate::origin_identity::OriginVerdict::Matches)
+        // The layout the completion records is verified, so a part read can use it once the
+        // entry has a `Last-Modified`. The Complete answer's `Last-Modified` is not kept: the
+        // entry asks S3 first (an older upload's completion may not be the current object).
+        let published = manager
+            .get_metadata_from_disk(cache_key)
             .await
-            .expect("the part lookup must not error");
-        assert!(
-            part.as_ref()
-                .is_some_and(|p| p.start == 1024 && p.end == 3071 && p.data[..] == part2[..]),
-            "A PART OF AN UPLOAD 3.0.1 COMPLETED WAS NOT SERVED FROM CACHE (it would be \
-             fetched from S3): {:?}",
-            part.as_ref().map(|p| (p.start, p.end, p.data.len()))
+            .expect("the .meta reads")
+            .expect("fixture: the completion published a .meta");
+        assert_eq!(
+            (
+                published.object_metadata.part_layout_verified,
+                published.object_metadata.part_ranges.get(&2).copied(),
+                published.object_metadata.effective_last_modified(),
+            ),
+            (true, Some((1024, 3071)), None),
+            "(layout verified, part 2's extent, Last-Modified kept from the Complete answer)"
         );
     }
 
@@ -16436,6 +16480,82 @@ mod tests {
         );
     }
 
+    /// An under-declared aws-chunked body is cut off as soon as the decoded count
+    /// passes the declared length: the drain closes the tee at once (it would stay
+    /// open until the body ended before), and the upload is untouched.
+    #[tokio::test]
+    async fn streaming_cache_over_declared_length_stops_the_drain() {
+        let temp_dir = TempDir::new().unwrap();
+        let cache_key = "test-bucket/stream-under-declared";
+        let encoded = aws_chunked_single_chunk(b"hello streaming world!"); // 22 decoded
+        let dc = make_streaming_disk_cache(&temp_dir, 4096).await;
+        let sink = open_streaming_sink(dc, cache_key, 5).await;
+        let (tee_tx, tee_rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+        let (s3_tx, s3_rx) = tokio::sync::oneshot::channel::<Result<ResponseInfo>>();
+        tee_tx.send(Bytes::copy_from_slice(&encoded)).await.unwrap();
+        s3_tx.send(Ok(ok_response_info())).unwrap();
+        let task = tokio::spawn(SignedPutHandler::run_streaming_cache_write(
+            cache_key.to_string(),
+            sink,
+            tee_rx,
+            s3_rx,
+            true,
+            Some(5),
+            std::time::Duration::from_secs(3600),
+            HashMap::new(),
+            None,
+            None,
+            None,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), tee_tx.closed())
+            .await
+            .expect("the drain must close the tee once the declared length is exceeded");
+        assert_eq!(
+            task.await.unwrap(),
+            StreamingCacheOutcome::Skipped("decoded_length_mismatch")
+        );
+    }
+    /// The UploadPart drain stops the same way.
+    #[tokio::test]
+    async fn streaming_part_cache_over_declared_length_stops_the_drain() {
+        use crate::cache::CacheManager;
+        let temp_dir = TempDir::new().unwrap();
+        let cache_manager = Arc::new(CacheManager::new(temp_dir.path().to_path_buf(), 1024, true));
+        let _ = cache_manager.create_configured_disk_cache_manager();
+        cache_manager.initialize().await.unwrap();
+        let cache_key = "test-bucket/stream-part-under-declared";
+        let sink = cache_manager
+            .open_multipart_part_sink(cache_key, "upload-under-declared", 1, None)
+            .await
+            .unwrap()
+            .expect("the capacity guard admits with an unconfigured floor");
+        let encoded = aws_chunked_single_chunk(b"hello streaming world!"); // 22 decoded
+        let (tee_tx, tee_rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+        let (s3_tx, s3_rx) = tokio::sync::oneshot::channel::<Result<ResponseInfo>>();
+        tee_tx.send(Bytes::copy_from_slice(&encoded)).await.unwrap();
+        s3_tx.send(Ok(ok_response_info())).unwrap();
+        let task = tokio::spawn(SignedPutHandler::run_streaming_part_cache_write(
+            cache_key.to_string(),
+            "upload-under-declared".to_string(),
+            1,
+            sink,
+            tee_rx,
+            s3_rx,
+            true,
+            Some(5),
+            temp_dir.path().to_path_buf(),
+            None,
+            None,
+            None,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), tee_tx.closed())
+            .await
+            .expect("the drain must close the tee once the declared length is exceeded");
+        assert_eq!(
+            task.await.unwrap(),
+            StreamingCacheOutcome::Skipped("decoded_length_mismatch")
+        );
+    }
     /// S3 failure: the sink is discarded, caching is skipped, no `.bin` published.
     #[tokio::test]
     async fn streaming_cache_s3_failure_discards() {

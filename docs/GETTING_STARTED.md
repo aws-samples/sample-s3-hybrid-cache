@@ -56,7 +56,7 @@ Quick start guide for installing, configuring, and running Hybrid Cache for Amaz
 ## Prerequisites
 
 - **Rust**: the toolchain version pinned in `rust-toolchain.toml`, which `rustup` reads. Only needed to build from source; the [prebuilt release binaries](#binary-portability) need none
-- **OS**: Linux or macOS for building and running; production deployments typically run on Linux (systemd service, binary portability via glibc)
+- **OS**: Linux or macOS for building and running; production deployments typically run on Linux (systemd service, binary portability via glibc). On macOS, put `cache_dir` on a case-sensitive APFS volume ([Basic settings](CONFIGURATION.md#basic-settings))
 - **sudo access**: required to bind ports 80/443; not needed for proxy-only mode on port 3128
 - **git**: to clone the repository
 
@@ -438,6 +438,8 @@ Four cases cost more than that:
 - **A restart with requests in flight.** A restart cuts a body already streaming through it. A single-stream read fails with an error that the application can see and no retry: `IncompleteRead` in boto3, `unexpected EOF` in Go, `ECONNRESET` in JavaScript, `UnexpectedEof` in Rust, and `curl` exit code 18 (http) or 56 (https). The Java 2.x `UrlConnectionHttpClient` is the exception: it returns the truncated body as a successful read, so use the Apache client. Transfer managers retry the failed parts (the AWS CLI, boto3 `download_file`, the CRT clients, the Java 2.x `S3TransferManager` and the Go `manager`), and the C++ `S3Client` retries the whole `GetObject`. The .NET `TransferUtility` retries its single GET once, and the Java 1.x `TransferManager` fails.
 - **A pooled connection.** After a graceful restart closes idle connections, every SDK and data library reconnects on its next request without an error. A crashed or partitioned proxy was not measured, so do not assume a pooled connection recovers as smoothly.
 - **Load on the survivors.** A failed proxy's share moves to the next proxy in the client's sorted order, so one survivor can carry all of it. With one of three proxies out, one survivor served 63 of 96 logged requests, about two thirds. An even split would give one half. See [Instance sizing](AWS_DEPLOYMENT.md#instance-sizing).
+
+For boto3 applications, the [S3 fallback client example](examples/s3-fallback-client/README.md) sends a request to S3 directly when the proxy is hung, and finishes a read that a restart cuts off by fetching the rest from S3.
 
 Per client, with the proxy name set in the environment:
 
@@ -1052,6 +1054,8 @@ s3_direct = boto3.client('s3', region_name='us-east-1')
 ```
 
 This avoids the all-or-nothing behavior of environment variables like `AWS_ENDPOINT_URL_S3`.
+
+To send requests to S3 directly only when the proxy cannot be reached, use the [S3 fallback client example](examples/s3-fallback-client/README.md), which wraps a proxied client and a direct one.
 
 #### Per-client proxy configuration
 

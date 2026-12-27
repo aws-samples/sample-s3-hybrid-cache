@@ -39,12 +39,19 @@
 //! A run is a function of its seed: the scenario (instance count, TTL mode, operations, object
 //! lengths) comes from a seeded SplitMix64, and every operation runs to completion before the
 //! next starts. After each request the parent sends `settle` to the instance that served it,
-//! which waits until the worker's tokio runtime has no more alive tasks than its idle
-//! baseline, so a fill's detached cache write, a detached eviction a cycle spawned, and every
-//! maintenance pass (`await_maintenance_passes`) have finished. A worker whose count stays
-//! above its baseline for 500 ms without changing takes that count as its new baseline (a
-//! product task that lives for the process, such as the write ledger's append stages, starts
-//! on first use); that is the one heuristic in the barrier and the worker reports it.
+//! which waits until no eviction pass of the process is running
+//! (`JournalConsolidator::await_eviction_passes`), no work graceful shutdown waits for is running
+//! (`shutdown::await_credit_work`: open caching connections, guarded detached request tasks,
+//! GET-miss commits and pending cache writes), and the worker's tokio runtime has no more alive
+//! tasks than its idle count. So a fill's detached
+//! cache write, a detached eviction a cycle spawned, and every maintenance pass
+//! (`await_maintenance_passes`) have finished. The idle count is the count at startup plus the
+//! product tasks that start on first use and then live for the process without touching the
+//! volume or a size figure, each counted from its own evidence: the write ledger's append stage
+//! and pending stage (one each once its batch counter is non-zero, `WriteLedger::stage_metrics`)
+//! and one connection task per upstream connection (a socket of the worker whose peer is the
+//! origin). Any other task keeps `settle` waiting, and one still alive at its 20-second deadline
+//! fails the run as `apparatus:settle`, naming the counts.
 //!
 //! Driven by hand, never by a timer: the consolidation cycle (`run_consolidation_cycle`), the
 //! cache-hit buffer flush, the read-tier eviction pass (`enforce_disk_cache_limits`), the
@@ -598,6 +605,8 @@ struct OriginState {
     next_put: HashMap<usize, Bytes>,
     /// GET and HEAD requests that carried `If-Unmodified-Since` without `If-Match`.
     ius_without_if_match: usize,
+    /// Per key, GET answers the origin sent with a non-empty body.
+    bodies: HashMap<usize, usize>,
 }
 
 #[derive(Clone, Default)]
@@ -970,6 +979,9 @@ impl Origin {
             }
             None => (StatusCode::OK, v.data.clone()),
         };
+        if method == Method::GET && !slice.is_empty() {
+            *self.state.lock().unwrap().bodies.entry(k).or_default() += 1;
+        }
         let mut resp = reply(status, &extra, slice.clone());
         if method == Method::HEAD {
             *resp.body_mut() = Full::new(Bytes::new());
@@ -1048,25 +1060,90 @@ fn say(v: Value) {
     let _ = out.flush();
 }
 
-async fn settle(baseline: &mut usize) -> Value {
+/// What `settle` counts as idle in a worker.
+struct Idle {
+    /// Alive tasks once startup has stopped spawning.
+    initial: usize,
+    /// The origin's port: a socket of this process whose peer is it is an upstream connection.
+    origin_port: u16,
+}
+
+/// The write ledger's stage tasks alive: the append stage and the pending stage, each spawned
+/// on first use and alive for the process from then on. A stage's batch counter moves when it
+/// takes its first batch, and until then the submitter awaiting its reply is an alive task of
+/// its own, so the count is never under-stated while a stage has work.
+fn ledger_stages(consolidator: &s3_proxy::journal_consolidator::JournalConsolidator) -> usize {
+    let m = consolidator.write_ledger().stage_metrics();
+    usize::from(m.append_batches_total > 0) + usize::from(m.pending_batches_total > 0)
+}
+
+/// Sockets of this process whose peer is `port`. Each upstream connection has one, and the
+/// proxy's client (`S3Client`, signed forwards included) spawns one task per connection once its
+/// handshake is done and keeps it while the connection is pooled. A socket still connecting
+/// belongs to the task that asked for it, so it is over-allowed for the length of its handshake
+/// unless that task is request work (`CacheWorkGuard`), which `settle` waits for anyway.
+fn sockets_to(port: u16) -> usize {
+    let mut inodes = std::collections::HashSet::new();
+    for table in ["/proc/self/net/tcp", "/proc/self/net/tcp6"] {
+        let Ok(text) = std::fs::read_to_string(table) else {
+            continue;
+        };
+        for line in text.lines().skip(1) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() > 9
+                && f[2]
+                    .rsplit(':')
+                    .next()
+                    .and_then(|p| u16::from_str_radix(p, 16).ok())
+                    == Some(port)
+            {
+                inodes.insert(format!("socket:[{}]", f[9]));
+            }
+        }
+    }
+    std::fs::read_dir("/proc/self/fd").map_or(0, |dir| {
+        dir.flatten()
+            .filter(|e| {
+                std::fs::read_link(e.path())
+                    .ok()
+                    .and_then(|l| l.to_str().map(|l| inodes.contains(l)))
+                    .unwrap_or(false)
+            })
+            .count()
+    })
+}
+
+/// Wait until nothing this worker started can still change the volume or a size figure: no
+/// eviction pass of the process is running, nothing graceful shutdown waits for is running
+/// (request work, GET-miss commits, pending cache writes), and the alive tasks are no more than
+/// the idle count ([`Idle`] plus the lifelong tasks named by their
+/// evidence). A task above that count is waited for, however steady the count, and one still
+/// alive at the deadline fails the command as `apparatus:settle` with the counts.
+async fn settle(
+    idle: &Idle,
+    consolidator: &s3_proxy::journal_consolidator::JournalConsolidator,
+) -> Value {
     let metrics = tokio::runtime::Handle::current().metrics();
     let deadline = Instant::now() + Duration::from_secs(20);
-    let mut last = usize::MAX;
-    let mut since = Instant::now();
     loop {
         let n = metrics.num_alive_tasks();
-        if n <= *baseline {
-            return json!({"settled": true, "alive": n});
-        }
-        if n != last {
-            last = n;
-            since = Instant::now();
-        } else if since.elapsed() >= Duration::from_millis(500) {
-            *baseline = n;
-            return json!({"settled": true, "alive": n, "baseline_raised": true});
+        let pass = consolidator.await_eviction_passes(Duration::ZERO).await;
+        let credit = s3_proxy::shutdown::await_credit_work(Duration::ZERO).await;
+        let (ledger, upstream) = if n > idle.initial {
+            (ledger_stages(consolidator), sockets_to(idle.origin_port))
+        } else {
+            (0, 0)
+        };
+        let allowed = idle.initial + ledger + upstream;
+        if !pass && credit.is_idle() && n <= allowed {
+            return json!({"settled": true, "alive": n, "allowed": allowed});
         }
         if Instant::now() > deadline {
-            return json!({"settled": false, "alive": n, "baseline": *baseline});
+            return json!({"settled": false,
+                "reason": "work still running at the 20 s deadline that settle waits for or cannot name",
+                "eviction_pass": pass, "credit_work": format!("{credit:?}"), "alive": n,
+                "unnamed_tasks": n.saturating_sub(allowed), "initial": idle.initial,
+                "ledger_stages": ledger, "upstream_connections": upstream});
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -1085,45 +1162,60 @@ async fn worker_main(cfg: Value, mut rx: tokio::sync::mpsc::UnboundedReceiver<St
     } else {
         Duration::from_secs(3600)
     };
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let mut config = Config::default();
-    config.cache.cache_dir = cache_dir.clone();
-    config.cache.write_cache_enabled = true;
-    config.cache.read_cache_enabled = true;
-    config.cache.download_coordination.enabled = false;
-    config.cache.get_ttl = ttl;
-    config.cache.head_ttl = ttl;
-    config.cache.max_cache_size = cfg["max_cache_size"].as_u64().unwrap();
-    config.cache.write_cache_percent = 50.0;
-    config.cache.metadata_cache.enabled = false;
-    config.cache.bucket_settings_staleness_threshold = Duration::ZERO;
-    config.server.http_port = port;
-    config.logging.local_state_dir = cache_dir.join(format!("_local_{}", std::process::id()));
-    config.connection_pool.upstream_overrides.insert(
-        origin,
-        UpstreamOverrideConfig {
-            scheme: UpstreamScheme::Http,
-            validate_tls: true,
-        },
-    );
-    let config = Arc::new(config);
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let proxy = HttpProxy::new(addr, Arc::clone(&config)).expect("HttpProxy::new");
-    let cache_manager = proxy.get_cache_manager();
-    let mut ready = proxy.ready_receiver();
+    // The port comes from binding port 0 and releasing it, so another process on the host can
+    // bind it before `HttpProxy::start` does, and the start then fails with `EADDRINUSE`.
+    // A start that fails that way is tried again on a new port.
     let mut coordinator = ShutdownCoordinator::new(Duration::from_secs(30));
+    let mut attempt = 0;
+    let (port, cache_manager) = loop {
+        attempt += 1;
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut config = Config::default();
+        config.cache.cache_dir = cache_dir.clone();
+        config.cache.write_cache_enabled = true;
+        config.cache.read_cache_enabled = true;
+        config.cache.download_coordination.enabled = false;
+        config.cache.get_ttl = ttl;
+        config.cache.head_ttl = ttl;
+        config.cache.max_cache_size = cfg["max_cache_size"].as_u64().unwrap();
+        config.cache.write_cache_percent = 50.0;
+        config.cache.metadata_cache.enabled = false;
+        config.cache.bucket_settings_staleness_threshold = Duration::ZERO;
+        config.server.http_port = port;
+        config.logging.local_state_dir = cache_dir.join(format!("_local_{}", std::process::id()));
+        config.connection_pool.upstream_overrides.insert(
+            origin.clone(),
+            UpstreamOverrideConfig {
+                scheme: UpstreamScheme::Http,
+                validate_tls: true,
+            },
+        );
+        let config = Arc::new(config);
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let proxy = HttpProxy::new(addr, Arc::clone(&config)).expect("HttpProxy::new");
+        let cache_manager = proxy.get_cache_manager();
+        let mut ready = proxy.ready_receiver();
+        let proxy_signal = ShutdownSignal::new(coordinator.subscribe());
+        let (start_tx, start_rx) = oneshot::channel::<String>();
+        tokio::spawn(async move {
+            if let Err(e) = proxy.start(proxy_signal).await {
+                let _ = start_tx.send(e.to_string());
+            }
+        });
+        if ready.wait_for(|r| *r).await.is_ok() {
+            break (port, cache_manager);
+        }
+        let e = start_rx.await.unwrap_or_default();
+        if attempt < 5 && e.contains("Address already in use") {
+            eprintln!("HttpProxy::start on port {port} failed ({e}); trying a new port");
+            continue;
+        }
+        panic!("proxy did not become ready on port {port}: {e}");
+    };
     coordinator.set_cache_manager(Arc::clone(&cache_manager));
-    let proxy_signal = ShutdownSignal::new(coordinator.subscribe());
-    tokio::spawn(async move {
-        let _ = proxy.start(proxy_signal).await;
-    });
-    ready
-        .wait_for(|r| *r)
-        .await
-        .expect("proxy did not become ready");
     let consolidator = cache_manager
         .get_journal_consolidator()
         .await
@@ -1149,7 +1241,7 @@ async fn worker_main(cfg: Value, mut rx: tokio::sync::mpsc::UnboundedReceiver<St
     }
     let instance = consolidator.write_ledger().instance_id().to_string();
     // The idle count: everything alive once startup has stopped spawning.
-    let mut baseline = {
+    let initial = {
         let metrics = tokio::runtime::Handle::current().metrics();
         let mut last = metrics.num_alive_tasks();
         let mut since = Instant::now();
@@ -1166,6 +1258,14 @@ async fn worker_main(cfg: Value, mut rx: tokio::sync::mpsc::UnboundedReceiver<St
         }
         last
     };
+    let idle = Idle {
+        initial,
+        origin_port: cfg["origin"]
+            .as_str()
+            .and_then(|o| o.rsplit(':').next())
+            .and_then(|p| p.parse().ok())
+            .expect("origin host:port"),
+    };
     say(json!({"ready": true, "port": port, "instance": instance, "pid": std::process::id()}));
     loop {
         let Some(line) = rx.recv().await else {
@@ -1177,7 +1277,7 @@ async fn worker_main(cfg: Value, mut rx: tokio::sync::mpsc::UnboundedReceiver<St
         };
         let op = cmd["op"].as_str().unwrap_or("").to_string();
         let out = match op.as_str() {
-            "settle" => settle(&mut baseline).await,
+            "settle" => settle(&idle, &consolidator).await,
             "flush" => {
                 // The cache-hit buffer and this instance's size deltas, as the first step of a
                 // cycle does, without applying anything.
@@ -1185,7 +1285,7 @@ async fn worker_main(cfg: Value, mut rx: tokio::sync::mpsc::UnboundedReceiver<St
                     let _ = b.flush().await;
                 }
                 let _ = consolidator.size_accumulator().flush().await;
-                settle(&mut baseline).await
+                settle(&idle, &consolidator).await
             }
             "consolidate" => {
                 if let Some(b) = &buffer {
@@ -1193,7 +1293,7 @@ async fn worker_main(cfg: Value, mut rx: tokio::sync::mpsc::UnboundedReceiver<St
                 }
                 let r = consolidator.run_consolidation_cycle().await;
                 consolidator.await_maintenance_passes().await;
-                let s = settle(&mut baseline).await;
+                let s = settle(&idle, &consolidator).await;
                 match r {
                     Ok(r) => json!({"settled": s["settled"], "entries": r.entries_consolidated,
                         "eviction_triggered": r.eviction_triggered, "size_delta": r.size_delta}),
@@ -1202,7 +1302,7 @@ async fn worker_main(cfg: Value, mut rx: tokio::sync::mpsc::UnboundedReceiver<St
             }
             "evict" => {
                 let r = cache_manager.enforce_disk_cache_limits().await;
-                let s = settle(&mut baseline).await;
+                let s = settle(&idle, &consolidator).await;
                 match r {
                     Ok(freed) => json!({"settled": s["settled"], "freed": freed}),
                     Err(e) => json!({"settled": s["settled"], "error": e.to_string()}),
@@ -1210,14 +1310,14 @@ async fn worker_main(cfg: Value, mut rx: tokio::sync::mpsc::UnboundedReceiver<St
             }
             "stage_evict" => {
                 let freed = cache_manager.evict_staging_tier().await;
-                let s = settle(&mut baseline).await;
+                let s = settle(&idle, &consolidator).await;
                 json!({"settled": s["settled"], "freed": freed})
             }
             "fold" => {
                 let o =
                     s3_proxy::st_size_fold::run_st_size_fold(&cache_dir, &instance, Duration::ZERO)
                         .await;
-                let s = settle(&mut baseline).await;
+                let s = settle(&idle, &consolidator).await;
                 json!({"settled": s["settled"], "installed": o.installed.len(), "failed": o.failed.len()})
             }
             _ => json!({"error": format!("unknown op {op}")}),
@@ -1232,6 +1332,8 @@ struct Worker {
     child: Child,
     stdin: ChildStdin,
     stdout: tokio::io::Lines<BufReader<ChildStdout>>,
+    /// The worker's stderr log, read back when its stdout closes.
+    stderr_path: PathBuf,
     port: u16,
     pid: u32,
     instance: String,
@@ -1263,10 +1365,11 @@ impl Worker {
         n: usize,
     ) -> Result<Worker, Failure> {
         let exe = std::env::current_exe().unwrap();
+        let stderr_path = cache_dir.join(format!("_worker{n}.stderr"));
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(cache_dir.join(format!("_worker{n}.stderr")))
+            .open(&stderr_path)
             .unwrap();
         let mut child = Command::new(exe)
             .args([
@@ -1294,6 +1397,7 @@ impl Worker {
             child,
             stdin,
             stdout,
+            stderr_path,
             port: 0,
             pid: 0,
             instance: String::new(),
@@ -1325,9 +1429,29 @@ impl Worker {
                 }
             }
         };
-        tokio::time::timeout(STEP, fut)
+        let r = tokio::time::timeout(STEP, fut)
             .await
-            .unwrap_or_else(|_| Err(fail("apparatus:timeout", "worker reply".into())))
+            .unwrap_or_else(|_| Err(fail("apparatus:timeout", "worker reply".into())));
+        match r {
+            Err(mut f) if f.invariant == "apparatus:worker-exited" => {
+                f.detail = format!("{}; {}", f.detail, self.exit_report().await);
+                Err(f)
+            }
+            r => r,
+        }
+    }
+
+    /// The exited worker's status and the tail of its stderr log.
+    async fn exit_report(&mut self) -> String {
+        use std::os::unix::process::ExitStatusExt;
+        let status = match tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await {
+            Ok(Ok(s)) => format!("exit code {:?} signal {:?}", s.code(), s.signal()),
+            Ok(Err(e)) => format!("wait failed: {e}"),
+            Err(_) => "still running 5 s after stdout closed".to_string(),
+        };
+        let log = std::fs::read(&self.stderr_path).unwrap_or_default();
+        let tail = String::from_utf8_lossy(&log[log.len().saturating_sub(4000)..]).to_string();
+        format!("{status}; stderr tail ({} B): {tail}", log.len())
     }
 
     async fn command(&mut self, op: &str) -> Result<Value, Failure> {
@@ -3904,6 +4028,158 @@ fn finding_10_case() -> Scenario {
     }
 }
 
+/// Seed 8 shrunk beside a synthetic write load (two 1 GiB write-and-fsync loops on the cache's
+/// volume). Both staged objects are over the staging trigger when the run's final restarts stop
+/// each instance gracefully. The final cycle of `JournalConsolidator::shutdown` used to nudge a
+/// staging pass after the shutdown's last flush, and under the load the process exited before the
+/// pass flushed the debit of the 95,039-byte range file it had unlinked, so `total_size` ended that
+/// far over the walk. Quiet, the pass finished and flushed before the exit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seed_8_under_write_load_15_ops() {
+    regression(seed_8_15_ops_case()).await;
+}
+fn seed_8_15_ops_case() -> Scenario {
+    Scenario {
+        ttl0: false,
+        instances: 2,
+        initial_lens: vec![7782, 15082, 87736, 14901],
+        ops: vec![
+            Op::MpuPart {
+                i: 2,
+                u: 0,
+                len: 29815,
+            },
+            Op::MpuComplete { i: 2, u: 0 },
+            Op::Get {
+                i: 0,
+                k: 0,
+                kind: GetKind::Range { a: 726, b: 838 },
+            },
+            Op::Restart { i: 2, crash: false },
+            Op::MpuComplete { i: 2, u: 1 },
+            Op::Get {
+                i: 2,
+                k: 3,
+                kind: GetKind::Range { a: 63, b: 601 },
+            },
+            Op::OriginOverwrite { k: 3, len: 34666 },
+            Op::Delete { i: 0, k: 3 },
+            Op::Hold { i: 0, cycles: 2 },
+            Op::Get {
+                i: 2,
+                k: 2,
+                kind: GetKind::Part { n: 2 },
+            },
+            Op::StageEvict { i: 0 },
+            Op::Consolidate { i: 0 },
+            Op::Get {
+                i: 2,
+                k: 3,
+                kind: GetKind::Full,
+            },
+            Op::Put {
+                i: 1,
+                k: 2,
+                len: 92784,
+            },
+            Op::Put {
+                i: 0,
+                k: 0,
+                len: 95016,
+            },
+        ],
+    }
+}
+/// Seed 8 shrunk beside back-to-back full test runs, where `total_size` ended 892 bytes under the
+/// walk. The shutdown race the 15-op case reproduces loses a debit, so it can only over-count,
+/// and that under-count is not explained. Beside the write load this case fails as the 15-op case
+/// does, 95,039 bytes over. Like that case, it passes without a write load.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seed_8_under_write_load_21_ops() {
+    regression(seed_8_21_ops_case()).await;
+}
+fn seed_8_21_ops_case() -> Scenario {
+    Scenario {
+        ttl0: false,
+        instances: 2,
+        initial_lens: vec![7782, 15082, 87736, 14901],
+        ops: vec![
+            Op::Get {
+                i: 2,
+                k: 3,
+                kind: GetKind::Range { a: 289, b: 865 },
+            },
+            Op::MpuPart {
+                i: 1,
+                u: 2,
+                len: 16880,
+            },
+            Op::Get {
+                i: 2,
+                k: 1,
+                kind: GetKind::Full,
+            },
+            Op::Get {
+                i: 2,
+                k: 2,
+                kind: GetKind::Part { n: 3 },
+            },
+            Op::MpuPart {
+                i: 2,
+                u: 0,
+                len: 29815,
+            },
+            Op::MpuComplete { i: 2, u: 0 },
+            Op::Get {
+                i: 0,
+                k: 0,
+                kind: GetKind::Range { a: 726, b: 838 },
+            },
+            Op::Restart { i: 2, crash: false },
+            Op::MpuComplete { i: 2, u: 1 },
+            Op::Get {
+                i: 2,
+                k: 3,
+                kind: GetKind::Range { a: 63, b: 601 },
+            },
+            Op::OriginOverwrite { k: 3, len: 34666 },
+            Op::Delete { i: 0, k: 3 },
+            Op::Hold { i: 0, cycles: 2 },
+            Op::Get {
+                i: 2,
+                k: 2,
+                kind: GetKind::Part { n: 2 },
+            },
+            Op::Put {
+                i: 0,
+                k: 0,
+                len: 8029,
+            },
+            Op::StageEvict { i: 0 },
+            Op::Get {
+                i: 2,
+                k: 2,
+                kind: GetKind::Part { n: 3 },
+            },
+            Op::Consolidate { i: 0 },
+            Op::Get {
+                i: 2,
+                k: 3,
+                kind: GetKind::Full,
+            },
+            Op::Put {
+                i: 1,
+                k: 2,
+                len: 92784,
+            },
+            Op::Put {
+                i: 0,
+                k: 0,
+                len: 95016,
+            },
+        ],
+    }
+}
 /// Seeds the diagnostic shrinks, in parallel, before replaying each shrunk case traced (none by default).
 const DIAG_SEEDS: &[u64] = &[];
 
@@ -4140,3 +4416,581 @@ sweep_block!(sweep_block_6, 6);
 sweep_block!(sweep_block_7, 7);
 sweep_block!(sweep_block_8, 8);
 sweep_block!(sweep_block_9, 9);
+
+// ── Three product defects the accounting model's oracle found (3.1.1) ────────
+//
+// Each asserts what a client receives (which version's ETag, how many bodies S3 sent), through
+// the proxies the model runs, with the base model's checks on every operation.
+
+/// Run `ops` on a fresh two-proxy model at `get_ttl` 1 h.
+async fn fx2_run(initial_lens: Vec<u32>, ops: &[Op]) -> Run {
+    let mut run = Run::start(Scenario {
+        ttl0: false,
+        instances: 2,
+        initial_lens,
+        ops: Vec::new(),
+    })
+    .await
+    .unwrap_or_else(|f| panic!("[{}] start: {}", f.invariant, f.detail));
+    for (n, op) in ops.iter().enumerate() {
+        if let Err(f) = run.op(op).await {
+            run.shutdown().await;
+            panic!("[{}] at op {n} {op:?}: {}", f.invariant, f.detail);
+        }
+    }
+    run
+}
+
+/// GET `k` (`range` as `(first, last)` bytes, or the whole object) through proxy `i`: the
+/// version its ETag names, and the bodies S3 sent for `k` during the request.
+async fn fx2_get(run: &mut Run, i: usize, k: usize, range: Option<(u64, u64)>) -> (usize, usize) {
+    let headers: Vec<(&str, String)> = match range {
+        Some((s, e)) => vec![("range", format!("bytes={s}-{e}"))],
+        None => Vec::new(),
+    };
+    let before = run
+        .origin
+        .state
+        .lock()
+        .unwrap()
+        .bodies
+        .get(&k)
+        .copied()
+        .unwrap_or(0);
+    let a = match run
+        .request(i, "GET", &key_path(k), &headers, Bytes::new())
+        .await
+    {
+        Ok(a) => a,
+        Err(f) => {
+            run.shutdown().await;
+            panic!("[{}] GET k{k} on {i}: {}", f.invariant, f.detail);
+        }
+    };
+    let after = run
+        .origin
+        .state
+        .lock()
+        .unwrap()
+        .bodies
+        .get(&k)
+        .copied()
+        .unwrap_or(0);
+    assert!(
+        a.status.is_success(),
+        "GET k{k} {range:?} on proxy {i}: {}",
+        a.status
+    );
+    let etag = a
+        .headers
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let (key, ver) = run
+        .origin
+        .by_etag(&etag)
+        .unwrap_or_else(|| panic!("GET k{k} on proxy {i}: ETag {etag:?} the origin never issued"));
+    assert_eq!(key, k, "GET k{k} on proxy {i} served another key's ETag");
+    (ver, after - before)
+}
+
+/// Proxy 1 caches k1 whole (12,157 bytes) and a cycle publishes it. S3's copy is
+/// overwritten with a longer object and a later `Last-Modified`. Proxy 0 reads
+/// `bytes=30273-32757`, which starts past the cached length, so the proxy forwards it uncached
+/// (`RangeParseResult::Invalid`), and S3 answers `206` with the new ETag. After that answer
+/// neither proxy may serve the old object. Vacuity traps: the served ETag is read, not the
+/// document's presence; the range starts past the cached length (a range inside it takes the
+/// fill path, which already acted).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fx2_a_range_past_the_cached_length_retires_the_replaced_version() {
+    let mut run = fx2_run(
+        vec![50385, 12157, 9877, 3027],
+        &[
+            Op::Get {
+                i: 1,
+                k: 1,
+                kind: GetKind::Full,
+            },
+            Op::Consolidate { i: 1 },
+            Op::Consolidate { i: 0 },
+            Op::OriginOverwrite { k: 1, len: 57773 },
+        ],
+    )
+    .await;
+    let (ver, _) = fx2_get(&mut run, 0, 1, Some((30273, 32757))).await;
+    assert_eq!(ver, 1, "the range past the old length is S3's answer");
+    let (on_0, _) = fx2_get(&mut run, 0, 1, None).await;
+    let (on_1, _) = fx2_get(&mut run, 1, 1, None).await;
+    run.shutdown().await;
+    assert_ne!(
+        on_0, 0,
+        "proxy 0 served the replaced k1 after it read S3's newer version"
+    );
+    assert_ne!(
+        on_1, 0,
+        "proxy 1 served the replaced k1 after proxy 0 read S3's newer version"
+    );
+}
+
+/// Proxy 0 caches a range of k3's first version and no cycle publishes it.
+/// S3's copy is overwritten. Proxy 0 then fetches k3 whole and gets the new version. After a
+/// cycle on each proxy, a read of the old range may not be served the old version. Vacuity
+/// traps: the served ETag is read, not a counter; the fill is still unpublished when the newer
+/// version is seen (no cycle before it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fx2_an_unpublished_fill_is_retired_when_its_proxy_sees_the_newer_version() {
+    let mut run = fx2_run(
+        vec![67900, 90290, 65056, 8995],
+        &[
+            Op::Get {
+                i: 0,
+                k: 2,
+                kind: GetKind::Full,
+            },
+            Op::Put {
+                i: 0,
+                k: 0,
+                len: 90707,
+            },
+            Op::Get {
+                i: 0,
+                k: 3,
+                kind: GetKind::Range { a: 349, b: 630 },
+            },
+            Op::OriginOverwrite { k: 3, len: 69029 },
+        ],
+    )
+    .await;
+    let (ver, _) = fx2_get(&mut run, 0, 3, None).await;
+    assert_eq!(ver, 1, "the whole-object GET is S3's answer");
+    for i in [0u8, 1] {
+        if let Err(f) = run.op(&Op::Consolidate { i }).await {
+            run.shutdown().await;
+            panic!("[{}] consolidate {i}: {}", f.invariant, f.detail);
+        }
+    }
+    let (on_0, _) = fx2_get(&mut run, 0, 3, Some((3139, 5666))).await;
+    let (on_1, _) = fx2_get(&mut run, 1, 3, Some((3139, 5666))).await;
+    run.shutdown().await;
+    assert_ne!(
+        on_0, 0,
+        "proxy 0 served k3's replaced version after it read S3's newer one"
+    );
+    assert_ne!(
+        on_1, 0,
+        "proxy 1 served k3's replaced version after proxy 0 read S3's newer one"
+    );
+}
+
+/// The listed extents of key `k` in the cache directory, from the range files' names.
+fn fx2_listed_extents(run: &Run, k: usize) -> Vec<(u64, u64)> {
+    let f = observe(run.dir.path());
+    let mut out: Vec<(u64, u64)> = f
+        .listed_paths
+        .iter()
+        .filter(|p| key_of_bin(p) == Some(k))
+        .filter_map(|p| {
+            let name = p.file_name()?.to_str()?;
+            let span = name.split_once('_')?.1.strip_suffix(".bin")?;
+            let (s, e) = span.split_once('-')?;
+            Some((s.parse().ok()?, e.parse().ok()?))
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// k1 holds `(0, 5001)` and `(10002, 15003)` of its only version. Three
+/// whole-object GETs, with a cycle on each proxy after each: the first fetches the holes, no
+/// listed extent overlaps another afterwards (R15), and the third fetches no body (R6).
+/// Vacuity traps: the bodies S3 sent are counted, not `incomplete_range_fallbacks`; the two
+/// listed ranges leave a hole on each side of the second, so the hole fetch spans it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fx2_overlapping_hole_fetch_does_not_refetch_every_whole_object_get() {
+    let mut run = fx2_run(
+        vec![15738, 16671, 11092, 90435],
+        &[
+            Op::Get {
+                i: 0,
+                k: 1,
+                kind: GetKind::Range { a: 0, b: 300 },
+            },
+            Op::Consolidate { i: 0 },
+            Op::Get {
+                i: 0,
+                k: 1,
+                kind: GetKind::Range { a: 600, b: 900 },
+            },
+            Op::Consolidate { i: 0 },
+        ],
+    )
+    .await;
+    let before = fx2_listed_extents(&run, 1);
+    let mut bodies = Vec::new();
+    for _ in 0..3 {
+        let (ver, n) = fx2_get(&mut run, 0, 1, None).await;
+        assert_eq!(ver, 0, "k1 has one version");
+        bodies.push(n);
+        for i in [0u8, 1] {
+            if let Err(f) = run.op(&Op::Consolidate { i }).await {
+                run.shutdown().await;
+                panic!("[{}] consolidate {i}: {}", f.invariant, f.detail);
+            }
+        }
+    }
+    let after = fx2_listed_extents(&run, 1);
+    run.shutdown().await;
+    assert_eq!(
+        before,
+        vec![(0, 5001), (10002, 15003)],
+        "the fixture's listing"
+    );
+    assert_eq!(
+        bodies[2], 0,
+        "the third whole-object GET fetched a body: bodies per GET {bodies:?}, listing {after:?}"
+    );
+    let overlapping: Vec<_> = after.windows(2).filter(|w| w[1].0 <= w[0].1).collect();
+    assert!(
+        overlapping.is_empty(),
+        "listed extents overlap after the hole fetch: {after:?}"
+    );
+}
+
+// ── The one-cycle allowances of R5 (4) and R6, measured ───────────────────
+//
+// Cycles in the model run only when an operation asks (`Op::Consolidate`), so each window is
+// measured in the filling proxy's own cycles: a read is taken after every event, and the
+// window is the reads before that proxy's first cycle after the fill's commit. In production a
+// proxy's cycle runs every `consolidation_interval` (`main.rs`'s interval loop), so a window
+// that ends at the filler's first cycle ends within one `consolidation_interval` of the commit,
+// plus that cycle's own run time. The assertion has no margin in cycles: a read after the
+// filler's first cycle that is served the old version, or fetches a body, fails.
+/// One read of `k` through proxy `i` after `event`: the version it was served and the bodies
+/// S3 sent for `k` during it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ApRead {
+    event: &'static str,
+    proxy: usize,
+    version: usize,
+    bodies: usize,
+}
+/// Run `ops` on a fresh two-proxy model.
+async fn ap_run(ttl0: bool, initial_lens: Vec<u32>, ops: &[Op]) -> Run {
+    let mut run = Run::start(Scenario {
+        ttl0,
+        instances: 2,
+        initial_lens,
+        ops: Vec::new(),
+    })
+    .await
+    .unwrap_or_else(|f| panic!("[{}] start: {}", f.invariant, f.detail));
+    for (n, op) in ops.iter().enumerate() {
+        if let Err(f) = run.op(op).await {
+            run.shutdown().await;
+            panic!("[{}] at op {n} {op:?}: {}", f.invariant, f.detail);
+        }
+    }
+    run
+}
+async fn ap_cycle(run: &mut Run, i: u8) {
+    if let Err(f) = run.op(&Op::Consolidate { i }).await {
+        run.shutdown().await;
+        panic!("[{}] consolidate {i}: {}", f.invariant, f.detail);
+    }
+}
+/// A whole-object read of `k` on each proxy, recorded under `event`.
+async fn ap_read_both(run: &mut Run, k: usize, event: &'static str, out: &mut Vec<ApRead>) {
+    for proxy in [1usize, 0] {
+        let (version, bodies) = fx2_get(run, proxy, k, None).await;
+        out.push(ApRead {
+            event,
+            proxy,
+            version,
+            bodies,
+        });
+    }
+}
+/// R5 allowance (4): proxy 1 (A) fills k0's version 0 whole, and no cycle publishes it. S3's
+/// copy is overwritten. Proxy 0 (B) reads k0 whole and is served version 1. Then each proxy is
+/// read after each event, with `cycles` run in order (`1` is A's cycle, `0` is B's). The
+/// window is A's reads served version 0; it may last until A's first cycle and no further,
+/// and B, which saw version 1, is never served version 0. Vacuity traps: each read's served
+/// ETag is the quantity, not a document or a counter; the fixture shows A was served version 0
+/// from its own unpublished fill after B saw version 1 (no cycle had run), so the allowance is
+/// in force when the measurement starts.
+async fn ap_allowance_4(cycles: &[u8]) -> (Vec<ApRead>, Vec<ApRead>, Vec<ApRead>) {
+    let mut run = ap_run(
+        false,
+        vec![7637, 46104, 4996, 46538],
+        &[
+            Op::Get {
+                i: 1,
+                k: 0,
+                kind: GetKind::Full,
+            },
+            Op::OriginOverwrite { k: 0, len: 6506 },
+        ],
+    )
+    .await;
+    let (b_saw, _) = fx2_get(&mut run, 0, 0, None).await;
+    let (a_first, _) = fx2_get(&mut run, 1, 0, None).await;
+    let fixture = vec![
+        ApRead {
+            event: "B reads after the overwrite",
+            proxy: 0,
+            version: b_saw,
+            bodies: 0,
+        },
+        ApRead {
+            event: "A reads before any cycle",
+            proxy: 1,
+            version: a_first,
+            bodies: 0,
+        },
+    ];
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    let mut a_cycled = false;
+    for &i in cycles {
+        ap_cycle(&mut run, i).await;
+        a_cycled |= i == 1;
+        let event = if i == 1 {
+            "after A's cycle"
+        } else {
+            "after B's cycle"
+        };
+        if a_cycled {
+            ap_read_both(&mut run, 0, event, &mut after).await;
+        } else {
+            ap_read_both(&mut run, 0, event, &mut before).await;
+        }
+    }
+    run.shutdown().await;
+    (fixture, before, after)
+}
+fn ap_assert_allowance_4(
+    label: &str,
+    (fixture, before, after): (Vec<ApRead>, Vec<ApRead>, Vec<ApRead>),
+) {
+    eprintln!("AP-WINDOW R5(4) {label}: fixture {fixture:?}; before A's cycle {before:?}; after {after:?}");
+    assert_eq!(
+        fixture.iter().map(|r| r.version).collect::<Vec<_>>(),
+        vec![1, 0],
+        "fixture ({label}): B saw version 1 and A was then served its unpublished version 0: \
+         {fixture:?}"
+    );
+    let b_old: Vec<_> = before
+        .iter()
+        .chain(&after)
+        .filter(|r| r.proxy == 0 && r.version == 0)
+        .collect();
+    let late: Vec<_> = after.iter().filter(|r| r.version == 0).collect();
+    assert!(
+        b_old.is_empty() && late.is_empty() && !after.is_empty(),
+        "R5 allowance (4) ({label}): version 0 may be served by A only until A's next consolidation cycle finishes, \
+         at most one consolidation_interval plus that cycle's run time after the commit. \
+         B served version 0: {b_old:?}; served version 0 after A's cycle: {late:?}; \
+         reads before A's cycle {before:?}, after it {after:?}"
+    );
+}
+/// A's cycle runs first. Red on a cycle that does no work. A cycle that only skips publishing
+/// and retiring other-version fills, with the fill-visibility record's own checks skipped as
+/// well, still ends the window here: what ends it is cycle work none of those three covers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ap_allowance_4_ends_at_the_filling_proxys_first_cycle() {
+    ap_assert_allowance_4("A's cycle first", ap_allowance_4(&[1, 0, 1, 0]).await);
+}
+/// B's cycle runs first: a peer's fold can publish A's journalled `Add` before A's own cycle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ap_allowance_4_holds_when_the_other_proxys_cycle_runs_first() {
+    ap_assert_allowance_4("B's cycle first", ap_allowance_4(&[0, 1, 0, 1]).await);
+}
+/// R6's allowance: proxy 1 (A) fills k1 whole, and no cycle publishes it. Until A's cycle, B
+/// (and A itself at `get_ttl` 0) may fetch the body again; from A's first cycle on, no read on
+/// either proxy fetches a body: a hit, or at `get_ttl` 0 a `304`. Each proxy is read after each
+/// event, with `cycles` run in order. Vacuity traps: the bodies S3 sent are counted per read,
+/// not a counter of the proxy's; the fixture shows A's own fill took one body and no cycle ran
+/// before the first reads.
+async fn ap_allowance_r6(ttl0: bool, cycles: &[u8]) -> (usize, Vec<ApRead>, Vec<ApRead>) {
+    let mut run = ap_run(ttl0, vec![15738, 16671, 11092, 90435], &[]).await;
+    let (_, filled) = fx2_get(&mut run, 1, 1, None).await;
+    let mut before = Vec::new();
+    ap_read_both(&mut run, 1, "before any cycle", &mut before).await;
+    let mut after = Vec::new();
+    let mut a_cycled = false;
+    for &i in cycles {
+        ap_cycle(&mut run, i).await;
+        a_cycled |= i == 1;
+        let event = if i == 1 {
+            "after A's cycle"
+        } else {
+            "after B's cycle"
+        };
+        if a_cycled {
+            ap_read_both(&mut run, 1, event, &mut after).await;
+        } else {
+            ap_read_both(&mut run, 1, event, &mut before).await;
+        }
+    }
+    run.shutdown().await;
+    (filled, before, after)
+}
+fn ap_assert_allowance_r6(label: &str, (filled, before, after): (usize, Vec<ApRead>, Vec<ApRead>)) {
+    eprintln!(
+        "AP-WINDOW R6 {label}: fill bodies {filled}; before A's cycle {before:?}; after {after:?}"
+    );
+    assert_eq!(
+        filled, 1,
+        "fixture ({label}): A's fill fetched the body once"
+    );
+    let late: Vec<_> = after.iter().filter(|r| r.bodies > 0).collect();
+    assert!(
+        late.is_empty() && !after.is_empty() && before.iter().chain(&after).all(|r| r.version == 0),
+        "R6's allowance ({label}): once A's next consolidation cycle has finished, at most one consolidation_interval plus that cycle's run time after the commit, \
+         no read fetches a body. Fetched \
+         after A's cycle: {late:?}; reads before A's cycle {before:?}, after it {after:?}"
+    );
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ap_r6_refetch_allowance_ends_at_the_filling_proxys_first_cycle() {
+    ap_assert_allowance_r6("get_ttl 1 h", ap_allowance_r6(false, &[0, 1, 0, 1]).await);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ap_r6_refetch_allowance_ends_at_the_filling_proxys_first_cycle_at_ttl_zero() {
+    ap_assert_allowance_r6("get_ttl 0", ap_allowance_r6(true, &[0, 1, 0, 1]).await);
+}
+
+/// R6's allowance for a repeat that arrives while the fill's commit runs: proxy 1 (A) fills k1
+/// whole, and once S3 has sent that body (A's client is answered and A's commit runs), k1 is
+/// read again on A and on B, concurrently with the commit. Those repeats may fetch the body
+/// again. Then each proxy is read after each event, with `cycles` run in order; from A's first
+/// cycle on, no read fetches a body. The model runs one request at a time, so the repeats go
+/// to the workers' ports directly, beside the harness's own request. With a planted delay in
+/// the commit (`DiskCacheManager::commit_incremental_range_shared`), the repeats arrive while
+/// it is held, which the red-side job shows (`overlapped`, printed on the `AP-WINDOW` line).
+/// Vacuity traps: the bodies S3 sent are counted per read, B's repeat first so each read's
+/// count is its own; the fixture shows A's fill fetched a body and each repeat was answered.
+async fn ap_allowance_r6_repeat(
+    ttl0: bool,
+    cycles: &[u8],
+) -> (usize, Vec<ApRead>, bool, Vec<ApRead>, Vec<ApRead>) {
+    let mut run = ap_run(ttl0, vec![15738, 16671, 11092, 90435], &[]).await;
+    let ports = [
+        run.workers[0].as_ref().unwrap().port,
+        run.workers[1].as_ref().unwrap().port,
+    ];
+    let host = run.origin_host.clone();
+    let state = Arc::clone(&run.origin.state);
+    let settled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let repeats = tokio::spawn({
+        let settled = Arc::clone(&settled);
+        async move {
+            let bodies = |s: &Arc<Mutex<OriginState>>| {
+                s.lock().unwrap().bodies.get(&1).copied().unwrap_or(0)
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while bodies(&state) == 0 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            // S3 has sent A's body: A's client is answered and A's commit is under way.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut out = Vec::new();
+            let mut all_before_settle = true;
+            for proxy in [0usize, 1] {
+                let before = bodies(&state);
+                let answered = send(ports[proxy], &host, "GET", &key_path(1), &[], Bytes::new())
+                    .await
+                    .is_ok_and(|a| a.status.is_success());
+                all_before_settle &= !settled.load(std::sync::atomic::Ordering::SeqCst);
+                out.push(ApRead {
+                    event: if answered {
+                        "repeat during A's commit"
+                    } else {
+                        "repeat during A's commit, not answered"
+                    },
+                    proxy,
+                    version: 0,
+                    bodies: bodies(&state) - before,
+                });
+            }
+            (out, all_before_settle)
+        }
+    });
+    let (_, filled) = fx2_get(&mut run, 1, 1, None).await;
+    settled.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (during, overlapped) = repeats.await.unwrap();
+    for i in [0usize, 1] {
+        if let Err(f) = run.settle(i).await {
+            run.shutdown().await;
+            panic!("[{}] settle {i}: {}", f.invariant, f.detail);
+        }
+    }
+    let mut before = Vec::new();
+    ap_read_both(&mut run, 1, "before any cycle", &mut before).await;
+    let mut after = Vec::new();
+    let mut a_cycled = false;
+    for &i in cycles {
+        ap_cycle(&mut run, i).await;
+        a_cycled |= i == 1;
+        let event = if i == 1 {
+            "after A's cycle"
+        } else {
+            "after B's cycle"
+        };
+        if a_cycled {
+            ap_read_both(&mut run, 1, event, &mut after).await;
+        } else {
+            ap_read_both(&mut run, 1, event, &mut before).await;
+        }
+    }
+    run.shutdown().await;
+    (filled, during, overlapped, before, after)
+}
+fn ap_assert_allowance_r6_repeat(
+    label: &str,
+    (filled, during, overlapped, before, after): (
+        usize,
+        Vec<ApRead>,
+        bool,
+        Vec<ApRead>,
+        Vec<ApRead>,
+    ),
+) {
+    eprintln!(
+        "AP-WINDOW R6-repeat {label}: fill bodies {filled}; repeats during A's commit \
+         {during:?} (sent before A's request settled: {overlapped}); before A's cycle \
+         {before:?}; after {after:?}"
+    );
+    // Whether the repeats overlapped the commit is printed, not asserted: without a planted
+    // delay the commit can finish before they arrive.
+    assert!(
+        filled >= 1
+            && during.len() == 2
+            && during.iter().all(|r| r.event == "repeat during A's commit"),
+        "fixture ({label}): A's fill fetched a body and both repeats were answered: fill bodies \
+         {filled}, repeats {during:?}, overlapped {overlapped}"
+    );
+    let late: Vec<_> = after.iter().filter(|r| r.bodies > 0).collect();
+    assert!(
+        late.is_empty() && !after.is_empty() && before.iter().chain(&after).all(|r| r.version == 0),
+        "R6's allowance ({label}): once A's next consolidation cycle after the commit has \
+         finished, at most one consolidation_interval plus that cycle's run time after the commit, no read fetches a \
+         body. Fetched after A's cycle: {late:?}; repeats during the commit {during:?}; reads \
+         before A's cycle {before:?}, after it {after:?}"
+    );
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ap_r6_repeat_during_the_fills_commit_ends_at_the_filling_proxys_first_cycle() {
+    ap_assert_allowance_r6_repeat(
+        "get_ttl 1 h",
+        ap_allowance_r6_repeat(false, &[0, 1, 0, 1]).await,
+    );
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ap_r6_repeat_during_the_fills_commit_ends_at_the_filling_proxys_first_cycle_at_ttl_zero() {
+    ap_assert_allowance_r6_repeat(
+        "get_ttl 0",
+        ap_allowance_r6_repeat(true, &[0, 1, 0, 1]).await,
+    );
+}

@@ -475,6 +475,27 @@ async fn after_a_500_put_a_head_with_range_goes_to_s3() {
 async fn a_complete_multipart_upload_answered_500_keeps_its_staged_parts() {
     let rig = Rig::new(RigOptions::default()).await;
     let path = "/bucket/complete-500-staged";
+    // A write waits at most `PUT_ROUTER_READ_BOUND` (250 ms) for its bucket's origin-marker
+    // claim and for the first PUT capacity snapshot, and past either it is forwarded uncached,
+    // which this fixture's staging precondition would read as a failure. Settle the claim and
+    // take the first snapshot here, as `HttpProxy` startup takes the snapshot before it serves.
+    let warm_up_bound = std::time::Duration::from_secs(30);
+    assert_ne!(
+        rig.cache_manager
+            .origin_verdict_within(&path[1..], &rig.mock_host, warm_up_bound)
+            .await,
+        s3_proxy::origin_identity::OriginVerdict::Unresolved,
+        "fixture: the bucket's origin-marker claim settles within {warm_up_bound:?}"
+    );
+    rig.cache_manager.start_put_usage_refresher().await;
+    let warm_up_deadline = std::time::Instant::now() + warm_up_bound;
+    while rig.cache_manager.put_capacity_usage().await.is_none() {
+        assert!(
+            std::time::Instant::now() < warm_up_deadline,
+            "fixture: no PUT capacity snapshot within {warm_up_bound:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     let data = rig.seed_object(path, LEN).await;
     let old_etag = rig.entry(path).await.expect("seeded").object_metadata.etag;
     let auth = vec![("authorization", AUTH.to_string())];

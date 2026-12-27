@@ -101,7 +101,7 @@ t68_presign() {
 t68_wait_meta() {
     local m="" n
     for n in $(seq 1 $(( $2 / 5 ))); do
-        m=$(find_cache_meta "$1" | head -1)
+        m=$(dv_meta_seen "$1")
         [[ -n "$m" ]] && break
         sleep 5
     done

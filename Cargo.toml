@@ -1,6 +1,6 @@
 [package]
 name = "s3-proxy"
-version = "3.1.0"
+version = "3.1.1"
 edition = "2021"
 # MSRV. `time` and `hickory-{resolver,proto,net}` declare rust-version = "1.88", so the floor
 # cannot go below 1.88 whatever this crate does. 1.89 is retained rather than lowered to 1.88:
@@ -294,6 +294,10 @@ path = "tests/consolidation_journal_read_memory_test.rs"
 name = "consolidation_journal_offset_index_cost_test"
 path = "tests/consolidation_journal_offset_index_cost_test.rs"
 
+# write_result_ordering_test: timing (nextest `timing` group): its fixtures wait a fixed 5 s for an uploaded part to stage and then assert what a later read serves, so a neighbour's load that delays the staging fails a precondition
+[[test]]
+name = "write_result_ordering_test"
+path = "tests/write_result_ordering_test.rs"
 # write_invalidation_journal_cost_test: its doc comment's manual measurement command (`cargo test --test write_invalidation_journal_cost_test -- --ignored`) names this target; the process-wide /proc/self/io rchar counter it reads needs no binary of its own under nextest
 [[test]]
 name = "write_invalidation_journal_cost_test"
@@ -363,11 +367,6 @@ path = "tests/write_through_headers_and_multipart_test.rs"
 [[test]]
 name = "multipart_http_proxy_test"
 path = "tests/multipart_http_proxy_test.rs"
-# two_proxies_one_volume_slot_lock_test: timing (nextest `timing` group): its queued acquisition's
-# refusal rests on a bounded wait
-[[test]]
-name = "two_proxies_one_volume_slot_lock_test"
-path = "tests/two_proxies_one_volume_slot_lock_test.rs"
 # metadata_lock_retry_schedule_test: timing (nextest `timing` group): it sets the process-wide
 # slot-lock wait budget, reads process-wide lock counters, and its verdicts rest on wall time
 [[test]]
@@ -403,6 +402,46 @@ path = "tests/buffered_fill_content_range_test.rs"
 [[test]]
 name = "get_heal_counter_test"
 path = "tests/get_heal_counter_test.rs"
+# part_layout_trust_unverified_test: process-global state: it sets `cache.trust_unverified_ranges` for the process (`disk_cache::set_trust_unverified_ranges`), and every `HttpProxy::new` sets it again from its config, so beside other files' tests in group_readpath under plain `cargo test` the override flipped between their requests (part_number_resident_extent_test recorded a part layout with it on and refused it with it off)
+[[test]]
+name = "part_layout_trust_unverified_test"
+path = "tests/part_layout_trust_unverified_test.rs"
+# trust_unverified_ranges_test: process-global state: it sets `cache.trust_unverified_ranges` for the process (`disk_cache::set_trust_unverified_ranges`), and every `HttpProxy::new` sets it again from its config, so beside other files' tests in group_readpath under plain `cargo test` the override flipped between their requests (part_number_resident_extent_test recorded a part layout with it on and refused it with it off)
+[[test]]
+name = "trust_unverified_ranges_test"
+path = "tests/trust_unverified_ranges_test.rs"
+# unservable_mark_trust_test: process-global state: it sets `cache.trust_unverified_ranges` for the process (`disk_cache::set_trust_unverified_ranges`), and every `HttpProxy::new` sets it again from its config, so beside other files' tests in group_readpath under plain `cargo test` the override flipped between their requests (part_number_resident_extent_test recorded a part layout with it on and refused it with it off)
+[[test]]
+name = "unservable_mark_trust_test"
+path = "tests/unservable_mark_trust_test.rs"
+# cross_key_shared_path_test: process-global state: it sets `cache.trust_unverified_ranges` for the process (`disk_cache::set_trust_unverified_ranges`) in its unverified-listing test, and every `HttpProxy::new` sets it again from its config, so beside other files' tests in group_readpath under plain `cargo test` the override flips between their requests
+[[test]]
+name = "cross_key_shared_path_test"
+path = "tests/cross_key_shared_path_test.rs"
+# hedged_fetch_wiring_test: process-global state: it reads the process-global hedging metrics singleton (`hedged_fetch::get_global_metrics`), which `init_global_hedging` turns on for the whole process, and asserts counts that another file's requests can move
+[[test]]
+name = "hedged_fetch_wiring_test"
+path = "tests/hedged_fetch_wiring_test.rs"
+# permit_lifetime_integration_test: process-global state: it reads the process-global monotonic `http_proxy::permits_held_peak()` high-water mark, which another file's requests can raise past what its own load reaches
+[[test]]
+name = "permit_lifetime_integration_test"
+path = "tests/permit_lifetime_integration_test.rs"
+# metadata_lock_metrics_test: process-global state: it asserts deltas of exactly 1 on the process-global `metadata_lock_*` counters, which another file's slot-lock acquisitions move
+[[test]]
+name = "metadata_lock_metrics_test"
+path = "tests/metadata_lock_metrics_test.rs"
+# abandoned_stamp_peer_test: process-global state: it sets the process-wide write-stamp retry bounds (`cache::set_write_stamp_retry_bounds_for_tests`), which every other file's stamps in the process then use
+[[test]]
+name = "abandoned_stamp_peer_test"
+path = "tests/abandoned_stamp_peer_test.rs"
+# invalidate_meta_slot_lock_test: process-global state: it sets the process-global slot acquire wait budget (`set_slot_acquire_wait_budget`), which every other file's slot acquisitions in the process then use
+[[test]]
+name = "invalidate_meta_slot_lock_test"
+path = "tests/invalidate_meta_slot_lock_test.rs"
+# origin_marker_test: process-global state: it asserts the process-global origin marker bypass counters by equality, which another file's requests can move
+[[test]]
+name = "origin_marker_test"
+path = "tests/origin_marker_test.rs"
 # inflight_ceiling_coverage_test: timing (nextest `timing` group): it samples the in-flight ledger over about 1.5 s while a client stalls mid-body, and waits, bounded, for fills to be listed and reservations to end
 [[test]]
 name = "inflight_ceiling_coverage_test"
@@ -421,10 +460,6 @@ name = "metadata_cache_unpolled_holder_test"
 path = "tests/metadata_cache_unpolled_holder_test.rs"
 
 # wrong_bytes_serve_path_test: timing (nextest `timing` group): three negative assertions whose verdict is "no .meta appeared within a bounded wait", which the group's wider intra-binary parallelism can push a store past, turning a live defect green
-# write_cache_graduation_precheck_test: timing (nextest `timing` group): its first test waits out metadata_cache.refresh_interval before it asserts a graduation, and its .meta-open counts rest on a 200 ms settle after the GET
-[[test]]
-name = "write_cache_graduation_precheck_test"
-path = "tests/write_cache_graduation_precheck_test.rs"
 [[test]]
 name = "wrong_bytes_serve_path_test"
 path = "tests/wrong_bytes_serve_path_test.rs"

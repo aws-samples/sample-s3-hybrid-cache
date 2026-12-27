@@ -498,6 +498,128 @@ async fn second_small_read_into_cached_page_is_a_cache_hit() {
     );
 }
 
+/// A second small read into a committed Page whose fold lands inside the Page lookup, between its
+/// `.meta` read and its journal read (`fold_straddle_seam::Site::PageOverlapJournal`). The fold
+/// renames the `.meta` in, listing the Page, and the cycle's clean-up then removes the Page's
+/// journal line, so the lookup's first pass finds the Page in neither. The read must still be a
+/// hit, with no second S3 request (R6).
+///
+/// Vacuity traps. An adjacent value: the predicate is the stub's request count and the bytes the
+/// client receives. A fixture that never reaches the guard: the hook records that it ran with no
+/// `.meta` on the volume and the Page journal-pending, and that after its cycle the `.meta`
+/// exists and no journal line lists the Page; each is asserted.
+#[tokio::test]
+async fn second_small_read_across_the_pages_fold_is_a_cache_hit() {
+    use crate::fill_visibility_tracker::fold_straddle_seam::{self, Site};
+    let config = test_config();
+    let (_temp_dir, cache_manager, disk_cache_manager) = make_cache_infra(&config).await;
+    let range_handler = Arc::new(crate::range_handler::RangeHandler::new(
+        Arc::clone(&cache_manager),
+        Arc::clone(&disk_cache_manager),
+    ));
+    let cache_key = "bucket/widen-across-fold.bin".to_string();
+    let full_body = object_body();
+    let stub = StubS3Client::new().with_default(
+        StubResponse::with_status(StatusCode::PARTIAL_CONTENT)
+            .with_body(Bytes::from(full_body[..PAGE_SIZE as usize].to_vec()))
+            .with_header(
+                "content-range",
+                format!("bytes 0-{}/{}", PAGE_SIZE - 1, OBJECT_SIZE),
+            )
+            .with_header("etag", "\"widen-across-fold\""),
+    );
+    let resolved = widened_settings();
+    let first = widened_get(
+        &cache_manager,
+        &range_handler,
+        &stub,
+        &config,
+        &resolved,
+        &cache_key,
+        "bytes=5-14",
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        stub.captured().len(),
+        1,
+        "fixture: the cold read fetches the Page once"
+    );
+    let meta = cache_manager.get_new_metadata_file_path(&cache_key);
+    assert!(!meta.exists(), "fixture: no .meta before the fold");
+
+    let consolidator = cache_manager
+        .get_journal_consolidator()
+        .await
+        .expect("shared-storage consolidator present");
+    // (meta_before, pending_before, cycle_ok, meta_after, pending_after)
+    let planted = Arc::new(std::sync::Mutex::new(
+        None::<(bool, usize, bool, bool, usize)>,
+    ));
+    let (record, meta_path, dcm, key) = (
+        Arc::clone(&planted),
+        meta.clone(),
+        Arc::clone(&disk_cache_manager),
+        cache_key.clone(),
+    );
+    fold_straddle_seam::arm(
+        Site::PageOverlapJournal,
+        &cache_key,
+        Box::new(move || {
+            Box::pin(async move {
+                let pending = || async {
+                    dcm.read()
+                        .await
+                        .find_pending_journal_ranges(&key, 0, PAGE_SIZE - 1)
+                        .await
+                        .map_or(usize::MAX, |r| r.len())
+                };
+                let meta_before = meta_path.exists();
+                let pending_before = pending().await;
+                let cycle = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    consolidator.run_consolidation_cycle(),
+                )
+                .await;
+                *record.lock().unwrap() = Some((
+                    meta_before,
+                    pending_before,
+                    matches!(cycle, Ok(Ok(_))),
+                    meta_path.exists(),
+                    pending().await,
+                ));
+            })
+        }),
+    );
+
+    let second = widened_get(
+        &cache_manager,
+        &range_handler,
+        &stub,
+        &config,
+        &resolved,
+        &cache_key,
+        "bytes=100-109",
+    )
+    .await;
+    let planted = *planted.lock().unwrap();
+    assert_eq!(second.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(&body_bytes(second).await[..], &full_body[100..=109]);
+    assert_eq!(
+        planted,
+        Some((false, 1, true, true, 0)),
+        "fixture: the fold must land inside the lookup, the Page journal-pending before it and \
+         listed only by the .meta after it (meta_before, pending_before, cycle_ok, meta_after, \
+         pending_after)"
+    );
+    assert_eq!(
+        stub.captured().len(),
+        1,
+        "a read into a committed Page whose fold landed inside its lookup must be a hit, not a \
+         second S3 fetch"
+    );
+}
+
 /// A boundary-straddling small read must fetch both overlapping Pages
 /// (Requirement 3.5) and slice the client's exact requested bytes, which span
 /// the two Pages. R3.5's "concurrently" clause is superseded — the Pages are

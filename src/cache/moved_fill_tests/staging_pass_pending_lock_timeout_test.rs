@@ -104,17 +104,13 @@ pub(super) fn body(len: usize, seed: u64) -> Vec<u8> {
 }
 
 pub(super) async fn put(m: &CacheManager, cache_key: &str, data: &[u8]) {
-    m.invalidate_cache_unified_for_operation(cache_key, "PUT")
-        .await
-        .unwrap();
-    m.store_put_as_write_cached_range_with_ttl(
+    m.put_after_invalidate_for_test(
         cache_key,
         data,
         "\"lock-timeout-etag\"".to_string(),
         "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
         Some("application/octet-stream".to_string()),
         HashMap::new(),
-        Duration::from_secs(3600),
     )
     .await
     .expect("write-cache store succeeds");

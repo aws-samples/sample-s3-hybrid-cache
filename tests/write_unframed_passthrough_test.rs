@@ -28,6 +28,7 @@ use s3_proxy::config::{Config, UpstreamOverrideConfig, UpstreamScheme};
 use s3_proxy::http_proxy::HttpProxy;
 use s3_proxy::inflight_ledger::InflightLedger;
 use s3_proxy::inflight_tracker::InFlightTracker;
+use s3_proxy::origin_identity::OriginVerdict;
 use s3_proxy::range_handler::RangeHandler;
 use s3_proxy::s3_client::S3Client;
 use s3_proxy::signed_put_handler::mpu_upload_dir;
@@ -227,6 +228,26 @@ async fn proxy() -> Proxy {
         .initialize()
         .await
         .expect("disk init");
+    // A write waits at most `PUT_ROUTER_READ_BOUND` (250 ms) for its bucket's origin-marker
+    // claim and for the first PUT capacity snapshot, and past either it is forwarded uncached,
+    // which these tests would read as a failure. Claim the marker and take the first snapshot
+    // here, within TEST_BOUND, as `HttpProxy` startup takes the snapshot before it serves.
+    assert_eq!(
+        cache_manager
+            .origin_verdict_within(&KEY[1..], &origin_host, TEST_BOUND)
+            .await,
+        OriginVerdict::Matches,
+        "fixture: the bucket's origin marker names this origin"
+    );
+    cache_manager.start_put_usage_refresher().await;
+    let deadline = Instant::now() + TEST_BOUND;
+    while cache_manager.put_capacity_usage().await.is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "fixture: no PUT capacity snapshot within {TEST_BOUND:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let range_handler = Arc::new(RangeHandler::new(
         Arc::clone(&cache_manager),
         Arc::clone(&disk_cache_manager),

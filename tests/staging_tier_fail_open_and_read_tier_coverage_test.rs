@@ -471,7 +471,7 @@ mod read_tier_covers_staged_entries {
     ///
     /// # Why the re-expression is an addition and not a replacement
     ///
-    /// U5 classified `an_unstaged_entry_debits_the_total_only` RE-EXPRESS on the reading that
+    /// An earlier review classified `an_unstaged_entry_debits_the_total_only` RE-EXPRESS on the reading that
     /// the incremental write-cache debit was being deleted outright. It is not: design
     /// § 16.6.6's Phase L requires a C-capable binary to maintain the incumbent counter
     /// **exactly as today** for the whole upgrade window, because a mixed fleet must have one

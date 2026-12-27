@@ -613,6 +613,10 @@ pub enum JournalOperation {
 struct GroupWaiter {
     line: String,
     done: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
+    /// The fill's hold on its [`UnpublishedFills`] entry, kept with the line, so it drops only
+    /// once a batch's write of the line has ended or the close failed it unwritten, even when
+    /// the waiting call was dropped first.
+    hold: Option<FillNoteHold>,
 }
 /// The fill lines waiting for the next grouped append, and whether shutdown has closed it.
 #[derive(Default)]
@@ -620,16 +624,434 @@ struct GroupQueue {
     waiting: std::collections::VecDeque<GroupWaiter>,
     closed: bool,
 }
+/// Keys [`UnpublishedFills`] holds at most. At the cap a read fill of a key the record does not
+/// hold declines (its header-time step or its journal append refuses it), so no held entry is
+/// dropped to make room.
+pub(crate) const UNPUBLISHED_FILLS_MAX_KEYS: usize = 262_144;
+
+/// In process memory, the version (ETag) each of this instance's read fills names, by key, from
+/// the fill's header-time origin answer step (`CacheManager::act_on_origin_answer`) or its
+/// journal `Add`. An origin answer to a request that found no published document reads it, so
+/// an answer naming another version retires this instance's fills of the older one: one still
+/// running, one whose `Add` is not yet folded, and one published after the request's lookup
+/// began. A key with no fill here gains no cache-volume work.
+///
+/// An entry lives while some request can still count it ([`FillEntry::counts_for`]):
+/// 1. **Held** while a fill of the key on this instance can still append its `Add`. The fill's
+///    step and its journal append each take a [`FillNoteHold`]. The step's hold is kept in the
+///    fill's witness (`FillWitness`), which the fill carries to its publish and append; the
+///    append's hold is kept across the append.
+/// 2. **Resolved** by the sweep at the end of each consolidation cycle on this instance
+///    ([`JournalManager::sweep_unpublished_fills`]), once no hold remains and no line for the
+///    key is left in this instance's journal files. A line leaves them only after a fold, on
+///    whichever proxy, read it, so the entry is marked published at the sweep, no earlier than
+///    the fold. A fill that ended without appending has no line, and nothing of it is pending.
+///    A fold on this instance resolves the entry when it publishes it, if it read the line of
+///    every note ([`UnpublishedFills::note_folded`]).
+/// 3. **Pruned** by the same sweep once it was published before every lookup of the key that a
+///    request still in flight recorded (`crate::cache::live_request_lookups`), so it counts for
+///    none of them, and before the sweep read them, so a later lookup does not count it either.
+/// 4. **Forgotten** when a removal on this instance stamps the key's write-order marker: the
+///    fold supersedes every earlier `Add` of the key.
+///
+/// Keys and ETags are held as 64-bit hashes. A key collision only makes an answer stamp a key
+/// it did not need to.
+#[derive(Default)]
+pub(crate) struct UnpublishedFills {
+    state: Arc<std::sync::Mutex<UnpublishedFillsState>>,
+}
+
+#[derive(Default)]
+struct UnpublishedFillsState {
+    /// Key hash to the fills recorded for it.
+    keys: std::collections::HashMap<u64, FillEntry>,
+    next_seq: u64,
+}
+
+#[derive(Clone, Copy)]
+struct FillEntry {
+    versions: FillVersions,
+    /// The sequence of the latest note.
+    seq: u64,
+    /// The sequence of the note that created the entry, which its [`FillNoteHold`]s name.
+    born: u64,
+    /// Live [`FillNoteHold`]s: fills of the key on this instance that can still append.
+    holds: u32,
+    /// When a sweep found the entry resolved: no hold left and no journal line of the key.
+    published_at: Option<std::time::Instant>,
+}
+
+impl FillEntry {
+    /// Whether the entry counts for a request whose lookup of the key began at `lookup_at`.
+    /// With no recorded lookup (`None`, outside a GET or HEAD), only an unresolved entry
+    /// counts: such a request cannot tell a version this proxy published from one a peer has
+    /// since replaced.
+    fn counts_for(&self, lookup_at: Option<std::time::Instant>) -> bool {
+        match (self.published_at, lookup_at) {
+            (None, _) => true,
+            (Some(published), Some(looked_up)) => published >= looked_up,
+            (Some(_), None) => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FillVersions {
+    /// Every recorded fill of the key names this ETag hash.
+    One(u64),
+    /// They name more than one version.
+    Mixed,
+}
+
+/// The 64-bit hash [`UnpublishedFills`] holds a key as, and the request-lookup registry
+/// (`crate::cache::live_request_lookups`) names it by.
+pub(crate) fn unpublished_hash(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+fn unpublished_etag_hash(etag: &str) -> u64 {
+    unpublished_hash(crate::http_proxy::strip_etag_quotes(etag.trim()))
+}
+
+fn etag_is_empty(etag: &str) -> bool {
+    crate::http_proxy::strip_etag_quotes(etag.trim()).is_empty()
+}
+
+/// A fill of a key on this instance that can still append its journal `Add`
+/// ([`UnpublishedFills`]). While one lives, the key's entry is not resolved.
+pub(crate) struct FillNoteHold {
+    state: std::sync::Weak<std::sync::Mutex<UnpublishedFillsState>>,
+    key: u64,
+    born: u64,
+}
+
+impl std::fmt::Debug for FillNoteHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FillNoteHold").finish_non_exhaustive()
+    }
+}
+
+impl Drop for FillNoteHold {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.upgrade() {
+            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = st.keys.get_mut(&self.key) {
+                // An entry forgotten and noted again since is another entry.
+                if entry.born == self.born {
+                    entry.holds = entry.holds.saturating_sub(1);
+                }
+            }
+        }
+    }
+}
+
+impl FillNoteHold {
+    /// This hold's fill's journal write has ended. The entry's latest note moves past it, so a
+    /// sweep whose read of the journal files began before the write ended does not resolve the
+    /// key ([`UnpublishedFills::resolve`] takes only notes before its sequence). The hold then
+    /// drops.
+    pub(crate) fn appended(self) {
+        if let Some(state) = self.state.upgrade() {
+            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+            let seq = st.next_seq;
+            st.next_seq += 1;
+            if let Some(entry) = st.keys.get_mut(&self.key) {
+                if entry.born == self.born {
+                    entry.seq = seq;
+                }
+            }
+        }
+    }
+}
+
+/// The record holds [`UNPUBLISHED_FILLS_MAX_KEYS`] keys and not this one: the fill declines.
+#[derive(Debug)]
+pub(crate) struct RecordFull;
+
+/// What [`UnpublishedFills::check_and_note`] found.
+pub(crate) enum FillCheck {
+    /// A fill of another version counts for this lookup.
+    OtherVersion,
+    /// None does, and nothing was recorded.
+    Clear,
+    /// None does, and the answer's fill is recorded, held while this lives.
+    Noted(FillNoteHold),
+    /// None does, but the record is full and does not hold the key: the fill must decline.
+    Full,
+}
+
+impl UnpublishedFills {
+    fn state(&self) -> std::sync::MutexGuard<'_, UnpublishedFillsState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Record that a read fill of `cache_key` on this instance appended its journal `Add`
+    /// naming `etag`. The append's [`Self::hold`] reserved the key, so this never grows the
+    /// record past its cap in production.
+    pub(crate) fn note(&self, cache_key: &str, etag: &str) {
+        Self::note_locked(&mut self.state(), unpublished_hash(cache_key), etag);
+    }
+
+    /// Record a fill of `key` naming `etag`; `false` for an empty ETag, which is not recorded.
+    fn note_locked(st: &mut UnpublishedFillsState, key: u64, etag: &str) -> bool {
+        if etag_is_empty(etag) {
+            return false;
+        }
+        let version = unpublished_etag_hash(etag);
+        let seq = st.next_seq;
+        st.next_seq += 1;
+        match st.keys.get_mut(&key) {
+            Some(entry) => {
+                if entry.versions != FillVersions::One(version) {
+                    entry.versions = FillVersions::Mixed;
+                }
+                entry.seq = seq;
+                entry.published_at = None;
+            }
+            None => {
+                st.keys.insert(
+                    key,
+                    FillEntry {
+                        versions: FillVersions::One(version),
+                        seq,
+                        born: seq,
+                        holds: 0,
+                        published_at: None,
+                    },
+                );
+            }
+        }
+        true
+    }
+
+    /// Hold `cache_key`'s entry for a fill about to append its `Add` naming `etag`. `Ok(None)`
+    /// for an empty ETag; `Err` when the record is full and does not hold the key, and the
+    /// fill must not append.
+    pub(crate) fn hold(
+        &self,
+        cache_key: &str,
+        etag: &str,
+    ) -> std::result::Result<Option<FillNoteHold>, RecordFull> {
+        let mut st = self.state();
+        self.hold_locked(&mut st, unpublished_hash(cache_key), etag)
+    }
+
+    fn hold_locked(
+        &self,
+        st: &mut UnpublishedFillsState,
+        key: u64,
+        etag: &str,
+    ) -> std::result::Result<Option<FillNoteHold>, RecordFull> {
+        if etag_is_empty(etag) {
+            return Ok(None);
+        }
+        if !st.keys.contains_key(&key) && st.keys.len() >= UNPUBLISHED_FILLS_MAX_KEYS {
+            return Err(RecordFull);
+        }
+        Self::note_locked(st, key, etag);
+        let Some(entry) = st.keys.get_mut(&key) else {
+            return Ok(None);
+        };
+        entry.holds = entry.holds.saturating_add(1);
+        Ok(Some(FillNoteHold {
+            state: Arc::downgrade(&self.state),
+            key,
+            born: entry.born,
+        }))
+    }
+
+    /// Whether this instance holds a fill of `cache_key` naming a version other than `etag`
+    /// that counts for a request whose lookup began at `lookup_at`. With `note` and no such
+    /// fill, the answer's own fill is recorded and held under the same lock, so of two answers
+    /// naming different versions the later one finds the earlier. An entry that no longer
+    /// counts for this lookup is replaced: it was resolved before the lookup, which found the
+    /// key empty, and nothing of it is pending.
+    pub(crate) fn check_and_note(
+        &self,
+        cache_key: &str,
+        etag: &str,
+        lookup_at: Option<std::time::Instant>,
+        note: bool,
+    ) -> FillCheck {
+        let key = unpublished_hash(cache_key);
+        let version = unpublished_etag_hash(etag);
+        let mut st = self.state();
+        let entry = st.keys.get(&key).copied();
+        let other = match entry {
+            Some(e) if e.counts_for(lookup_at) => match e.versions {
+                FillVersions::One(v) => v != version,
+                FillVersions::Mixed => true,
+            },
+            _ => false,
+        };
+        if other {
+            return FillCheck::OtherVersion;
+        }
+        if !note {
+            return FillCheck::Clear;
+        }
+        if entry.is_some_and(|e| !e.counts_for(lookup_at)) {
+            st.keys.remove(&key);
+        }
+        match self.hold_locked(&mut st, key, etag) {
+            Ok(Some(hold)) => FillCheck::Noted(hold),
+            Ok(None) => FillCheck::Clear,
+            Err(RecordFull) => FillCheck::Full,
+        }
+    }
+
+    /// Whether this instance holds any fill of `cache_key` that counts for a request whose
+    /// lookup began at `lookup_at`.
+    pub(crate) fn any_pending(
+        &self,
+        cache_key: &str,
+        lookup_at: Option<std::time::Instant>,
+    ) -> bool {
+        self.state()
+            .keys
+            .get(&unpublished_hash(cache_key))
+            .is_some_and(|e| e.counts_for(lookup_at))
+    }
+
+    /// Whether this instance holds a fill of `cache_key` that may name `etag` (one naming only
+    /// it, or fills of several versions) and counts for a request whose lookup began at
+    /// `lookup_at`.
+    pub(crate) fn pending_of_version(
+        &self,
+        cache_key: &str,
+        etag: &str,
+        lookup_at: Option<std::time::Instant>,
+    ) -> bool {
+        let version = unpublished_etag_hash(etag);
+        self.state()
+            .keys
+            .get(&unpublished_hash(cache_key))
+            .is_some_and(|e| {
+                e.counts_for(lookup_at)
+                    && match e.versions {
+                        FillVersions::One(v) => v == version,
+                        FillVersions::Mixed => true,
+                    }
+            })
+    }
+
+    /// Whether this instance holds any entry for `cache_key`, counted or not.
+    #[cfg(test)]
+    pub(crate) fn holds_key(&self, cache_key: &str) -> bool {
+        self.state().keys.contains_key(&unpublished_hash(cache_key))
+    }
+
+    /// A removal on this instance stamped `cache_key`'s marker, so every earlier `Add` of it is
+    /// superseded at the fold.
+    pub(crate) fn forget(&self, cache_key: &str) {
+        self.state().keys.remove(&unpublished_hash(cache_key));
+    }
+
+    /// The sequence the next note takes. A fold takes it before it reads a key's journal
+    /// lines ([`Self::note_folded`]).
+    pub(crate) fn next_seq(&self) -> u64 {
+        self.state().next_seq
+    }
+
+    /// A fold on this instance, which took `fold_seq` ([`Self::next_seq`]) before it read the
+    /// key's journal lines, published `cache_key` as `etag`. When that is the entry's one
+    /// version, no fill holds it, and its latest note came before `fold_seq`, so the line of
+    /// that note was among those the fold read, the entry is resolved now, as the sweep would
+    /// resolve it once the cycle's cleanup removed the line.
+    pub(crate) fn note_folded(&self, cache_key: &str, etag: &str, fold_seq: u64) {
+        let version = unpublished_etag_hash(etag);
+        let mut st = self.state();
+        if let Some(entry) = st.keys.get_mut(&unpublished_hash(cache_key)) {
+            if entry.versions == FillVersions::One(version)
+                && entry.holds == 0
+                && entry.seq < fold_seq
+                && entry.published_at.is_none()
+            {
+                entry.published_at = Some(std::time::Instant::now());
+            }
+        }
+    }
+
+    /// The sequence the next note takes, when some entry waits to be resolved (no hold, not
+    /// published); `None` when none does.
+    pub(crate) fn unresolved_before(&self) -> Option<u64> {
+        let st = self.state();
+        st.keys
+            .values()
+            .any(|e| e.holds == 0 && e.published_at.is_none())
+            .then_some(st.next_seq)
+    }
+
+    /// Mark published, now, each entry with no hold whose latest note came before
+    /// `before_seq` and whose key has no line in `present`, this instance's journal files as
+    /// read after `before_seq` was taken. A note is made after its append completed, so a line
+    /// of a note before `before_seq` was in the files before the read began; when the read
+    /// found none, a fold has read it (or it was never written), and no fill is left that can
+    /// append one. Returns how many were marked.
+    pub(crate) fn resolve(
+        &self,
+        before_seq: u64,
+        present: &std::collections::HashSet<u64>,
+    ) -> usize {
+        let mut st = self.state();
+        let now = std::time::Instant::now();
+        let mut marked = 0;
+        for (key, entry) in st.keys.iter_mut() {
+            if entry.holds == 0
+                && entry.published_at.is_none()
+                && entry.seq < before_seq
+                && !present.contains(key)
+            {
+                entry.published_at = Some(now);
+                marked += 1;
+            }
+        }
+        marked
+    }
+
+    /// Drop each published entry that counts for no lookup a request in flight recorded.
+    /// `live` maps key hash to the earliest such lookup, read at `taken_at`; a lookup recorded
+    /// after that began after `taken_at`. Returns how many were dropped.
+    pub(crate) fn prune(
+        &self,
+        live: &std::collections::HashMap<u64, std::time::Instant>,
+        taken_at: std::time::Instant,
+    ) -> usize {
+        let mut st = self.state();
+        let before = st.keys.len();
+        st.keys.retain(|key, entry| match entry.published_at {
+            Some(published) if entry.holds == 0 => {
+                published >= taken_at || live.get(key).is_some_and(|l| published >= *l)
+            }
+            _ => true,
+        });
+        before - st.keys.len()
+    }
+
+    /// Keys held.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.state().keys.len()
+    }
+}
+
 /// Journal manager for write-ahead logging of metadata operations
 pub struct JournalManager {
     cache_dir: PathBuf,
     instance_id: String,
     /// Mutex to serialize journal append operations within this instance.
-    /// Prevents concurrent appends from overwriting each other (Bug 4 fix).
-    append_mutex: Mutex<()>,
+    /// Prevents concurrent appends from overwriting each other (Bug 4 fix). Shared, so a grouped
+    /// batch's write task holds it until the write ends ([`Self::append_fill_entry_grouped`]).
+    append_mutex: Arc<Mutex<()>>,
     /// Range fill lines waiting for a grouped append. Taken only for a push or a take, never
     /// across an await.
     group: std::sync::Mutex<GroupQueue>,
+    /// The versions of this instance's read fills, kept while a request can count them
+    /// ([`UnpublishedFills`]).
+    unpublished_fills: UnpublishedFills,
 }
 impl JournalManager {
     /// Create a new journal manager
@@ -637,9 +1059,73 @@ impl JournalManager {
         Self {
             cache_dir,
             instance_id,
-            append_mutex: Mutex::new(()),
+            append_mutex: Arc::new(Mutex::new(())),
             group: std::sync::Mutex::new(GroupQueue::default()),
+            unpublished_fills: UnpublishedFills::default(),
         }
+    }
+    /// The versions of this instance's read fills, kept while a request can count them
+    /// ([`UnpublishedFills`]).
+    pub(crate) fn unpublished_fills(&self) -> &UnpublishedFills {
+        &self.unpublished_fills
+    }
+    /// Resolve and prune this instance's [`UnpublishedFills`] (its steps 2 and 3). Run at the
+    /// end of every consolidation cycle on this instance, whether or not it took the
+    /// consolidation lock, because a peer's fold of this instance's `Add`s publishes them too.
+    /// Reads this instance's journal files only when some entry waits to be resolved.
+    pub(crate) async fn sweep_unpublished_fills(&self) {
+        if let Some(before_seq) = self.unpublished_fills.unresolved_before() {
+            if let Some(present) = self.own_journal_key_hashes().await {
+                self.unpublished_fills.resolve(before_seq, &present);
+            }
+        }
+        let (taken_at, live) = crate::cache::live_request_lookups();
+        self.unpublished_fills.prune(&live, taken_at);
+    }
+    /// The key hashes of the lines in this instance's journal files (`{instance}.journal` and
+    /// the `{instance}:{nanos}.journal` files written when its lock was busy), or `None` when
+    /// one could not be read, and then nothing is resolved this cycle. A line that does not
+    /// parse is skipped: this instance writes each line whole in one write, so a torn line is
+    /// either an append still running, whose fill holds its entry, or an append that failed and
+    /// left nothing pending.
+    async fn own_journal_key_hashes(&self) -> Option<std::collections::HashSet<u64>> {
+        #[derive(Deserialize)]
+        struct KeyOnly {
+            cache_key: String,
+        }
+        let mut present = std::collections::HashSet::new();
+        let primary = format!("{}.journal", self.instance_id);
+        let fresh_prefix = format!("{}:", self.instance_id);
+        let mut dir = match tokio::fs::read_dir(self.journals_dir()).await {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(present),
+            Err(_) => return None,
+        };
+        loop {
+            let entry = match dir.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(_) => return None,
+            };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name != primary && !(name.starts_with(&fresh_prefix) && name.ends_with(".journal")) {
+                continue;
+            }
+            let text = match tokio::fs::read_to_string(entry.path()).await {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            for line in text.lines() {
+                if let Ok(line) = serde_json::from_str::<KeyOnly>(line.trim()) {
+                    present.insert(unpublished_hash(&line.cache_key));
+                }
+            }
+        }
+        Some(present)
     }
     /// Append complete, newline-terminated `lines` to the primary journal at `journal_path`.
     ///
@@ -821,16 +1307,27 @@ impl JournalManager {
     /// After [`Self::close_grouped_appends`], every waiting call and every later one returns
     /// `Err`, and nothing more is written for them. A waiting call reads its outcome as soon as
     /// it is sent, without waiting for the append mutex.
+    ///
+    /// `hold`, the fill's hold on its [`UnpublishedFills`] entry, is queued with the line and
+    /// released when the write of the line ends ([`FillNoteHold::appended`]) or the close fails
+    /// it. A call dropped while its line waits (its client went away) leaves the line queued,
+    /// and a later batch still writes it, so the hold must not drop with the call: the sweep
+    /// would resolve and prune the key while its `Add` is still to be folded.
     pub(crate) async fn append_fill_entry_grouped(
         &self,
         cache_key: &str,
         entry: JournalEntry,
+        hold: Option<FillNoteHold>,
     ) -> Result<()> {
         #[cfg(test)]
         let _in_flight = group_commit_seam::fill_append_started(&self.journals_dir());
         #[cfg(test)]
         if GROUP_COMMIT_OFF {
-            return self.append_range_entry(cache_key, entry).await;
+            let result = self.append_range_entry(cache_key, entry).await;
+            if let Some(hold) = hold {
+                hold.appended();
+            }
+            return result;
         }
         let mut line = serde_json::to_string(&entry).map_err(|e| {
             error!(
@@ -846,14 +1343,14 @@ impl JournalManager {
             if queue.closed {
                 return Err(ProxyError::CacheError(GROUP_CLOSED.to_string()));
             }
-            queue.waiting.push_back(GroupWaiter { line, done });
+            queue.waiting.push_back(GroupWaiter { line, done, hold });
         }
         loop {
             // An outcome sent while this waits for the mutex is read at once: a batch wrote the
             // line, or `close_grouped_appends` failed it. So a fill failed at shutdown removes
             // its `.bin` without queueing behind a batch still being written, which on a stalled
             // volume can outlast `main`'s last await.
-            let _guard = tokio::select! {
+            let guard = tokio::select! {
                 biased;
                 result = &mut outcome => {
                     return match result {
@@ -864,7 +1361,7 @@ impl JournalManager {
                         ))),
                     };
                 }
-                guard = self.append_mutex.lock() => guard,
+                guard = Arc::clone(&self.append_mutex).lock_owned() => guard,
             };
             match outcome.try_recv() {
                 Ok(result) => return result.map_err(ProxyError::CacheError),
@@ -885,7 +1382,7 @@ impl JournalManager {
                     cache_key
                 )));
             }
-            self.write_group_batch(batch).await;
+            self.write_group_batch(batch, guard).await;
         }
     }
 
@@ -910,46 +1407,69 @@ impl JournalManager {
         batch
     }
 
-    /// Append `batch`'s lines in one write and send each waiter the outcome. The caller holds
-    /// the append mutex.
-    async fn write_group_batch(&self, batch: Vec<GroupWaiter>) {
-        let mut lines = String::with_capacity(batch.iter().map(|w| w.line.len()).sum());
-        for waiter in &batch {
-            lines.push_str(&waiter.line);
-        }
-        let result = self.append_lines_under_journal_lock(&lines).await;
-        match &result {
-            Ok(()) => debug!("Grouped journal append: lines={}", batch.len()),
-            Err(e) => error!(
-                "Grouped journal append failed: lines={}, error={}",
-                batch.len(),
-                e
-            ),
-        }
-        for waiter in batch {
-            let _ = waiter.done.send(result.clone());
-        }
+    /// Append `batch`'s lines in one write and send each waiter the outcome, under the append
+    /// mutex `guard`. The write runs in its own task, which owns the batch and the guard, so it
+    /// completes, and each waiter's hold is released only after it, even when the call leading
+    /// the batch is dropped part-way (its client went away): a hold released before its line
+    /// lands lets the sweep resolve and prune the key while its `Add` is still to be folded
+    /// ([`UnpublishedFills`]).
+    async fn write_group_batch(
+        &self,
+        batch: Vec<GroupWaiter>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+    ) {
+        let journals_dir = self.journals_dir();
+        let instance_id = self.instance_id.clone();
+        let write = tokio::spawn(async move {
+            let _guard = guard;
+            let mut lines = String::with_capacity(batch.iter().map(|w| w.line.len()).sum());
+            for waiter in &batch {
+                lines.push_str(&waiter.line);
+            }
+            let result =
+                Self::append_lines_under_journal_lock(&journals_dir, &instance_id, &lines).await;
+            match &result {
+                Ok(()) => debug!("Grouped journal append: lines={}", batch.len()),
+                Err(e) => error!(
+                    "Grouped journal append failed: lines={}, error={}",
+                    batch.len(),
+                    e
+                ),
+            }
+            for waiter in batch {
+                // The write has ended, so a line it wrote is in the file before the entry's
+                // next note, and the sweep cannot resolve the key without reading it. A failed
+                // write is treated the same: complete lines may precede the failure.
+                if let Some(hold) = waiter.hold {
+                    hold.appended();
+                }
+                let _ = waiter.done.send(result.clone());
+            }
+        });
+        // A write task that panicked dropped its waiters' senders: each reads no outcome and
+        // fails.
+        let _ = write.await;
     }
 
     /// `append_range_entry`'s write for newline-terminated `lines`: under `.journal.lock` to
     /// the primary journal, or to a fresh journal file when the lock is busy. The caller holds
     /// the append mutex.
     async fn append_lines_under_journal_lock(
-        &self,
+        journals_dir: &Path,
+        instance_id: &str,
         lines: &str,
     ) -> std::result::Result<(), String> {
-        let journals_dir = self.journals_dir();
         #[cfg(test)]
-        group_commit_seam::batch_started(&journals_dir, lines);
+        group_commit_seam::batch_started(journals_dir, lines);
         tokio::fs::create_dir_all(&journals_dir)
             .await
             .map_err(|e| format!("Failed to create journal directory: {}", e))?;
-        let primary_journal_path = journals_dir.join(format!("{}.journal", self.instance_id));
+        let primary_journal_path = journals_dir.join(format!("{}.journal", instance_id));
         let lock_path = primary_journal_path.with_extension("journal.lock");
         let lock_file = lock_journal_lock_file(&lock_path, false)
             .map_err(|e| format!("Failed to open journal lock file: {}", e))?;
         #[cfg(test)]
-        if group_commit_seam::fails_batch(&journals_dir) {
+        if group_commit_seam::fails_batch(journals_dir) {
             return Err("seam: grouped journal append failed".to_string());
         }
         if lock_file.is_some() {
@@ -962,14 +1482,13 @@ impl JournalManager {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos();
-            let fresh_path =
-                journals_dir.join(format!("{}:{}.journal", self.instance_id, timestamp));
+            let fresh_path = journals_dir.join(format!("{}:{}.journal", instance_id, timestamp));
             if let Err(e) = tokio::fs::write(&fresh_path, lines).await {
                 crate::disk_cache::note_disk_full(&e, "journal.append_fresh");
                 return Err(format!("Failed to write fresh journal file: {}", e));
             }
         }
-        refresh_ready_record(&journals_dir, &self.instance_id);
+        refresh_ready_record(journals_dir, instance_id);
         drop(lock_file);
         Ok(())
     }
@@ -1465,7 +1984,7 @@ mod tests {
             let key = format!("grouped-bucket/k{i}");
             tasks.push(tokio::spawn(async move {
                 let r = jm
-                    .append_fill_entry_grouped(&key, grouped_test_entry(&key))
+                    .append_fill_entry_grouped(&key, grouped_test_entry(&key), None)
                     .await;
                 (key, r)
             }));
@@ -1519,7 +2038,7 @@ mod tests {
             let key = format!("grouped-bucket/c{i}");
             tasks.push(tokio::spawn(async move {
                 let r = jm
-                    .append_fill_entry_grouped(&key, grouped_test_entry(&key))
+                    .append_fill_entry_grouped(&key, grouped_test_entry(&key), None)
                     .await;
                 (key, r)
             }));
@@ -1530,6 +2049,7 @@ mod tests {
             .append_fill_entry_grouped(
                 "grouped-bucket/late",
                 grouped_test_entry("grouped-bucket/late"),
+                None,
             )
             .await;
         let mut outcomes = Vec::new();
@@ -1583,7 +2103,7 @@ mod tests {
             let key = format!("grouped-bucket/m{i}");
             tasks.push(tokio::spawn(async move {
                 let r = jm
-                    .append_fill_entry_grouped(&key, grouped_test_entry(&key))
+                    .append_fill_entry_grouped(&key, grouped_test_entry(&key), None)
                     .await;
                 (key, r)
             }));
@@ -2621,5 +3141,136 @@ mod tests {
         }
 
         TestResult::passed()
+    }
+}
+
+#[cfg(test)]
+mod unpublished_fills_tests {
+    use super::*;
+
+    /// This process's resident set, in bytes (`VmRSS` in `/proc/self/status`).
+    fn rss_bytes() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("VmRSS:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|kb| kb.parse::<u64>().ok())
+            })
+            .unwrap_or(0)
+            * 1024
+    }
+
+    fn line(cache_key: &str) -> String {
+        format!(
+            "{{\"cache_key\":\"{}\",\"operation\":\"Add\"}}\n",
+            cache_key
+        )
+    }
+
+    /// The record's memory at its cap, measured as the resident-set growth while it fills, and
+    /// the fail-closed refusal at the cap: a key the record does not hold gets no hold, so its
+    /// fill declines, and no held key is dropped for it.
+    #[test]
+    fn unpublished_fills_memory_at_the_cap() {
+        let fills = UnpublishedFills::default();
+        let before = rss_bytes();
+        for i in 0..UNPUBLISHED_FILLS_MAX_KEYS {
+            fills.note(&format!("bucket/object-{i:08}"), "\"etag\"");
+        }
+        let after = rss_bytes();
+        let slots = fills.state().keys.capacity();
+        eprintln!(
+            "unpublished-fill record at the cap: keys={} rss_growth_bytes={} table_capacity={} \
+             slot_bytes={}",
+            fills.len(),
+            after.saturating_sub(before),
+            slots,
+            std::mem::size_of::<(u64, FillEntry)>() + 1
+        );
+        let refused = fills.hold("bucket/one-more", "\"etag\"").is_err();
+        let held_kept = fills.any_pending("bucket/object-00000000", None);
+        assert_eq!(
+            (fills.len(), refused, held_kept),
+            (UNPUBLISHED_FILLS_MAX_KEYS, true, true),
+            "(keys held at the cap, a new key refused, the oldest key still held)"
+        );
+    }
+
+    /// The steady state with peer folds: fills append their lines to this instance's journal,
+    /// a peer's fold and cleanup remove the lines, and the sweep at the end of this instance's
+    /// next cycle resolves and prunes every entry, with no request in flight. Fills that ended
+    /// without appending are resolved by the same sweep. The record returns to zero.
+    #[tokio::test]
+    async fn the_record_returns_to_zero_after_a_peer_folds_its_fills() {
+        const FILLS: usize = 10_000;
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = JournalManager::new(dir.path().to_path_buf(), "host-a:1".to_string());
+        let journals = manager.journals_dir();
+        std::fs::create_dir_all(&journals).unwrap();
+        let journal = journals.join("host-a:1.journal");
+        let keys: Vec<String> = (0..FILLS)
+            .map(|i| format!("bucket/appended-{i:06}"))
+            .collect();
+        let text: String = keys.iter().map(|k| line(k)).collect();
+        let before = rss_bytes();
+        for key in &keys {
+            let hold = manager.unpublished_fills().hold(key, "\"v1\"").unwrap();
+            manager.unpublished_fills().note(key, "\"v1\"");
+            drop(hold);
+        }
+        std::fs::write(&journal, &text).unwrap();
+        for i in 0..FILLS {
+            // A fill whose step let it go on and which then ended without appending.
+            drop(
+                manager
+                    .unpublished_fills()
+                    .hold(&format!("bucket/ended-{i:06}"), "\"v1\"")
+                    .unwrap(),
+            );
+        }
+        let held = manager.unpublished_fills().len();
+        let rss_growth = rss_bytes().saturating_sub(before);
+        manager.sweep_unpublished_fills().await;
+        let after_unfolded_sweep = manager.unpublished_fills().len();
+        // A peer's fold read the lines and its cleanup truncated this instance's journal.
+        std::fs::write(&journal, "").unwrap();
+        manager.sweep_unpublished_fills().await;
+        let after_fold_sweep = manager.unpublished_fills().len();
+        eprintln!(
+            "unpublished-fill record, steady state: held={} rss_growth_bytes={} after_unfolded_sweep={} \
+             after_fold_sweep={}",
+            held, rss_growth, after_unfolded_sweep, after_fold_sweep
+        );
+        assert_eq!(
+            (held, after_unfolded_sweep, after_fold_sweep),
+            (2 * FILLS, FILLS, 0),
+            "(entries before the sweep, entries left while the appended lines are unfolded, \
+             entries left after the peer's fold)"
+        );
+    }
+
+    /// A hold keeps its entry unresolved: an entry whose fill is still running is not
+    /// resolved even though its key has no journal line yet.
+    #[tokio::test]
+    async fn a_running_fill_keeps_its_entry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = JournalManager::new(dir.path().to_path_buf(), "host-b:1".to_string());
+        let hold = manager
+            .unpublished_fills()
+            .hold("bucket/running", "\"v1\"")
+            .unwrap();
+        manager.sweep_unpublished_fills().await;
+        let counted_while_running = manager
+            .unpublished_fills()
+            .any_pending("bucket/running", None);
+        drop(hold);
+        manager.sweep_unpublished_fills().await;
+        assert_eq!(
+            (counted_while_running, manager.unpublished_fills().len()),
+            (true, 0),
+            "(the running fill's entry counts for any request, entries after it ended)"
+        );
     }
 }

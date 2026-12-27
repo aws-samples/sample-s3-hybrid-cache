@@ -47,12 +47,12 @@ mod dashboard_log_viewer_masking_test;
 mod dashboard_property_test;
 #[path = "logging_test.rs"]
 mod logging_test;
-#[path = "metadata_lock_metrics_test.rs"]
-mod metadata_lock_metrics_test;
 #[path = "metrics_wire_shape_test.rs"]
 mod metrics_wire_shape_test;
 #[path = "objects_scan_results_test.rs"]
 mod objects_scan_results_test;
+#[path = "savings_accounting_test.rs"]
+mod savings_accounting_test;
 #[path = "shard_sum_publication_test.rs"]
 mod shard_sum_publication_test;
 #[path = "test_otlp.rs"]

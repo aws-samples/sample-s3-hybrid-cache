@@ -73,8 +73,9 @@ range file shows up as a decode error there or sooner:
 
 - A read the proxy assembles in memory decodes the whole file before sending anything, so it
   treats the range as a cache miss and fetches the bytes from S3.
-- A streamed read that detects damage has already sent part of its response, so it ends short
-  with a connection error. A streamed response that runs to the end of its cached range holds its
+- A streamed read that detects damage cannot switch to S3, so it ends with a connection error.
+  The client gets a short body, or sees the connection close before any response head. A streamed
+  response that runs to the end of its cached range holds its
   last chunk until the checksum has been read, so damage anywhere in the file is detected before
   the response completes. The proxy marks the file, and later reads of the range on that proxy are
   fetched from S3 until the range is removed or cached again, or two minutes pass with no read turned away by the mark.

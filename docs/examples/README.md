@@ -1,7 +1,8 @@
 # Examples
 
-This directory holds two kinds of example file: complete proxy configurations
-(`config-*.yaml`) and cache rules files (`*-rules.json`).
+This directory holds three kinds of example: complete proxy configurations
+(`config-*.yaml`), cache rules files (`*-rules.json`) and a client example
+(`s3-fallback-client/`).
 
 ## Configuration examples
 
@@ -83,3 +84,9 @@ file. Stage the copy in the same directory, so the rename stays on one file syst
 cp new-rules.json /path/to/cache_dir/cache_rules.json.tmp
 mv /path/to/cache_dir/cache_rules.json.tmp /path/to/cache_dir/cache_rules.json
 ```
+
+## Client examples
+
+[S3 fallback client](s3-fallback-client/README.md) is a Python module for boto3 applications. It
+sends requests through the proxy, sends them to S3 directly when the proxy cannot be reached, and
+counts how much traffic went each way.

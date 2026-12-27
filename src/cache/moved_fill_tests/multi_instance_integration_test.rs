@@ -3,11 +3,10 @@
 //! These tests validate coordination between multiple proxy instances
 //! using shared cache volumes, write lock coordination, and cache consistency.
 
-#[path = "common/common.rs"]
-mod common;
+use super::common;
 use common::StoredObjectRead;
 
-use s3_proxy::{
+use crate::{
     cache::CacheManager,
     cache_types::CacheMetadata,
     config::{CacheConfig, EvictionAlgorithm, SharedStorageConfig},
@@ -76,9 +75,9 @@ fn create_shared_cache_config(shared_dir: PathBuf, _instance_id: &str) -> CacheC
         range_merge_gap_threshold: 256 * 1024, // 256KB
         ram_cache_flush_interval: Duration::from_secs(60),
         incomplete_upload_ttl: Duration::from_secs(86400), // 1 day
-        initialization: s3_proxy::config::InitializationConfig::default(),
+        initialization: crate::config::InitializationConfig::default(),
         cache_bypass_headers_enabled: true,
-        metadata_cache: s3_proxy::config::MetadataCacheConfig::default(),
+        metadata_cache: crate::config::MetadataCacheConfig::default(),
         eviction_trigger_percent: 95, // Trigger eviction at 95% capacity
         eviction_target_percent: 80,  // Reduce to 80% after eviction
         full_object_check_threshold: 67_108_864, // 64 MiB
@@ -86,7 +85,7 @@ fn create_shared_cache_config(shared_dir: PathBuf, _instance_id: &str) -> CacheC
         compression_batch_size: 1_048_576, // 1 MiB
         read_cache_enabled: true,
         bucket_settings_staleness_threshold: Duration::from_secs(60),
-        download_coordination: s3_proxy::config::DownloadCoordinationConfig::default(),
+        download_coordination: crate::config::DownloadCoordinationConfig::default(),
         evaluate_conditions_from_cache: false,
         trust_unverified_ranges: false,
         max_complete_body_bytes: 10 * 1024 * 1024, // 10 MiB
@@ -125,7 +124,7 @@ impl TestProxyInstance {
 
         // Store using the public cache manager API
         let response_headers = HashMap::new();
-        common::put_through_write_cache(
+        super::support::put_through_write_cache(
             &self.cache_manager,
             cache_key,
             data,

@@ -335,16 +335,17 @@ async fn record_for(path: &str, needle: &str) -> (u16, String) {
     (status, line)
 }
 
-/// A `"` in the bucket segment or in the key leaves the record whole and is escaped in
-/// fields 1, 2 and 8.
+/// A `"` in the bucket segment or in the key leaves the record whole. Fields 1 and 2 name the
+/// bucket as the cache key does, which spells the quote `%22`, and field 8 keeps the request
+/// path with the quote escaped.
 #[tokio::test]
 async fn a_quote_in_the_bucket_segment_keeps_the_record_whole() {
     let (status, line) = record_for("/bq\"x/object.bin", "bq").await;
     let fields = record_fields(&line);
     eprintln!("bucket-segment quote: status {status}, record: {line}");
     assert_eq!(fields.len(), RECORD_FIELDS, "record: {line}");
-    assert_eq!(fields[0], "bq\\\"x", "record: {line}");
-    assert_eq!(fields[1], "bq\\\"x", "record: {line}");
+    assert_eq!(fields[0], "bq%22x", "record: {line}");
+    assert_eq!(fields[1], "bq%22x", "record: {line}");
     assert_eq!(fields[7], "\"/bq\\\"x/object.bin\"", "record: {line}");
 }
 

@@ -7,9 +7,9 @@
 //! Also validates the preservation property: non-zero `get_ttl` objects remain
 //! fresh after the write-to-read TTL transition (no unnecessary revalidation).
 
-use s3_proxy::cache::{CacheEvictionAlgorithm, CacheManager};
-use s3_proxy::cache_types::ObjectExpirationResult;
-use s3_proxy::config::SharedStorageConfig;
+use crate::cache::{CacheEvictionAlgorithm, CacheManager};
+use crate::cache_types::ObjectExpirationResult;
+use crate::config::SharedStorageConfig;
 use std::collections::HashMap;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -33,7 +33,7 @@ fn create_cache_manager(
         10.0,
         true,
         Duration::from_secs(86400),
-        s3_proxy::config::MetadataCacheConfig::default(),
+        crate::config::MetadataCacheConfig::default(),
         95,
         80,
         true,
@@ -51,7 +51,7 @@ async fn store_write_cached_object(cache_manager: &CacheManager, cache_key: &str
     response_headers.insert("content-type".to_string(), "text/plain".to_string());
 
     cache_manager
-        .store_put_as_write_cached_range(
+        .put_guarded_for_test(
             cache_key,
             test_data,
             "\"abc123def456\"".to_string(),
@@ -60,7 +60,7 @@ async fn store_write_cached_object(cache_manager: &CacheManager, cache_key: &str
             response_headers,
         )
         .await
-        .expect("store_put_as_write_cached_range should succeed");
+        .expect("store_put_as_write_cached_range_guarded should succeed");
 }
 
 // =============================================================================

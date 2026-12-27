@@ -66,8 +66,8 @@ After that, the [configuration reference](CONFIGURATION.md) lists every field, a
   [cache-hit performance tuning](CONFIGURATION.md#cache-hit-performance-tuning).
 - [Annotated example configuration](../config/config.example.yaml): a `config.yaml` covering
   every option.
-- [Example configurations and cache rules](examples/): three loadable configuration profiles
-  and seven worked `cache_rules.json` files.
+- [Example configurations and cache rules](examples/): three loadable configuration profiles,
+  seven worked `cache_rules.json` files and a boto3 client that falls back to S3 directly.
 - [Cache rules schema](cache-rules-schema.json): the JSON Schema for `cache_rules.json`.
 
 ## How it works

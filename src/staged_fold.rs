@@ -115,15 +115,16 @@ pub(crate) fn removal_debit_merges_total() -> u64 {
     REMOVAL_DEBIT_MERGES_TOTAL.load(Ordering::Relaxed)
 }
 
-/// Age past which a removal debit leaves its owner's document, seconds; twice it, past which a
-/// reader removes a document whose every entry is that old.
+/// Age before which a removal debit never leaves its owner's document, seconds; twice it, before
+/// which a reader never removes a stopped instance's document.
 ///
 /// `MAX_AUTHORITY_AGE_SECS + CLAIM_LEASE_SECS`. Every shard's staged figure is re-folded within
-/// `MAX_AUTHORITY_AGE_SECS` (§ 16.6.4's criterion), and a visit that installs is bounded by its
-/// claim lease, so a removal this old is reflected in every shard checkpoint by a visit that
-/// began after it, and its entry is inert by the reader rule. A reader does not use the age to
-/// decide whether to apply an entry; the rule does. The age only bounds what is kept, which is
-/// what retires the document of an instance that stopped.
+/// `MAX_AUTHORITY_AGE_SECS` (§ 16.6.4's criterion) of proxy uptime, and a visit that installs is
+/// bounded by its claim lease. Wall-clock age is not uptime: with every proxy stopped no shard is
+/// visited, so the age is only a floor. Past it an entry leaves when no shard can still need it:
+/// its shard's checkpoint began a visit after the removal, its shard has no checkpoint and no
+/// credit to offset, or the rotation watermark ([`rotation_watermark`]) has passed it. A reader
+/// does not use the age to decide whether to apply an entry; the rule does.
 pub(crate) const RECLAIM_DOCUMENT_MAX_AGE_SECS: u64 = MAX_AUTHORITY_AGE_SECS + CLAIM_LEASE_SECS;
 
 /// Extension for a shard claim file.
@@ -564,13 +565,16 @@ impl RemovalDebitEntry {
 ///   its re-fold ([`publish_removal_debits`]), and by the consolidation cycle for every other
 ///   removal ([`flush_removal_debits`]).
 /// - The owner drops an entry once its own fold installed the entry's shard from a visit that
-///   began at or after the removal, entries older than [`RECLAIM_DOCUMENT_MAX_AGE_SECS`] (every
-///   shard re-folds within it), and removes the file when nothing is left. At more than
+///   began at or after the removal, or once the entry is older than
+///   [`RECLAIM_DOCUMENT_MAX_AGE_SECS`] and this process's rotation watermark has passed it
+///   ([`rotated_through`]), and removes the file when nothing is left. At more than
 ///   [`REMOVAL_DEBIT_MAX_ENTRIES`] entries it merges each shard's entries into one with the
 ///   latest time, which only widens the set a reader applies (the under-count direction), and
 ///   counts the merge. Nothing is dropped: the merged document holds one entry per shard.
 /// - A reader removes a document only when its mtime and every entry are older than twice
-///   [`RECLAIM_DOCUMENT_MAX_AGE_SECS`]: an instance that stopped never rewrites its own.
+///   [`RECLAIM_DOCUMENT_MAX_AGE_SECS`] (an instance that stopped never rewrites its own) and no
+///   shard can still need any entry ([`retire_settled_debit_documents`]). With proxies running
+///   that is at most one fold rotation after the removal; with every proxy stopped it never is.
 /// - No `staged_debits/` directory, an unparseable document or another schema contributes
 ///   nothing, which is the behaviour before debits existed (a 3.0.3 proxy writes none).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -692,6 +696,150 @@ static OWN_INSTALLS: Mutex<OwnInstalls> = Mutex::new(BTreeMap::new());
 /// Serialises this process's read-merge-writes of debit documents: the staging pass and the
 /// consolidation cycle write the same file from different tasks.
 static DEBIT_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// The latest [`rotation_watermark`] this process derived, per cache directory ([`dir_tag`]).
+static ROTATED_THROUGH: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
+/// How far the cache volume's file server, which sets a document's mtime on its own clock, may
+/// run behind the proxy that wrote the document: the 10 minutes `docs/UPGRADING.md` asks operators
+/// to hold each proxy's clock to.
+const FILE_SERVER_CLOCK_SKEW_SECS: u64 = 600;
+
+/// The removal time a drop decision compares, bounded by the document's write (R10).
+///
+/// A removal precedes the write that publishes it. `written_at` is the document's mtime, clamped
+/// to now, and the file server sets it on its own clock, so a stamp more than
+/// [`FILE_SERVER_CLOCK_SKEW_SECS`] after it comes from a fast or damaged clock, and `written_at`
+/// plus that allowance stands in for it. A smaller allowance would let a server running behind the
+/// remover pull a true stamp back before a visit that began before the removal, and settle an
+/// entry its shard still needs. A far-future stamp cannot keep an entry from settling. Applying an
+/// entry still uses the stamp as written, by [`RemovalDebitEntry`]'s rule.
+fn bounded_removal_time(removed_at: u64, written_at: u64) -> u64 {
+    let allowance = FILE_SERVER_CLOCK_SKEW_SECS.saturating_mul(1_000_000_000);
+    removed_at.min(written_at.saturating_add(allowance))
+}
+
+/// `modified` in nanoseconds since the epoch, clamped to `now`.
+fn written_at_nanos(modified: SystemTime, now: u64) -> u64 {
+    modified
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+        .min(now)
+}
+
+/// `path`'s mtime as [`written_at_nanos`], or `None` when it cannot be read.
+fn file_written_at(path: &Path) -> Option<u64> {
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    Some(written_at_nanos(modified, now_nanos()))
+}
+
+/// The rotation watermark of one derivation's reads: every shard the fold selects began a visit
+/// at or after it, so a removal at or before it is out of every shard's figure.
+///
+/// The earliest [`StagedShardCheckpoint::visit_started_at`] over the checkpoints. `None` unless
+/// both reads are complete and every shard a pending credit names has a checkpoint; the fold
+/// visits such a shard first. A checkpoint whose stamps both lie beyond the clock-skew allowance
+/// is left out, because the fold's stalest-first order may never reach it. A checkpoint no staged
+/// fold wrote (both stamps 0) is kept, so the watermark reads 0 until the fold visits it. The
+/// watermark advances only while some proxy folds, so it measures proxy uptime: with every proxy
+/// stopped it stays where it was.
+fn rotation_watermark(
+    pending: &PendingReadOutcome,
+    checkpoints: &ShardCheckpointSet,
+) -> Option<u64> {
+    if !pending.is_complete() || !checkpoints.is_complete() {
+        return None;
+    }
+    if pending
+        .credits
+        .iter()
+        .any(|(_, c)| checkpoints.get(&c.shard()).is_none())
+    {
+        return None;
+    }
+    checkpoints
+        .iter()
+        .filter_map(|(_, c)| {
+            let started = c.visit_started_at();
+            let untrusted =
+                started == 0 && (c.staged_visit_started_at != 0 || c.staged_scanned_at != 0);
+            (!untrusted).then_some(started)
+        })
+        .min()
+}
+
+/// [`rotation_watermark`] of this read, also kept as this process's latest for `cache_dir`. Later
+/// reads never undo an earlier one's claim: checkpoints only move forward, and a shard that gains
+/// its first credit or checkpoint after a read has no removal older than that read.
+fn note_rotation_watermark(
+    cache_dir: &Path,
+    pending: &PendingReadOutcome,
+    checkpoints: &ShardCheckpointSet,
+) -> Option<u64> {
+    let watermark = rotation_watermark(pending, checkpoints)?;
+    let mut guard = ROTATED_THROUGH.lock().unwrap_or_else(|p| p.into_inner());
+    let slot = guard.entry(dir_tag(cache_dir)).or_insert(watermark);
+    *slot = (*slot).max(watermark);
+    Some(watermark)
+}
+
+/// This process's latest [`rotation_watermark`] for `cache_dir`, `None` before its first.
+fn rotated_through(cache_dir: &Path) -> Option<u64> {
+    ROTATED_THROUGH
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&dir_tag(cache_dir))
+        .copied()
+}
+
+/// A removal debit document a reader found past the age floor: its mtime and every entry are
+/// older than twice [`RECLAIM_DOCUMENT_MAX_AGE_SECS`].
+#[derive(Debug, Clone)]
+struct StaleDebitDocument {
+    path: PathBuf,
+    modified: SystemTime,
+    written_at: u64,
+    entries: Vec<RemovalDebitEntry>,
+}
+
+/// Remove each stale document no shard can still need, against the same derivation's pending and
+/// checkpoint reads (no further I/O but a `stat` and the removal).
+///
+/// An entry is settled when its shard's checkpoint began a visit at or after the removal (it is
+/// inert, and checkpoints only move forward), when its shard has no checkpoint and no pending
+/// credit (it offsets nothing), or when `watermark` has passed it. Its removal time is bounded by
+/// the document's write ([`bounded_removal_time`]). A document is removed only when every entry is
+/// settled and its mtime is the one read, so an owner that wrote it since keeps it. Nothing is
+/// removed unless both reads are complete.
+fn retire_settled_debit_documents(
+    stale: &[StaleDebitDocument],
+    pending: &PendingReadOutcome,
+    checkpoints: &ShardCheckpointSet,
+    watermark: Option<u64>,
+) {
+    if stale.is_empty() || !pending.is_complete() || !checkpoints.is_complete() {
+        return;
+    }
+    let credited = pending.shards();
+    for doc in stale {
+        let settled = doc.entries.iter().all(|e| {
+            let removed_at = bounded_removal_time(e.removed_at_unix_nanos, doc.written_at);
+            let shard = e.shard();
+            let by_shard = match checkpoints.get(&shard) {
+                Some(c) => c.visit_started_at() >= removed_at,
+                None => !credited.contains(&shard),
+            };
+            by_shard || watermark.is_some_and(|w| w >= removed_at)
+        });
+        let unchanged = std::fs::metadata(&doc.path)
+            .and_then(|m| m.modified())
+            .is_ok_and(|m| m == doc.modified);
+        if settled && unchanged {
+            let _ = std::fs::remove_file(&doc.path);
+        }
+    }
+}
 
 /// Flushes of [`UNFLUSHED_DEBITS`] under way, and flushes finished, in this process. A flush moves
 /// an entry from the map into the instance's document in two steps a reader cannot see as one, so
@@ -819,11 +967,26 @@ fn write_removal_debits_with(
     if entries.is_empty() && new.is_empty() && !adds {
         return Ok(());
     }
+    // An entry from the document is bounded by its write; this call's own are stamped now.
+    let from_document = entries.len();
+    let written_at = file_written_at(&path).unwrap_or_else(now_nanos);
     entries.extend(new);
     let floor =
         now_nanos().saturating_sub(RECLAIM_DOCUMENT_MAX_AGE_SECS.saturating_mul(1_000_000_000));
+    // Age alone never drops an entry: a restart that reuses a stopped predecessor's pid reads its
+    // document here, and no shard may have been visited since. Past the floor an entry leaves
+    // only once this process's rotation watermark has passed it.
+    let rotated = rotated_through(cache_dir);
+    let mut position = 0usize;
     entries.retain(|e| {
-        e.removed_at_unix_nanos >= floor
+        let removed_at = if position < from_document {
+            bounded_removal_time(e.removed_at_unix_nanos, written_at)
+        } else {
+            e.removed_at_unix_nanos
+        };
+        position += 1;
+        let settled_past_floor = removed_at < floor && rotated.is_some_and(|w| w >= removed_at);
+        !settled_past_floor
             && installs
                 .get(&e.shard())
                 .is_none_or(|&visit_started| e.removed_at_unix_nanos > visit_started)
@@ -1034,7 +1197,12 @@ pub(crate) fn flush_removal_debits(cache_dir: &Path, instance_id: &str) {
 /// removal; read before the checkpoints, a dropped entry's install is one the checkpoint read
 /// then sees, so the entry would have been inert anyway. Read after them, the reader could pair
 /// the old checkpoint with a document that no longer holds the entry, and over-count.
-async fn read_removal_debits(cache_dir: &Path) -> Vec<RemovalDebitEntry> {
+///
+/// Also returns the documents found past the age floor, for
+/// [`retire_settled_debit_documents`] once the same derivation has read the checkpoints.
+async fn read_removal_debits(
+    cache_dir: &Path,
+) -> (Vec<RemovalDebitEntry>, Vec<StaleDebitDocument>) {
     // This process's removals not yet in its document are read AFTER the documents. A flush that
     // moves an entry from the map into the document between the two reads would hide it from
     // this read: the document read missed it and the map no longer holds it. A missing debit
@@ -1050,7 +1218,7 @@ async fn read_removal_debits(cache_dir: &Path) -> Vec<RemovalDebitEntry> {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             continue;
         }
-        let mut out = read_published_removal_debits(cache_dir).await;
+        let (mut out, stale) = read_published_removal_debits(cache_dir).await;
         #[cfg(test)]
         fire_test_hook(&READ_BETWEEN_HOOKS, dir_tag(cache_dir));
         {
@@ -1075,19 +1243,24 @@ async fn read_removal_debits(cache_dir: &Path) -> Vec<RemovalDebitEntry> {
             && FLUSHES_IN_FLIGHT.load(Ordering::SeqCst) == 0
             && FLUSHES_COMPLETED.load(Ordering::SeqCst) == completed;
         if undisturbed || std::time::Instant::now() >= deadline {
-            return out;
+            return (out, stale);
         }
     }
 }
 
-/// The removal debit documents on the volume.
-async fn read_published_removal_debits(cache_dir: &Path) -> Vec<RemovalDebitEntry> {
+/// The removal debit documents on the volume, and those past the reader's age floor. None is
+/// removed here: age alone does not show that a visit covered a removal, because with every
+/// proxy stopped no shard is visited. [`retire_settled_debit_documents`] decides.
+async fn read_published_removal_debits(
+    cache_dir: &Path,
+) -> (Vec<RemovalDebitEntry>, Vec<StaleDebitDocument>) {
     let Ok(mut listing) = tokio::fs::read_dir(RemovalDebitDocument::dir(cache_dir)).await else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let now = now_nanos();
     let retire_nanos = RECLAIM_DOCUMENT_MAX_AGE_SECS.saturating_mul(2_000_000_000);
     let mut out = Vec::new();
+    let mut stale = Vec::new();
     while let Ok(Some(entry)) = listing.next_entry().await {
         let name = entry.file_name().to_string_lossy().to_string();
         // Temps are `{instance}.json.tmp.{host}.{pid}`, so `.json` as the suffix excludes them.
@@ -1100,24 +1273,26 @@ async fn read_published_removal_debits(cache_dir: &Path) -> Vec<RemovalDebitEntr
         let Some(doc) = RemovalDebitDocument::parse(&body) else {
             continue;
         };
-        let wholly_stale = doc
-            .entries
-            .iter()
-            .all(|e| now.saturating_sub(e.removed_at_unix_nanos) > retire_nanos);
-        if wholly_stale {
-            let stale_on_disk = std::fs::metadata(entry.path())
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|m| SystemTime::now().duration_since(m).ok())
-                .is_some_and(|d| d.as_secs() > RECLAIM_DOCUMENT_MAX_AGE_SECS.saturating_mul(2));
-            if stale_on_disk {
-                let _ = std::fs::remove_file(entry.path());
-                continue;
+        let path = entry.path();
+        if let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified()) {
+            let written_at = written_at_nanos(modified, now);
+            let wholly_stale = now.saturating_sub(written_at) > retire_nanos
+                && doc.entries.iter().all(|e| {
+                    now.saturating_sub(bounded_removal_time(e.removed_at_unix_nanos, written_at))
+                        > retire_nanos
+                });
+            if wholly_stale {
+                stale.push(StaleDebitDocument {
+                    path,
+                    modified,
+                    written_at,
+                    entries: doc.entries.clone(),
+                });
             }
         }
         out.extend(doc.entries);
     }
-    out
+    (out, stale)
 }
 
 /// One shard's net staged figure: its checkpoint's staged bytes and ranges, plus its post-cut
@@ -2316,6 +2491,19 @@ async fn collector_walk_stall_hook(cache_dir: &Path) {
         tokio::time::sleep(stall).await;
     }
 }
+/// Collector derivations begun per cache directory, keyed by [`dir_tag`].
+#[cfg(test)]
+static COLLECTOR_DERIVATION_STARTS: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+/// How many collector derivations have begun for `cache_dir` in this test binary.
+#[cfg(test)]
+pub(crate) fn collector_derivation_starts_for_tests(cache_dir: &Path) -> u64 {
+    COLLECTOR_DERIVATION_STARTS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&dir_tag(cache_dir))
+        .copied()
+        .unwrap_or(0)
+}
 /// Where in one claimed fold visit a [`set_visit_hook_for_tests`] hook runs.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -2870,14 +3058,18 @@ struct PeerReclaimDocument {
 /// this release only as its `eviction_reclaims/` document, which it removes at its own fold
 /// install. A document with `writer` was written by this release and its ranges are already in the
 /// removal debits, so counting it would debit them twice. A missing directory, an unreadable file,
-/// another schema and a document past [`RECLAIM_DOCUMENT_MAX_AGE_SECS`] read as zero. Nothing is
-/// removed here: the 3.0.3 owner retires its own, and a stopped one's ages out by the bound.
+/// another schema read as zero, and so does a document past [`RECLAIM_DOCUMENT_MAX_AGE_SECS`]
+/// once this process's rotation watermark ([`rotated_through`]) has passed it: age alone does not
+/// show every shard was re-folded, because with every proxy stopped none is. Its time is bounded
+/// by its mtime ([`bounded_removal_time`]). Nothing is removed here: the 3.0.3 owner retires its
+/// own, and a stopped one's reads as zero once the watermark passes it.
 async fn peer_303_reclaimed_ranges(cache_dir: &Path) -> u64 {
     let Ok(mut listing) = tokio::fs::read_dir(ReclaimDocument::dir(cache_dir)).await else {
         return 0;
     };
     let now = now_nanos();
     let max_age_nanos = RECLAIM_DOCUMENT_MAX_AGE_SECS.saturating_mul(1_000_000_000);
+    let rotated = rotated_through(cache_dir);
     let mut total: u64 = 0;
     while let Ok(Some(entry)) = listing.next_entry().await {
         let name = entry.file_name().to_string_lossy().to_string();
@@ -2894,7 +3086,12 @@ async fn peer_303_reclaimed_ranges(cache_dir: &Path) -> u64 {
         if doc.schema != RECLAIM_DOCUMENT_SCHEMA || doc.writer.is_some() {
             continue;
         }
-        if now.saturating_sub(doc.recorded_at_unix_nanos) <= max_age_nanos {
+        let recorded_at = file_written_at(&entry.path()).map_or(doc.recorded_at_unix_nanos, |w| {
+            bounded_removal_time(doc.recorded_at_unix_nanos, w)
+        });
+        let settled = now.saturating_sub(recorded_at) > max_age_nanos
+            && rotated.is_some_and(|w| w >= recorded_at);
+        if !settled {
             total = total.saturating_add(doc.ranges_reclaimed);
         }
     }
@@ -3007,8 +3204,8 @@ pub(crate) async fn count_eviction_verdict(
 ///
 /// - **Shard-scoped** — the four per-file ledger classes ([`Self::LedgerFileUnreadable`],
 ///   [`Self::LedgerMalformedLine`], [`Self::LedgerTruncated`],
-///   [`Self::LedgerFileCountMismatch`]) plus [`Self::CandidateUnreadable`] and
-///   [`Self::CheckpointWriteFailed`]. The affected shard keeps its previous figure and cut; its
+///   [`Self::LedgerFileCountMismatch`]) plus [`Self::CandidateUnreadable`],
+///   [`Self::CheckpointWriteFailed`] and [`Self::SupersededByLaterVisit`]. The affected shard keeps its previous figure and cut; its
 ///   siblings install new ones in the same pass. The four ledger classes were pass-scoped until
 ///   the fold read only the shards it visits (§ 16.6.12 point 2) — before that, one unreadable
 ///   ledger file anywhere on the volume froze every shard's figure.
@@ -3020,6 +3217,9 @@ pub(crate) async fn count_eviction_verdict(
 ///
 /// The reported reason of a pass that retained one shard and installed others is that shard's,
 /// so `staged_fold_incomplete_total` still increments and the cadence is still not consumed.
+/// [`Self::SupersededByLaterVisit`] is the exception: it is not an incompleteness, so a pass
+/// that installed other shards reports `Installed`, and one that installed none reports it only
+/// when no shard retained for an incompleteness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FoldRetainReason {
     /// At least one `{bucket}/{l1}/{instance}.ledger` could not be opened or read.
@@ -3096,6 +3296,15 @@ pub(crate) enum FoldRetainReason {
     /// The checkpoint could not be written. The previous document is still on disk, which
     /// is a retain of both fields by construction.
     CheckpointWriteFailed,
+    /// The shard's document under the lock came from a visit that began after this one, so this
+    /// visit's figure, read earlier, is not installed over it (see
+    /// `install_preserving_foreign_fields`).
+    ///
+    /// **Shard-scoped**: the pass continues with the next shard. **Not an incompleteness**: every
+    /// input was read, and the figure on disk is the newer one. Excluded from
+    /// `staged_fold_incomplete_total`, as [`Self::NoShardAvailable`] is, and never the reason
+    /// of a pass that installed another shard.
+    SupersededByLaterVisit,
     /// The previous checkpoint exists but could not be read, so the cut to carry forward
     /// is unknown and installing a new one would abandon it.
     PreviousCheckpointUnreadable,
@@ -3150,6 +3359,7 @@ impl FoldRetainReason {
             Self::CandidateUnreadable => "candidate_unreadable",
             Self::CandidatePublishing => "candidate_publishing",
             Self::CheckpointWriteFailed => "checkpoint_write_failed",
+            Self::SupersededByLaterVisit => "superseded_by_later_visit",
             Self::PreviousCheckpointUnreadable => "previous_checkpoint_unreadable",
             Self::ForeignAuthorityWrite => "foreign_authority_write",
             Self::SizeStateUnreadable => "size_state_unreadable",
@@ -3161,7 +3371,7 @@ impl FoldRetainReason {
     /// Whether this reason represents an **incomplete input** rather than a scheduling
     /// outcome. Only these increment `staged_fold_incomplete_total`.
     pub(crate) fn is_incompleteness(&self) -> bool {
-        !matches!(self, Self::NoShardAvailable)
+        !matches!(self, Self::NoShardAvailable | Self::SupersededByLaterVisit)
     }
 }
 
@@ -4621,12 +4831,22 @@ impl StagedShardCheckpoint {
     }
 
     /// When the visit behind this figure began, for the removal debit's reader rule. A document
-    /// without `staged_visit_started_at` reads as its install time, which is no earlier.
+    /// without `staged_visit_started_at` reads as its install time, which is no earlier. A visit
+    /// start beyond the clock-skew allowance ([`visit_start_is_beyond_clock_skew`]) is read as
+    /// absent too, and so is an install time beyond it (a peer whose clock runs fast stamps both
+    /// from that clock). With neither trusted the figure reads as 0, no later than any removal,
+    /// so a far-future value written by a peer cannot suppress every removal debit until real
+    /// time passes it.
     fn visit_started_at(&self) -> u64 {
-        if self.staged_visit_started_at != 0 {
+        let now = now_nanos();
+        if self.staged_visit_started_at != 0
+            && !visit_start_is_beyond_clock_skew(self.staged_visit_started_at, now)
+        {
             self.staged_visit_started_at
-        } else {
+        } else if !visit_start_is_beyond_clock_skew(self.staged_scanned_at, now) {
             self.staged_scanned_at
+        } else {
+            0
         }
     }
 
@@ -4859,11 +5079,35 @@ const CHECKPOINT_LOCK_SKIPS_RECHECK: bool = false;
 /// any other shard. A damaged document is replaced only under the lock: when the lock cannot be
 /// taken the install returns an error, the shard retains, and the document stays for a later
 /// visit, so readers keep reporting the figure as unknown.
+///
+/// # Installs are monotone in visit start
+///
+/// A document under the lock whose `staged_visit_started_at` is later than this checkpoint's came
+/// from a visit that began after this one, so this visit's reads are the older ones and it is not
+/// installed ([`CheckpointInstall::Superseded`]). Two visits of one shard can overlap: the claim is
+/// last-writer-wins between instances and never `Busy` for its own instance, so a background fold
+/// pass and a staging pass's re-fold in one process can both be inside one shard. Without this,
+/// the earlier visit installed last, over a figure that had already left a removed object out.
+/// The remover's own removal-debit entry is dropped once its own install began at or after the
+/// removal (`OWN_INSTALLS`), and the reader stops applying an entry once the installed visit began
+/// after it, so the earlier visit's figure counted the object's bytes with no debit subtracting
+/// them until the shard's next install.
+///
+/// With the refusal, the document on disk always began at or after every install this instance
+/// noted, so an entry dropped as inert to an own install is inert to the document too, on one
+/// clock. A visit start of `0` (a document written before the field existed, or by
+/// [`StagedShardCheckpoint::unfolded_for`]) refuses nothing, which is today's behaviour for it.
+///
+/// A visit start more than [`crate::st_size_fold::AGGREGATE_CLOCK_SKEW_SECS`] ahead of this
+/// process's clock is read as absent and refuses nothing either
+/// ([`visit_start_is_beyond_clock_skew`]). A peer whose clock runs fast, or a corrupt or
+/// tampered document, would otherwise make every later visit of the shard
+/// [`FoldRetainReason::SupersededByLaterVisit`] until real time passed the value.
 fn install_preserving_foreign_fields(
     cache_dir: &Path,
     mut checkpoint: StagedShardCheckpoint,
     replace_damaged: bool,
-) -> std::io::Result<()> {
+) -> std::io::Result<CheckpointInstall> {
     let fallback_other = checkpoint.other.clone();
     // Held until the end of the function, which is after the install.
     let lock = lock_checkpoint_document(cache_dir, &checkpoint.shard());
@@ -4875,9 +5119,22 @@ fn install_preserving_foreign_fields(
     }
     if replace_damaged && keep_damaged_checkpoint_bytes(cache_dir, &checkpoint.shard())? {
         checkpoint.other = fallback_other;
-        return checkpoint.install(cache_dir);
+        return checkpoint
+            .install(cache_dir)
+            .map(|()| CheckpointInstall::Installed);
     }
     checkpoint.other = match StagedShardCheckpoint::load(cache_dir, &checkpoint.shard()) {
+        Ok(Some(current))
+            if current.staged_visit_started_at > checkpoint.staged_visit_started_at
+                && !visit_start_is_beyond_clock_skew(
+                    current.staged_visit_started_at,
+                    now_nanos(),
+                ) =>
+        {
+            return Ok(CheckpointInstall::Superseded {
+                installed_visit_started_at: current.staged_visit_started_at,
+            });
+        }
         Ok(Some(current)) => current.other,
         // No document under the lock: none of its foreign fields exist on disk. The pass's
         // earlier copy may be a document the `st_size` fold reaped since, and carrying it
@@ -4894,7 +5151,26 @@ fn install_preserving_foreign_fields(
             fallback_other
         }
     };
-    checkpoint.install(cache_dir)
+    checkpoint
+        .install(cache_dir)
+        .map(|()| CheckpointInstall::Installed)
+}
+
+/// Whether a checkpoint's `staged_visit_started_at` lies more than
+/// [`crate::st_size_fold::AGGREGATE_CLOCK_SKEW_SECS`] ahead of `now_nanos`, the allowance the
+/// `st_size` aggregate's readers give a writer whose clock runs ahead of theirs.
+fn visit_start_is_beyond_clock_skew(visit_started_at: u64, now_nanos: u64) -> bool {
+    let allowance = crate::st_size_fold::AGGREGATE_CLOCK_SKEW_SECS.saturating_mul(1_000_000_000);
+    visit_started_at > now_nanos.saturating_add(allowance)
+}
+/// What [`install_preserving_foreign_fields`] did with a visit's checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckpointInstall {
+    /// The checkpoint is on disk.
+    Installed,
+    /// Not installed: the document under the lock came from a visit that began later, at
+    /// `installed_visit_started_at`.
+    Superseded { installed_visit_started_at: u64 },
 }
 
 /// Hostname component for a shared-volume temp path, matching the `write_atomic` scheme
@@ -6115,20 +6391,39 @@ async fn run_staged_fold_scoped(
             staged_fold_cut,
             other,
         };
-        if let Err(e) = install_preserving_foreign_fields(
+        match install_preserving_foreign_fields(
             cache_dir,
             checkpoint.clone(),
             damaged.contains(shard),
         ) {
-            warn!(
-                "Staged fold: could not install the checkpoint for shard {}: {}. That \
-                 shard's previous figure and cut are both still on disk.",
-                shard, e
-            );
-            summary
-                .retained
-                .push((shard.clone(), FoldRetainReason::CheckpointWriteFailed));
-            return retain_with(FoldRetainReason::CheckpointWriteFailed, summary);
+            Ok(CheckpointInstall::Installed) => {}
+            // A later visit's figure is on disk. This visit keeps its dirty marks, because it
+            // never reaches `clear_dirty_mark`, and the pass goes on to the next shard.
+            Ok(CheckpointInstall::Superseded {
+                installed_visit_started_at,
+            }) => {
+                info!(
+                    "Staged fold: shard {}'s checkpoint is from a visit that began after this \
+                     one ({} ns against {} ns), so this visit's older reads are not installed; \
+                     the shard keeps that figure.",
+                    shard, installed_visit_started_at, visit_started_nanos
+                );
+                summary
+                    .retained
+                    .push((shard.clone(), FoldRetainReason::SupersededByLaterVisit));
+                continue;
+            }
+            Err(e) => {
+                warn!(
+                    "Staged fold: could not install the checkpoint for shard {}: {}. That \
+                     shard's previous figure and cut are both still on disk.",
+                    shard, e
+                );
+                summary
+                    .retained
+                    .push((shard.clone(), FoldRetainReason::CheckpointWriteFailed));
+                return retain_with(FoldRetainReason::CheckpointWriteFailed, summary);
+            }
         }
         let visit_elapsed = started.elapsed();
         record_shard_duration(visit_elapsed);
@@ -6158,10 +6453,17 @@ async fn run_staged_fold_scoped(
     }
 
     // A shard-scoped retain does not end the pass, so it has to be reported at the end. The
-    // FIRST one in visit order is the reason the pass carries, because it is the one whose WARN
-    // the operator has already seen and because a stable choice keeps `retain_reason()` a
-    // function of the state rather than of the ordering's tail.
-    let shard_scoped_retain = summary.retained.first().map(|(_, reason)| *reason);
+    // FIRST incompleteness in visit order is the reason the pass carries, because it is the one
+    // whose WARN the operator has already seen and because a stable choice keeps
+    // `retain_reason()` a function of the state rather than of the ordering's tail. A superseded
+    // shard is not one: the figure on disk is the newer one, so like a busy shard it does not
+    // retain a pass that installed others, and it must not hide a later shard's incompleteness
+    // from `staged_fold_incomplete_total`.
+    let shard_scoped_retain = summary
+        .retained
+        .iter()
+        .map(|(_, reason)| *reason)
+        .find(FoldRetainReason::is_incompleteness);
 
     if summary.installed.is_empty() {
         // A shard that refused its own ledger read outranks "nothing to visit": the pass really
@@ -6169,6 +6471,10 @@ async fn run_staged_fold_scoped(
         // `staged_fold_incomplete_total`, so reporting it here would lose the signal entirely.
         if let Some(reason) = shard_scoped_retain {
             return retain_with(reason, summary);
+        }
+        // Every visited shard was superseded by a later visit. Not an incompleteness either.
+        if !summary.retained.is_empty() {
+            return retain_with(FoldRetainReason::SupersededByLaterVisit, summary);
         }
         // Every candidate shard was claimed by a peer, or there was nothing to visit. Not an
         // incompleteness — see `FoldRetainReason::NoShardAvailable`.
@@ -6953,12 +7259,17 @@ pub(crate) async fn read_gauge_inputs(
     cache_dir: &Path,
 ) -> (PendingReadOutcome, ShardCheckpointSet) {
     let mut pending = PendingStore::new(cache_dir.to_path_buf()).read_all().await;
+    let mut stale = Vec::new();
     if pending.is_complete() {
-        pending.removal_debits = read_removal_debits(cache_dir).await;
+        let (debits, documents) = read_removal_debits(cache_dir).await;
+        pending.removal_debits = debits;
+        stale = documents;
     }
     #[cfg(test)]
     run_gauge_between_reads_hook(cache_dir).await;
     let checkpoints = read_shard_checkpoints_bounded(cache_dir).await;
+    let watermark = note_rotation_watermark(cache_dir, &pending, &checkpoints);
+    retire_settled_debit_documents(&stale, &pending, &checkpoints, watermark);
     (pending, checkpoints)
 }
 
@@ -7213,9 +7524,11 @@ pub(crate) async fn with_collection_figure<F: std::future::Future>(
 ///
 /// A scrape's `F` and pending term are at most one refresh behind: the expired figure is served
 /// once, the refresh installs a fresh one, and the next scrape reads that. A poller waiting for the
-/// staged figure to move sees it one read later than before, not a 60 s collection later. Its `P`
-/// is as old as the last kept walk: at most one `metrics.collection_interval`, the same `P` the
-/// `cache.in_progress_part_bytes` field serves.
+/// staged figure to move sees it one read later than before, not a 60 s collection later. That
+/// holds after a deciding derivation too: a refresh whose `F` and pending read is newer replaces a
+/// memo no decider accepts any more ([`scrape_refresh_replaces`]). Its `P` is as old as the last
+/// kept walk: one `metrics.collection_interval` plus one collector derivation at most on a
+/// write-idle proxy, the same `P` the `cache.in_progress_part_bytes` field serves.
 ///
 /// Task-local rather than a parameter so the scope reaches through `CacheManager` without widening
 /// every signature between the scrape and the memo. A task-local does not cross `tokio::spawn`, so
@@ -7698,6 +8011,14 @@ async fn joined_derivation(cache_dir: &Path, join: Join) -> DerivedFigures {
 /// own walk, which keeps the walk every deciding derivation composes `P` from fresh.
 pub(crate) async fn collector_derivation(cache_dir: &Path) -> CollectorInputs {
     let tag = dir_tag(cache_dir);
+    #[cfg(test)]
+    {
+        *COLLECTOR_DERIVATION_STARTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(tag)
+            .or_insert(0) += 1;
+    }
     let generation = authority_generation(tag);
     let handle = {
         let mut map = AUTHORITY_DERIVATIONS
@@ -7913,8 +8234,10 @@ fn last_complete_after(
 /// which re-derives with a walk of its own exactly as before; a scrape keeps serving it until
 /// `derived_at_secs` expires.
 ///
-/// Never replaces a memo whose `taken_at_secs` is newer, so a scrape cannot push a deciding
-/// reader's fresher `P` out.
+/// Replaces the memo when [`scrape_refresh_replaces`] says so: when no input of the memo is
+/// newer, or when the memo's `F` and pending term were read before this refresh's and no deciding
+/// reader would accept the memo any more. So a scrape cannot push out a memo a decider still
+/// accepts, and a decider's figure does not stay on every scrape until the next collector walk.
 ///
 /// `None` when this process has kept no walk yet: there is no `P` to pair with, and the caller
 /// serves the incumbent fallback. Nothing is installed then.
@@ -7941,10 +8264,9 @@ async fn rederive_authority_snapshot_from_kept_walk(
     };
 
     if let Ok(mut map) = AUTHORITY_SNAPSHOT.lock() {
-        if let Some(current) = map
-            .get_mut(&tag)
-            .filter(|current| current.taken_at_secs > taken_at_secs)
-        {
+        if let Some(current) = map.get_mut(&tag).filter(|current| {
+            !scrape_refresh_replaces(current, taken_at_secs, now_secs, unix_secs())
+        }) {
             // Not installed, but a complete figure newer than the entry's last one still is.
             current.last_complete = last_complete_after(Some(current), fresh, taken_at_secs);
         } else {
@@ -7978,6 +8300,30 @@ async fn rederive_authority_snapshot_from_kept_walk(
         log_staging_figure_unknown(unknown_for);
     }
     fresh
+}
+
+/// Whether a scrape's refresh replaces `current`: its `P` is dated `taken_at_secs` (the start of
+/// the walk it came from) and its `F` and pending term were read from `derived_at_secs`.
+///
+/// Either arm suffices:
+///
+/// - **No input of `current` is newer** (`current.taken_at_secs <= taken_at_secs`).
+/// - **`current`'s `F` and pending term are older, and no decider accepts it at `now_secs`.** A
+///   deciding derivation dates its memo by its own start, which is later than the walk its `P` is
+///   composed on, so by the first arm alone no refresh installed after any deciding derivation,
+///   and every scrape served that decider's figure until the next collector walk began: a credit
+///   or a debit written after the decider stayed off `/metrics` for up to one collection gap.
+///   Deciders lose nothing by the second arm: the memo installed holds the refresh's walk-dated
+///   `taken_at_secs`, which [`AuthoritySnapshot::fresh_for_decider`] reads as it always has, and
+///   a memo a decider still accepts is never replaced.
+fn scrape_refresh_replaces(
+    current: &AuthoritySnapshot,
+    taken_at_secs: u64,
+    derived_at_secs: u64,
+    now_secs: u64,
+) -> bool {
+    current.taken_at_secs <= taken_at_secs
+        || (current.derived_at_secs < derived_at_secs && !current.fresh_for_decider(now_secs))
 }
 
 /// A one-shot action a test runs between [`staged_authority_figure_uncached`]'s two shared-volume
@@ -8134,10 +8480,13 @@ async fn derive_figures(
     if !pending.is_complete() {
         return DerivedFigures::default();
     }
-    pending.removal_debits = read_removal_debits(cache_dir).await;
+    let (debits, stale) = read_removal_debits(cache_dir).await;
+    pending.removal_debits = debits;
     #[cfg(test)]
     run_authority_between_reads_hook(cache_dir).await;
     let checkpoints = read_shard_checkpoints_bounded(cache_dir).await;
+    let watermark = note_rotation_watermark(cache_dir, &pending, &checkpoints);
+    retire_settled_debit_documents(&stale, &pending, &checkpoints, watermark);
     let count = staged_range_count_of(&pending, &checkpoints);
     let count_debit = pending.applied_debit(&checkpoints).ranges;
     let weights = checkpoints
@@ -8262,7 +8611,128 @@ fn age_secs(scanned_at_nanos: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Install `peer_ahead_nanos` ahead of now as the shard's document, then try to install a
+    /// visit that began now over it. Returns the outcome and the byte sum left on disk (7 for
+    /// the peer's document, 11 for this visit's).
+    fn install_over_a_peer_visit_ahead_by(peer_ahead_nanos: u64) -> (CheckpointInstall, u64) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let shard = Shard::new("skew", "ab");
+        let now = now_nanos();
+        let mut peer = StagedShardCheckpoint::empty(&shard);
+        peer.staged_visit_started_at = now + peer_ahead_nanos;
+        peer.staged_scanned_at = now;
+        peer.staged_byte_sum = 7;
+        peer.install(dir).unwrap();
+        let mut own = StagedShardCheckpoint::empty(&shard);
+        own.staged_visit_started_at = now;
+        own.staged_scanned_at = now;
+        own.staged_byte_sum = 11;
+        let outcome = install_preserving_foreign_fields(dir, own, false).unwrap();
+        let on_disk = StagedShardCheckpoint::load(dir, &shard).unwrap().unwrap();
+        (outcome, on_disk.staged_byte_sum)
+    }
+    /// A peer-written `staged_visit_started_at` a day ahead of this process's clock (a peer
+    /// whose clock runs fast, a corrupt or tampered document) is read as absent by the
+    /// monotone install refusal, so a visit that began now replaces the document.
+    ///
+    /// RED SIDE: with the refusal comparing the raw value, the install is `Superseded` and the
+    /// day-ahead document stays, as it would for every later visit until real time passed it.
+    #[test]
+    fn a_visit_start_a_day_ahead_does_not_refuse_the_install() {
+        let (outcome, on_disk) = install_over_a_peer_visit_ahead_by(86_400 * 1_000_000_000);
+        println!("day ahead: outcome={outcome:?} on_disk_byte_sum={on_disk}");
+        assert_eq!(
+            outcome,
+            CheckpointInstall::Installed,
+            "A FAR-FUTURE VISIT START FROZE THE SHARD: the install was refused and the peer's \
+             figure ({on_disk}) stays"
+        );
+        assert_eq!(on_disk, 11);
+    }
+    /// Control: a later visit start within the clock-skew allowance (30 s of 60 s) still
+    /// refuses the earlier visit's install.
+    #[test]
+    fn a_visit_start_within_the_clock_skew_allowance_still_refuses_the_install() {
+        let (outcome, on_disk) = install_over_a_peer_visit_ahead_by(30 * 1_000_000_000);
+        println!("30 s ahead: outcome={outcome:?} on_disk_byte_sum={on_disk}");
+        assert!(
+            matches!(outcome, CheckpointInstall::Superseded { .. }),
+            "a visit start 30 s ahead must still refuse: {outcome:?}"
+        );
+        assert_eq!(on_disk, 7);
+    }
 
+    /// The removal debit applied to a shard whose checkpoint was installed (scanned) ten
+    /// seconds before the removal and names a visit start `visit_ahead_nanos` ahead of now.
+    fn applied_debit_bytes_with_visit_ahead_by(visit_ahead_nanos: u64) -> u64 {
+        applied_debit_bytes_with_clocks(visit_ahead_nanos, None)
+    }
+    /// As above, with `scanned_ahead_nanos` set, the install time is that far ahead of now
+    /// instead of ten seconds before the removal.
+    fn applied_debit_bytes_with_clocks(
+        visit_ahead_nanos: u64,
+        scanned_ahead_nanos: Option<u64>,
+    ) -> u64 {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let shard = Shard::new("debit", "ab");
+        let now = now_nanos();
+        let mut checkpoint = StagedShardCheckpoint::empty(&shard);
+        checkpoint.staged_visit_started_at = now + visit_ahead_nanos;
+        checkpoint.staged_scanned_at = match scanned_ahead_nanos {
+            Some(ahead) => now + ahead,
+            None => now - 10_000_000_000,
+        };
+        checkpoint.staged_byte_sum = 10_000;
+        checkpoint.staged_range_count = 10;
+        checkpoint.install(dir).unwrap();
+        PendingReadOutcome {
+            removal_debits: vec![RemovalDebitEntry {
+                bucket: "debit".to_string(),
+                l1: "ab".to_string(),
+                removed_at_unix_nanos: now,
+                bytes: 4_000,
+                ranges: 4,
+            }],
+            ..Default::default()
+        }
+        .applied_debit(&read_shard_checkpoints(dir))
+        .bytes
+    }
+    /// A checkpoint whose visit start is a day ahead of this process's clock (a peer whose
+    /// clock runs fast, a corrupt or tampered document) is read as absent by the removal-debit
+    /// reader, so a removal after its install still debits the shard.
+    ///
+    /// RED SIDE: with the reader comparing the raw `staged_visit_started_at`, the debit is
+    /// suppressed (0 applied) and the figure stays over-counted until the next install.
+    #[test]
+    fn a_visit_start_a_day_ahead_does_not_suppress_a_removal_debit() {
+        assert_eq!(
+            applied_debit_bytes_with_visit_ahead_by(86_400 * 1_000_000_000),
+            4_000
+        );
+    }
+    /// A peer whose clock runs a day fast stamps `staged_scanned_at` and
+    /// `staged_visit_started_at` from it, so the install-time fallback is beyond the allowance
+    /// too. Both are read as absent and the removal still debits the shard.
+    ///
+    /// RED SIDE: with the fallback to `staged_scanned_at` unbounded, the debit is suppressed
+    /// (0 applied).
+    #[test]
+    fn a_visit_start_and_install_time_a_day_ahead_do_not_suppress_a_removal_debit() {
+        let day = 86_400 * 1_000_000_000;
+        assert_eq!(applied_debit_bytes_with_clocks(day, Some(day)), 4_000);
+    }
+    /// Control: a visit start within the clock-skew allowance (30 s of 60 s) is trusted, so the
+    /// debit is inert as before.
+    #[test]
+    fn a_visit_start_within_the_clock_skew_allowance_still_makes_a_removal_debit_inert() {
+        assert_eq!(
+            applied_debit_bytes_with_visit_ahead_by(30 * 1_000_000_000),
+            0
+        );
+    }
     /// A checkpoint lock file unlinked between the caller's open and its `flock` (a reap of the
     /// shard) must not leave the caller holding an inode the path no longer names: a later
     /// opener of the path would lock a fresh inode and both would hold the lock.
@@ -10433,7 +10903,7 @@ mod tests {
         .0
     }
 
-    /// W1040 (b): a dead owner whose ledger file in the shard the listing could not `stat` keeps
+    /// A dead owner whose ledger file in the shard the listing could not `stat` keeps
     /// its cut there and its `.pending`. The file is a symlink to itself, which `stat` answers
     /// with `ELOOP` whoever runs the test, root included: a stand-in for a transient `EACCES` or
     /// `ESTALE` on the shared volume.
@@ -10493,7 +10963,7 @@ mod tests {
         assert!(peer.exists(), "the dead owner's .pending was removed");
     }
 
-    /// W1040 (b2): a dead owner whose ledger file in the shard holds no header and no
+    /// A dead owner whose ledger file in the shard holds no header and no
     /// seq-bearing line (a file created and never written) is absent from a COMPLETE read's
     /// seqs, but the file is there: its cut stays and its `.pending` is kept. The read is
     /// complete, so only the direct `stat` of the owner's ledger path decides this case.
@@ -10545,7 +11015,7 @@ mod tests {
         assert!(peer.exists(), "the dead owner's .pending was removed");
     }
 
-    /// W1040 F1: a dead owner with no ledger file in a shard whose ledger directory exists and
+    /// A dead owner with no ledger file in a shard whose ledger directory exists and
     /// holds another instance's file (the state after the owner's header-only file was reaped
     /// while another instance still writes the shard) has its cut advanced and its `.pending`
     /// retired. The directory exists, so only `ledger_file_confirmed_absent`'s `lstat` of the
@@ -15745,7 +16215,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
             release_tx.send(()).unwrap();
         });
-        let read = read_removal_debits(&dir).await;
+        let read = read_removal_debits(&dir).await.0;
         releaser.join().unwrap();
         flusher.join().unwrap();
         FLUSH_HOOKS.lock().unwrap().remove(&dir_tag(&dir));
@@ -15795,7 +16265,8 @@ mod tests {
             read_removal_debits(&dir),
         )
         .await
-        .expect("the read must return");
+        .expect("the read must return")
+        .0;
         READ_BETWEEN_HOOKS.lock().unwrap().remove(&dir_tag(&dir));
         assert!(
             fired.load(Ordering::SeqCst),
@@ -15852,7 +16323,8 @@ mod tests {
             read_removal_debits(&dir),
         )
         .await
-        .expect("the read must return while the flush is stalled");
+        .expect("the read must return while the flush is stalled")
+        .0;
         let waited = started.elapsed();
         release_tx.send(()).unwrap();
         flusher.join().unwrap();
@@ -16015,7 +16487,7 @@ mod tests {
             .applied_debit(&read_shard_checkpoints(dir))
         };
         assert!(
-            read_removal_debits(dir).await.is_empty(),
+            read_removal_debits(dir).await.0.is_empty(),
             "a volume with no staged_debits/ directory reads as nothing to debit"
         );
         let shard = Shard::new("bucket", "3c");
@@ -16030,7 +16502,7 @@ mod tests {
             ("hostB:2", 1)
         );
         assert_eq!(
-            applied(read_removal_debits(dir).await),
+            applied(read_removal_debits(dir).await.0),
             AppliedDebit {
                 bytes: 4_000,
                 ranges: 4
@@ -16041,7 +16513,7 @@ mod tests {
         // A second instance's debit larger than what is left: the shard is clamped at zero.
         record_shard_debit_for_tests(dir, "hostC:3", "bucket", "3c", 50_000, 50, None);
         assert_eq!(
-            applied(read_removal_debits(dir).await),
+            applied(read_removal_debits(dir).await.0),
             AppliedDebit {
                 bytes: 10_000,
                 ranges: 10
@@ -16052,7 +16524,7 @@ mod tests {
         // The owner's install of the shard, from a visit that began after both removals.
         fold_installed_for_tests(dir, "hostB:2", "bucket", "3c", 6_000, 6);
         assert_eq!(
-            applied(read_removal_debits(dir).await),
+            applied(read_removal_debits(dir).await.0),
             AppliedDebit::default(),
             "every entry is inert once the shard's checkpoint began its visit after the removal"
         );
@@ -16090,7 +16562,7 @@ mod tests {
             serde_json::to_string(&stale).unwrap(),
         )
         .unwrap();
-        let read = read_removal_debits(dir).await;
+        let read = read_removal_debits(dir).await.0;
         assert!(
             stale_path.exists() && read.iter().filter(|e| e.l1 == "4d").count() == 1,
             "a recently written document is kept; a temp and a foreign schema are not read: {read:?}"
@@ -16104,10 +16576,20 @@ mod tests {
                     - std::time::Duration::from_secs(RECLAIM_DOCUMENT_MAX_AGE_SECS * 3),
             )
             .unwrap();
-        assert!(read_removal_debits(dir).await.iter().all(|e| e.l1 != "4d"));
+        let (pending, _) = read_gauge_inputs(dir).await;
+        assert!(
+            pending.removal_debits.iter().any(|e| e.l1 == "4d"),
+            "the derivation that removes the document still applies it"
+        );
+        assert!(read_removal_debits(dir)
+            .await
+            .0
+            .iter()
+            .all(|e| e.l1 != "4d"));
         assert!(
             !stale_path.exists(),
-            "a reader removes a document whose mtime and every entry are past twice the age bound"
+            "a reader removes a document whose mtime and every entry are past twice the age bound \
+             and whose shard has no checkpoint and no credit"
         );
     }
 
@@ -16923,7 +17405,7 @@ mod tests {
                     installed(
                         &run_staged_fold_over_shards(&hook_dir, &hook_a, "host:1", &only_s2).await,
                     );
-                    // A scoped pass's GC reads its own shards' cuts only (W1034), so host:1's
+                    // A scoped pass's GC reads its own shards' cuts only, so host:1's
                     // records of S, which host:2's install covers, are dropped by a GC over the
                     // whole set, as host:1's next periodic pass makes.
                     PendingStore::new(hook_dir.clone())
@@ -17042,7 +17524,7 @@ mod tests {
                     installed(
                         &run_staged_fold_over_shards(&hook_dir, &hook_a, "host:1", &only_s2).await,
                     );
-                    // A scoped pass's GC reads its own shards' cuts only (W1034), so host:1's
+                    // A scoped pass's GC reads its own shards' cuts only, so host:1's
                     // records of S, which host:2's install covers, are dropped by a GC over the
                     // whole set, as host:1's next periodic pass makes.
                     PendingStore::new(hook_dir.clone())
@@ -17277,7 +17759,7 @@ mod tests {
         }
     }
 
-    // ── Per-visit sampling (ADAPT-U4, § 16.6.13 K2) ─────────────────────────────────────────
+    // ── Per-visit sampling (§ 16.6.13 K2) ─────────────────────────────────────────
     // These test the RECORDING, not the controller's decision: one shard visited once gives one
     // sample, below the controller's 3-sample threshold.
 
@@ -17845,6 +18327,477 @@ mod one_derivation_tests {
             fresh.map(|f| f.resident_staged_bytes),
             Some(8192),
             "the post-lock read must see the checkpoint as it is after the earlier derivation began"
+        );
+    }
+}
+
+/// A scrape's refresh after a deciding derivation.
+#[cfg(test)]
+mod scrape_refresh_dating_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn memo(dir: &Path) -> AuthoritySnapshot {
+        *AUTHORITY_SNAPSHOT
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&dir_tag(dir))
+            .expect("fixture: a memo for the directory")
+    }
+
+    fn last_attempt_at_secs(dir: &Path) -> u64 {
+        AUTHORITY_ATTEMPTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&dir_tag(dir))
+            .map_or(0, |r| r.last_attempt_at_secs)
+    }
+
+    async fn scrape(dir: &Path) -> Option<u64> {
+        as_scrape(staged_authority_figure(dir))
+            .await
+            .map(|f| f.resident_staged_bytes)
+    }
+
+    async fn refresh_settled(dir: &Path) {
+        let tag = dir_tag(dir);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while AUTHORITY_REFRESH_INFLIGHT
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&tag)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the scrape's refresh did not finish within 30 s"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A decider derives after the last kept walk began, a removal is debited after it, and a
+    /// scrape finds the decider's memo past the scrape TTL. The scrape's refresh reads the debit,
+    /// and the next scrape must publish it. Deciders keep reading the walk-dated memo by their own
+    /// bound.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scrape_refresh_after_a_deciding_derivation_publishes_a_later_debit() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let shard = Shard::new("scrape-bucket", "01");
+        fold_installed_for_tests(dir, "host:1", &shard.bucket, &shard.l1, 1_000_000, 1);
+        // The collector's kept walk, three seconds before the decider.
+        let _ = crate::signed_put_handler::observe_in_progress(dir, Duration::ZERO).await;
+        crate::signed_put_handler::age_last_in_progress_walk_for_tests(dir, Duration::from_secs(3));
+        let walks = crate::signed_put_handler::in_progress_walks_for_tests(dir);
+        let decided = staged_authority_figure(dir)
+            .await
+            .expect("the decider derives a figure");
+        assert_eq!(decided.resident_staged_bytes, 1_000_000);
+        assert_eq!(
+            crate::signed_put_handler::in_progress_walks_for_tests(dir),
+            walks,
+            "fixture: the decider composed on the kept walk instead of walking"
+        );
+        // Past the scrape TTL, with the decider still dated after the walk.
+        let past = AUTHORITY_SNAPSHOT_TTL_SECS + 1;
+        assert!(age_authority_snapshot_for_tests(dir, past));
+        crate::signed_put_handler::age_last_in_progress_walk_for_tests(
+            dir,
+            Duration::from_secs(past),
+        );
+        let decider_memo = memo(dir);
+        // A removal after the decider's derivation. It expires no memo, as a pending credit or a
+        // flushed debit does not.
+        accumulate_removal(
+            dir,
+            "host:1",
+            shard.clone(),
+            StagedRemoval {
+                bytes: 400_000,
+                ranges: 1,
+            },
+        );
+        let scrape_at = unix_secs();
+        assert_eq!(
+            scrape(dir).await,
+            Some(1_000_000),
+            "fixture: the first scrape serves the expired memo"
+        );
+        refresh_settled(dir).await;
+        assert!(
+            last_attempt_at_secs(dir) >= scrape_at,
+            "fixture: the scrape's refresh ran a derivation"
+        );
+        let second = scrape(dir).await;
+        println!(
+            "scrape refresh after a decider: second_scrape={second:?} decider_taken_at={} \
+             memo_taken_at={}",
+            decider_memo.taken_at_secs,
+            memo(dir).taken_at_secs
+        );
+        assert_eq!(
+            second,
+            Some(600_000),
+            "FROZEN: the scrape after the refresh still publishes the deciding derivation's \
+             figure, without the 400,000-byte debit written after it"
+        );
+        let after = memo(dir);
+        assert!(
+            after.taken_at_secs < decider_memo.taken_at_secs,
+            "the refresh's memo is dated by its walk ({}), before the decider ({})",
+            after.taken_at_secs,
+            decider_memo.taken_at_secs
+        );
+        assert!(
+            !after.fresh_for_decider(unix_secs()),
+            "a decider must not accept a memo whose walk is past its bound"
+        );
+        assert_eq!(
+            staged_authority_figure(dir)
+                .await
+                .map(|f| f.resident_staged_bytes),
+            Some(600_000),
+            "a decider re-derives and reads the debit itself"
+        );
+    }
+}
+
+/// A removal debit leaves its document only once no shard can still need it, never on
+/// wall-clock age alone, and a document no checkpoint makes inert still leaves within a rotation.
+#[cfg(test)]
+mod removal_debit_survival_tests {
+    use super::*;
+    use std::time::Duration;
+
+    const OBJECT_BYTES: u64 = 8_388_687;
+    /// A stop of every proxy sharing the volume for 67 h, past both the owner's
+    /// floor (24.25 h) and the reader's (48.5 h).
+    const DOWNTIME: Duration = Duration::from_secs(241_200);
+    const SECOND: u64 = 1_000_000_000;
+
+    fn install_checkpoint(dir: &Path, shard: &Shard, bytes: u64, visit_started: u64, scanned: u64) {
+        let mut c = StagedShardCheckpoint::empty(shard);
+        c.staged_byte_sum = bytes;
+        c.staged_range_count = u64::from(bytes > 0);
+        c.staged_visit_started_at = visit_started;
+        c.staged_scanned_at = scanned;
+        c.staged_scanned_by = "ip-peer:1".to_string();
+        c.install(dir).unwrap();
+    }
+
+    fn install_debits(
+        dir: &Path,
+        instance: &str,
+        entries: Vec<RemovalDebitEntry>,
+        written: SystemTime,
+    ) {
+        RemovalDebitDocument {
+            schema: REMOVAL_DEBIT_SCHEMA,
+            instance_id: instance.to_string(),
+            entries,
+        }
+        .install(dir)
+        .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(RemovalDebitDocument::path(dir, instance))
+            .unwrap()
+            .set_modified(written)
+            .unwrap();
+    }
+
+    fn entry(shard: &Shard, removed_at: u64) -> RemovalDebitEntry {
+        RemovalDebitEntry {
+            bucket: shard.bucket.clone(),
+            l1: shard.l1.clone(),
+            removed_at_unix_nanos: removed_at,
+            bytes: OBJECT_BYTES,
+            ranges: 1,
+        }
+    }
+
+    /// `.meta` files under `dir`: the staged objects a walk of the volume finds.
+    fn meta_files(dir: &Path) -> usize {
+        let Ok(listing) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        listing
+            .filter_map(|e| e.ok())
+            .map(|e| {
+                let path = e.path();
+                if path.is_dir() {
+                    meta_files(&path)
+                } else {
+                    usize::from(path.extension().is_some_and(|x| x == "meta"))
+                }
+            })
+            .sum()
+    }
+
+    /// One shard's checkpoint still holds an object removed `downtime` ago (its visit began a
+    /// minute before the removal), and the stopped remover's document is as old. The figure must
+    /// read the walk's value, 0, and the document must stay until a visit that began after the
+    /// removal; then the next derivation removes it.
+    ///
+    /// RED SIDE (3.1.1 without the fix): at 241,200 s `read_published_removal_debits` removes the document on
+    /// age alone and the figure counts the removed object again.
+    #[tokio::test]
+    async fn a_removal_debit_outlived_by_downtime_applies_until_its_shard_is_visited() {
+        assert!(
+            DOWNTIME.as_secs() > 2 * RECLAIM_DOCUMENT_MAX_AGE_SECS,
+            "fixture: the stop must outlast the reader's age floor"
+        );
+        for downtime in [Duration::from_secs(3_600), DOWNTIME] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let dir = tmp.path();
+            let shard = Shard::new("survival-bucket", "ab");
+            let instance = "ip-stopped:7701";
+            let removed_at = now_nanos() - downtime.as_nanos() as u64;
+            install_checkpoint(
+                dir,
+                &shard,
+                OBJECT_BYTES,
+                removed_at - 60 * SECOND,
+                removed_at - 30 * SECOND,
+            );
+            install_debits(
+                dir,
+                instance,
+                vec![entry(&shard, removed_at)],
+                SystemTime::now() - downtime,
+            );
+            let walk = meta_files(dir) as u64 * OBJECT_BYTES;
+            let figure = published_figure_for_tests(dir).await;
+            let kept = RemovalDebitDocument::path(dir, instance).exists();
+            println!(
+                "survival reader downtime={}s walk={walk} figure={figure:?} debit_document_kept={kept}",
+                downtime.as_secs()
+            );
+            assert_eq!(
+                figure,
+                Some(walk),
+                "R11: THE REMOVED OBJECT IS COUNTED AGAIN: after {} s with every proxy stopped the \
+                 stopped instance's debit document was dropped while its shard's checkpoint still \
+                 predates the removal",
+                downtime.as_secs()
+            );
+            assert!(
+                kept,
+                "the debit document must stay while its shard is unvisited"
+            );
+
+            install_checkpoint(dir, &shard, 0, now_nanos(), now_nanos());
+            let figure = published_figure_for_tests(dir).await;
+            let kept = RemovalDebitDocument::path(dir, instance).exists();
+            println!(
+                "survival reader downtime={}s after the visit: figure={figure:?} debit_document_kept={kept}",
+                downtime.as_secs()
+            );
+            assert_eq!(figure, Some(0));
+            assert_eq!(
+                kept,
+                downtime < DOWNTIME,
+                "R9: a stale document whose every entry is inert leaves at the next derivation; a \
+                 recent one stays for its owner"
+            );
+        }
+    }
+
+    /// A proxy restarted after a stop longer than the owner's floor gets its predecessor's pid, so
+    /// its first debit write reads the predecessor's document. The entry for a shard no visit has
+    /// reached since must survive that write, and leave at the owner's next write once a visit has
+    /// covered it and a derivation has seen that visit.
+    ///
+    /// RED SIDE (3.1.1 without the fix): `write_removal_debits_with` drops the entry for being older than
+    /// 87,300 s, and the figure counts the removed object again.
+    #[tokio::test]
+    async fn a_restart_that_reuses_a_stopped_owners_pid_keeps_its_unvisited_debits() {
+        assert!(
+            DOWNTIME.as_secs() > RECLAIM_DOCUMENT_MAX_AGE_SECS,
+            "fixture: the stop must outlast the owner's age floor"
+        );
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let shard = Shard::new("survival-bucket", "ab");
+        let instance = "ip-reused:2703";
+        let removed_at = now_nanos() - DOWNTIME.as_nanos() as u64;
+        install_checkpoint(
+            dir,
+            &shard,
+            OBJECT_BYTES,
+            removed_at - 60 * SECOND,
+            removed_at - 30 * SECOND,
+        );
+        install_debits(
+            dir,
+            instance,
+            vec![entry(&shard, removed_at)],
+            SystemTime::now() - DOWNTIME,
+        );
+        // The restarted process removes an object in another shard before any derivation runs.
+        record_shard_debit_for_tests(dir, instance, "survival-bucket", "cd", 4_096, 1, None);
+        let kept = removal_debit_entries_for_tests(dir, instance)
+            .iter()
+            .any(|e| e.l1 == "ab");
+        let walk = meta_files(dir) as u64 * OBJECT_BYTES;
+        let figure = published_figure_for_tests(dir).await;
+        println!(
+            "survival owner pid reuse: walk={walk} figure={figure:?} predecessor_entry_kept={kept}"
+        );
+        assert_eq!(
+            figure,
+            Some(walk),
+            "R11: THE REMOVED OBJECT IS COUNTED AGAIN: the restarted owner dropped its \
+             predecessor's debit by age while the shard's checkpoint still predates the removal"
+        );
+        assert!(
+            kept,
+            "the predecessor's entry must survive the owner's write"
+        );
+
+        install_checkpoint(dir, &shard, 0, now_nanos(), now_nanos());
+        let _ = published_figure_for_tests(dir).await;
+        record_shard_debit_for_tests(dir, instance, "survival-bucket", "cd", 4_096, 1, None);
+        let left = removal_debit_entries_for_tests(dir, instance);
+        println!("survival owner pid reuse after the visit: entries={left:?}");
+        assert!(
+            left.iter().all(|e| e.l1 != "ab"),
+            "R9: once a visit covered the entry and a derivation saw it, the owner's next write \
+             drops it"
+        );
+    }
+
+    /// A stale document naming a shard no checkpoint will make inert still leaves: at once when
+    /// the shard has no checkpoint and no credit, and once a rotation has passed the removal when
+    /// the shard's checkpoint carries stamps beyond the clock-skew allowance (its visit start reads
+    /// as absent, and the fold's stalest-first order may never reach it). While the rotation has
+    /// not passed the removal, the document stays. The next derivation's figure records the
+    /// trade-off the rotation arm accepts: that shard counts the removed object again until the
+    /// fold revisits it.
+    ///
+    /// RED SIDES: on 3.1.1 without the fix the document leaves on age while no rotation has passed (the kept
+    /// arm). With the fix but without the vacancy and watermark arms of
+    /// `retire_settled_debit_documents`, it never leaves (the removed arms), and the figure after
+    /// the rotation stays 0.
+    #[tokio::test]
+    async fn a_document_no_checkpoint_makes_inert_is_removed_within_one_rotation() {
+        let removed_at = now_nanos() - DOWNTIME.as_nanos() as u64;
+        let written = SystemTime::now() - DOWNTIME;
+        let x = Shard::new("survival-bucket", "ef");
+        let y = Shard::new("survival-bucket", "01");
+        let far = now_nanos() + 10 * 86_400 * SECOND;
+        for (label, x_checkpoint, y_visit, expect_kept, expect_figure_after) in [
+            (
+                "untrusted, no rotation",
+                true,
+                removed_at - 60 * SECOND,
+                true,
+                Some(0),
+            ),
+            (
+                "untrusted, rotation passed",
+                true,
+                now_nanos(),
+                false,
+                Some(OBJECT_BYTES),
+            ),
+            (
+                "no checkpoint, no credit",
+                false,
+                removed_at - 60 * SECOND,
+                false,
+                Some(0),
+            ),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let dir = tmp.path();
+            let instance = "ip-stopped:7703";
+            if x_checkpoint {
+                install_checkpoint(dir, &x, OBJECT_BYTES, far, far);
+            }
+            install_checkpoint(dir, &y, 0, y_visit, y_visit);
+            install_debits(dir, instance, vec![entry(&x, removed_at)], written);
+            let figure = published_figure_for_tests(dir).await;
+            let kept = RemovalDebitDocument::path(dir, instance).exists();
+            let figure_after = published_figure_for_tests(dir).await;
+            println!(
+                "survival bound {label}: figure={figure:?} debit_document_kept={kept} \
+                 figure_after={figure_after:?}"
+            );
+            assert_eq!(
+                figure_after, expect_figure_after,
+                "{label}: the next derivation's figure. Once the rotation passes the removal, the \
+                 shard whose stamps lie beyond the skew allowance counts the removed object again \
+                 until the fold revisits it, the trade-off this bound accepts"
+            );
+            assert_eq!(
+                kept, expect_kept,
+                "{label}: R9 and R11: the document must stay until a rotation passes the removal \
+                 and must leave once it has, or at once when its shard holds nothing it offsets"
+            );
+        }
+    }
+    /// The file server sets a debit document's mtime on its own clock, which may run behind the
+    /// proxy that removed the object by up to the 10 minutes the clock requirement allows. Here it
+    /// runs 300 s behind, and the shard's visit began 120 s before the removal, so the visit does
+    /// not cover it: the debit must keep applying, and the document must stay, until a later visit.
+    ///
+    /// RED SIDE (a 60 s allowance on the mtime): the bounded removal time falls 240 s before the
+    /// stamp, before the visit's start, so the entry reads as settled, the document leaves, and
+    /// the next derivation counts the removed object again.
+    #[tokio::test]
+    async fn a_lagging_file_server_mtime_does_not_settle_a_debit_its_shard_still_needs() {
+        const SERVER_LAG_SECS: u64 = 300;
+        const {
+            assert!(
+                SERVER_LAG_SECS > crate::st_size_fold::AGGREGATE_CLOCK_SKEW_SECS
+                    && SERVER_LAG_SECS < 600,
+                "fixture: the lag must exceed the proxies' 60 s skew allowance and stay within the \
+                 file server's 10 minutes"
+            )
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let shard = Shard::new("survival-bucket", "ab");
+        let instance = "ip-stopped:7704";
+        let removed_at = now_nanos() - DOWNTIME.as_nanos() as u64;
+        install_checkpoint(
+            dir,
+            &shard,
+            OBJECT_BYTES,
+            removed_at - 120 * SECOND,
+            removed_at - 90 * SECOND,
+        );
+        install_debits(
+            dir,
+            instance,
+            vec![entry(&shard, removed_at)],
+            UNIX_EPOCH + Duration::from_nanos(removed_at - SERVER_LAG_SECS * SECOND),
+        );
+        let walk = meta_files(dir) as u64 * OBJECT_BYTES;
+        let figure = published_figure_for_tests(dir).await;
+        let kept = RemovalDebitDocument::path(dir, instance).exists();
+        let figure_after = published_figure_for_tests(dir).await;
+        println!(
+            "survival server lag {SERVER_LAG_SECS}s: walk={walk} figure={figure:?} \
+             debit_document_kept={kept} figure_after={figure_after:?}"
+        );
+        assert_eq!(
+            figure_after,
+            Some(walk),
+            "R10 and R11: THE REMOVED OBJECT IS COUNTED AGAIN: a file server {SERVER_LAG_SECS} s \
+             behind the remover pulled the removal time back before the shard's visit, so the \
+             debit was dropped while the shard still needs it"
+        );
+        assert!(
+            kept,
+            "the debit document must stay while its shard is unvisited"
+        );
+        install_checkpoint(dir, &shard, 0, now_nanos(), now_nanos());
+        let _ = published_figure_for_tests(dir).await;
+        assert!(
+            !RemovalDebitDocument::path(dir, instance).exists(),
+            "R9: once a visit began after the removal, the next derivation removes the document"
         );
     }
 }

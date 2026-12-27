@@ -67,8 +67,13 @@ DV_LINES=5
 #   T69c  CONTROL (the poisoning registration happened): the pinned proxy's /health ip_distribution lists
 #         an endpoint named exactly the poisoning hostname within 30 s, with at least one address. NOT-RUN
 #         if not, naming the cause, because T69d would prove nothing.
-#   T69d  THE PREDICATE: all T69_COUNT victim requests were 200 with the direct-uploaded bytes. The
-#         failure message carries the non-200 count, how many were 502, and the first error.
+#   T69d  THE PREDICATE: all T69_COUNT victim requests were 200 with the direct-uploaded bytes. A request
+#         that failed in the CLI's own credential lookup (T69_PRESEND_RE, with no "An error occurred (")
+#         was never sent, because the instance-profile fetch goes direct (NO_PROXY), so when every failure
+#         is of that kind T69d reads APPARATUS, its verdict UNKNOWN, not FAIL. Any other failure is a FAIL:
+#         a status, wrong bytes, and also a connect or read timeout, a reset or a truncated body, because
+#         with HTTP_PROXY set the only hop those can happen on is the one to the proxy. The failure
+#         message carries the failed count, how many were 502, and the first error.
 #   T69e  CONTROL (the victim used the IP path against a poisoned address set): before the series, in
 #         the /health snapshot that lists the poison (else right after the first victim request,
 #         else after the series, and the after-series state is printed) the victim
@@ -118,6 +123,9 @@ T69_VICTIM_HOST="${T69_BUCKET}.s3.${T69_REGION}.amazonaws.com"
 T69_CFG="${WORKDIR}/t69-aws-config"
 T69_SRC_DIR="${WORKDIR}/t69-src"
 
+# T69_PRESEND_RE — the CLI's errors raised before a request is sent (botocore's NoCredentialsError,
+# PartialCredentialsError and CredentialRetrievalError). Only these make a failed victim request UNKNOWN.
+T69_PRESEND_RE='Unable to locate credentials|Partial credentials found|Error when retrieving credentials from'
 # t69_aws REGION <aws-args...> — a signed request through the pinned proxy as a forward-proxy request,
 # virtual-hosted, one attempt only.
 t69_aws() {
@@ -178,7 +186,7 @@ t69_run() {
     local poison_ips="" victim_ips="" shared="" conns_before="" conns_after="" conns_msg=""
     local health_early="${WORKDIR}/t69-health-early.json" victim_ips_early="UNREADABLE" victim_ips_after="" victim_read=""
     local warm_url="" warm_code="" victim_ips_pre="UNREADABLE" p_pid="" w_pid=""
-    local bad=0 bad502=0 diff_n=0 sample="" ctl_ok=0 b_ok=0
+    local bad=0 bad502=0 diff_n=0 sample="" ctl_ok=0 b_ok=0 presend=0 ps_sample=""
     local direct_ep_w="$(dv_direct_ep "${T69_REGION}")"
     local direct_ep_c="$(dv_direct_ep "${T69_CTL_REGION}")"
 
@@ -308,6 +316,12 @@ t69_run() {
         if t69_aws "$T69_REGION" s3api get-object --bucket "$T69_BUCKET" \
                 --key "$(dv_key "t69-tlsname/k${i}.bin")" "$out" > /dev/null 2> "$err"; then
             cmp -s "$out" "${T69_SRC_DIR}/k${i}.bin" || diff_n=$(( diff_n + 1 ))
+        elif grep -qE "$T69_PRESEND_RE" "$err" && ! grep -q 'An error occurred (' "$err"; then
+            # The CLI's credential lookup failed: the request was never sent to the proxy.
+            presend=$(( presend + 1 ))
+            if [[ -z "$ps_sample" ]]; then
+                ps_sample="request ${i}: $(tr -d '\n' < "$err" | tail -c 200)"
+            fi
         else
             bad=$(( bad + 1 ))
             if grep -qE '502|Bad Gateway' "$err"; then bad502=$(( bad502 + 1 )); fi
@@ -334,10 +348,12 @@ t69_run() {
     fi
 
     # ── T69d: the predicate ──
-    if [[ "$bad" == 0 && "$diff_n" == 0 ]]; then
+    if [[ "$bad" == 0 && "$diff_n" == 0 && "$presend" != 0 ]]; then
+        apparatus "T69d: APPARATUS, not product: of ${T69_COUNT} signed virtual-hosted GETs of ${T69_BUCKET} through ${T69_PROXY} after ${T69_POISON_HOST} was registered, ${presend} failed in the CLI's credential lookup before a request was sent (first: ${ps_sample}) and the rest were 200 and byte-exact, so T69d is UNKNOWN"
+    elif [[ "$bad" == 0 && "$diff_n" == 0 ]]; then
         pass "T69d: all ${T69_COUNT} signed virtual-hosted GETs of ${T69_BUCKET} through ${T69_PROXY}, sent after ${T69_POISON_HOST} was registered, were 200 and byte-exact"
     else
-        fail "T69d: of ${T69_COUNT} signed virtual-hosted GETs of ${T69_BUCKET} through ${T69_PROXY} after ${T69_POISON_HOST} was registered, ${bad} were non-200 (${bad502} were 502) and ${diff_n} returned wrong bytes; first error: ${sample:-none}. A correct request failing because another client's name was registered is the defect"
+        fail "T69d: of ${T69_COUNT} signed virtual-hosted GETs of ${T69_BUCKET} through ${T69_PROXY} after ${T69_POISON_HOST} was registered, ${bad} were non-200 or ended without a status (${bad502} were 502), ${diff_n} returned wrong bytes and ${presend} failed in the CLI's credential lookup; first error: ${sample:-none}. A correct request failing because another client's name was registered is the defect"
     fi
 
     # ── T69e: control, the victim used the IP path against a poisoned address set ──

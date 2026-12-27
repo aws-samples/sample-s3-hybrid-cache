@@ -41,9 +41,8 @@
 //!
 //! Spec: write-cache-accounting-and-eviction. Requirements: 1.1, 6.2
 
-use s3_proxy::cache::CacheManager;
+use crate::cache::CacheManager;
 use std::collections::HashMap;
-use std::time::Duration;
 use tempfile::TempDir;
 
 /// Payload size for each PUT. Small enough to keep the tests fast, large enough
@@ -84,14 +83,13 @@ async fn accumulator_deltas(manager: &CacheManager) -> (i64, i64) {
 
 async fn put_write_cached(manager: &CacheManager, cache_key: &str, body: &[u8]) {
     manager
-        .store_put_as_write_cached_range_with_ttl(
+        .put_guarded_for_test(
             cache_key,
             body,
             "\"write-cache-add-test\"".to_string(),
             "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
             Some("application/octet-stream".to_string()),
             HashMap::new(),
-            Duration::from_secs(86_400),
         )
         .await
         .expect("write-cache store should succeed");
@@ -99,7 +97,7 @@ async fn put_write_cached(manager: &CacheManager, cache_key: &str, body: &[u8]) 
 
 /// The buffered write-through PUT path credits both channels.
 ///
-/// `store_put_as_write_cached_range_with_ttl` is the whole-body path. It reaches
+/// `store_put_as_write_cached_range_guarded` is the whole-body path. It reaches
 /// `WriteCacheRangeSink::finalize` and then writes its own `.meta`, so it is one of
 /// the two paths that credited nothing.
 #[tokio::test]

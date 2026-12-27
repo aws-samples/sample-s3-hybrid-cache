@@ -160,8 +160,8 @@ t70_run() {
     for u in "$u_cow" "$u_cdel" "$u_a" "$u_b1" "$u_b2" "$u_c" "${spell_url[1]}"; do
         t70_read "$T70_READER" "$u" > /dev/null
     done
-    m=$(t70_wait_meta "${T70_PREFIX}/ctl-ow/" "${T70_PREFIX}/ctl-del/" "${T70_PREFIX}/a/" "${T70_PREFIX}/b1/" \
-        "${T70_PREFIX}/b2/" "${T70_PREFIX}/c/" "${T70_PREFIX}/d/")
+    # Each object's cache key: d's is the canonical spelling the proxy files it under (${d_can}), not the decoded name.
+    m=$(t70_wait_meta "$k_cow" "$k_cdel" "$k_a" "$k_b1" "$k_b2" "$k_c" "$d_can")
     # The bound assumes the documented defaults; print any deployed override so a red is diagnosable.
     echo "  T70 bound: ${T70_BOUND}s from the default metadata_cache.refresh_interval 5s; deployed config lines: $(grep -hE 'refresh_interval' "${DV_FLEET_CONFIG}" 2>/dev/null | tr -s ' ' | tr '\n' ';' || true)"
     echo "  T70 fill: GET-miss fills through P3 (${T70_READER}) reached the shared .meta: ${m} (bound ${T70_META_BOUND}s)"

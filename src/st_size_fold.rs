@@ -460,7 +460,7 @@ pub(crate) const ST_SIZE_AGGREGATE_SCHEMA: u32 = 1;
 const AGGREGATE_FRESH_INTERVALS: u64 = 2;
 /// How far in the future an aggregate's `completed_at` may be and still count as fresh, for a
 /// writer whose clock runs ahead of the reader's.
-const AGGREGATE_CLOCK_SKEW_SECS: u64 = 60;
+pub(crate) const AGGREGATE_CLOCK_SKEW_SECS: u64 = 60;
 /// This process's configured fold interval, seconds, as [`maybe_run_st_size_fold`] last saw it;
 /// 0 before its first tick, when [`DEFAULT_SHARD_FOLD_INTERVAL_SECS`] stands in.
 static OWN_CONFIGURED_INTERVAL_SECS: AtomicU64 = AtomicU64::new(0);
@@ -1403,9 +1403,12 @@ async fn tidy_shard(
 
 /// Remove `leaves` (each found empty by the walk) whose mtime is at least
 /// [`EMPTY_LEAF_MIN_AGE`] before `now`, then, when the shard `holds_nothing`, its
-/// `ranges/{bucket}/{XX}` and `metadata/{bucket}/{XX}` directories if they are empty. Every
-/// removal is `rmdir`, which fails on a directory that is no longer empty, so a fill that has
-/// put a file in one in the meantime keeps it. Returns the directories removed.
+/// `ranges/{bucket}/{XX}` and `metadata/{bucket}/{XX}` directories if they are empty and as old.
+/// Every removal is `rmdir`, which fails on a directory that is no longer empty, so a fill that
+/// has put a file in one in the meantime keeps it. The age check covers the fill that has not:
+/// a cold fill's `create_dir_all` makes the shard directory and then its leaf, and a removal
+/// between the two would fail the fill's next create with `ENOENT`. Returns the directories
+/// removed.
 pub(crate) fn remove_empty_shard_dirs(
     cache_dir: &Path,
     shard: &Shard,
@@ -1414,20 +1417,22 @@ pub(crate) fn remove_empty_shard_dirs(
     now: std::time::SystemTime,
 ) -> u64 {
     let mut removed = 0u64;
-    for leaf in leaves {
-        let old_enough = std::fs::metadata(leaf)
+    let old_enough = |dir: &Path| {
+        std::fs::metadata(dir)
             .and_then(|m| m.modified())
             .ok()
             .and_then(|m| now.duration_since(m).ok())
-            .is_some_and(|age| age >= EMPTY_LEAF_MIN_AGE);
-        if old_enough && std::fs::remove_dir(leaf).is_ok() {
+            .is_some_and(|age| age >= EMPTY_LEAF_MIN_AGE)
+    };
+    for leaf in leaves {
+        if old_enough(leaf.as_path()) && std::fs::remove_dir(leaf).is_ok() {
             removed += 1;
         }
     }
     if holds_nothing {
         for root in ["ranges", "metadata"] {
             let dir = cache_dir.join(root).join(&shard.bucket).join(&shard.l1);
-            if std::fs::remove_dir(&dir).is_ok() {
+            if old_enough(&dir) && std::fs::remove_dir(&dir).is_ok() {
                 removed += 1;
             }
         }
@@ -2046,6 +2051,41 @@ mod tests {
         );
     }
 
+    /// A shard that holds nothing keeps an empty `ranges/{bucket}/{XX}` younger than
+    /// [`EMPTY_LEAF_MIN_AGE`]: a cold fill may be between its two `mkdir` calls there, and
+    /// removing it fails that fill's next create with `ENOENT`. One older than that is removed.
+    ///
+    /// RED SIDE: the shard directories removed with no age check. The young one goes. Vacuity:
+    /// the old one must be removed, so the removal arm ran.
+    #[test]
+    fn a_young_empty_shard_directory_is_kept_when_the_shard_holds_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let (young, old) = (Shard::new("bucket", "ab"), Shard::new("bucket", "cd"));
+        let young_dir = dir.join("ranges").join("bucket").join("ab");
+        let old_dir = dir.join("ranges").join("bucket").join("cd");
+        std::fs::create_dir_all(&young_dir).unwrap();
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let aged = filetime::FileTime::from_system_time(
+            std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60),
+        );
+        filetime::set_file_mtime(&old_dir, aged).unwrap();
+        let now = std::time::SystemTime::now();
+        let young_removed = remove_empty_shard_dirs(dir, &young, &[], true, now);
+        let old_removed = remove_empty_shard_dirs(dir, &old, &[], true, now);
+        assert_eq!(
+            (
+                young_dir.is_dir(),
+                young_removed,
+                old_dir.exists(),
+                old_removed
+            ),
+            (true, 0, false, 1),
+            "(the young shard directory kept, directories removed for it, the old one kept, \
+             directories removed for it)"
+        );
+    }
+
     /// The class edges are the design's, and the two annotated examples are the check.
     ///
     /// A failure implicates [`histogram_class`]'s `FIRST_EDGE_SHIFT` arithmetic.
@@ -2151,7 +2191,7 @@ mod tests {
     }
 }
 
-/// U2b (W1034): the aggregate's readers, the read-tier selection's and the scoped re-fold's
+/// The aggregate's readers, the read-tier selection's and the scoped re-fold's
 /// checkpoint opens.
 #[cfg(test)]
 mod aggregate_tests {
@@ -2318,7 +2358,7 @@ mod aggregate_tests {
         }
     }
 
-    /// EO2 (W1036) item 6a: an aggregate whose histogram does not hold
+    /// An aggregate whose histogram does not hold
     /// [`HISTOGRAM_CLASSES`] classes is not read, the histogram comes from the set, and one WARN
     /// names the document however often it is read.
     ///
@@ -2375,7 +2415,7 @@ mod aggregate_tests {
             "ONE WARN PER DOCUMENT over two reads: {text:?}"
         );
     }
-    /// EO2 (W1036) item 6a: the per-class byte edge the read tier multiplies by is defined for
+    /// The per-class byte edge the read tier multiplies by is defined for
     /// any class index, so no histogram can overflow `initial_prefix_depth` or
     /// `publish_tail_coverage_ratio`, which both take it from `histogram_class_lower_edge`. A
     /// class past the last counts as the open class.
@@ -2406,7 +2446,7 @@ mod aggregate_tests {
             "A 60-CLASS HISTOGRAM PANICKED OR GAVE A NONSENSICAL DEPTH"
         );
     }
-    /// EO2 (W1036) item 6b: an aggregate stays fresh for at most two of
+    /// An aggregate stays fresh for at most two of
     /// the smaller of its writer's interval and the reader's own, so a document declaring a
     /// ten-times longer interval is stale for this reader once two of its intervals have passed.
     ///
@@ -2446,10 +2486,10 @@ mod aggregate_tests {
         early.completed_at = unix_secs() + 3_600;
         assert!(
             !early.is_fresh_at(unix_secs(), INTERVAL),
-            "a document completed an hour ahead is not fresh (already so before W1036)"
+            "a document completed an hour ahead is not fresh (as for any future completion time)"
         );
     }
-    /// W1036 fix pass (review F4): the production reader, [`read_fresh_aggregate`] through
+    /// The production reader, [`read_fresh_aggregate`] through
     /// [`crate::cache_size_tracker::global_size_histogram`], bounds a declared interval by this
     /// process's own ([`own_effective_interval_secs`]), not only the tests' explicit one. A
     /// document declaring a year-long interval, written 30 days ago, is stale for any interval
@@ -2491,7 +2531,7 @@ mod aggregate_tests {
             "a document written now is read, whatever interval it declares"
         );
     }
-    /// EO2 (W1036) item 6b: a scan timestamp more than the clock-skew allowance ahead of the
+    /// A scan timestamp more than the clock-skew allowance ahead of the
     /// reader reads as absent, so both scan-age readers fall back to the set.
     ///
     /// RED SIDE: the accessors saturating a future timestamp to an age of 0. The document dated
@@ -2739,7 +2779,7 @@ mod aggregate_tests {
             opens(&b)
         ));
         for line in lines {
-            println!("W1034-OPENS {line}");
+            println!("AGGREGATE-OPENS {line}");
         }
     }
 }

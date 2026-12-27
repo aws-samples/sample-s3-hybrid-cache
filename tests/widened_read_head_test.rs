@@ -32,7 +32,7 @@ use s3_proxy::range_handler::RangeHandler;
 use s3_proxy::s3_client::S3Client;
 use s3_proxy::S3ClientApi;
 
-const ORIGIN_HOST: &str = "w1031widen.mrap.accesspoint.s3-global.amazonaws.com";
+const ORIGIN_HOST: &str = "rangewiden.mrap.accesspoint.s3-global.amazonaws.com";
 const OBJECT_PATH: &str = "/widened-object.bin";
 const OBJECT_LEN: usize = 4096;
 const PAGE: usize = 1024;
@@ -50,8 +50,8 @@ enum Version {
 impl Version {
     fn etag(self) -> &'static str {
         match self {
-            Version::X => "\"etag-w1031-x\"",
-            Version::Y => "\"etag-w1031-y\"",
+            Version::X => "\"etag-widen-x\"",
+            Version::Y => "\"etag-widen-y\"",
         }
     }
 
@@ -64,8 +64,8 @@ impl Version {
 
     fn version_id(self) -> &'static str {
         match self {
-            Version::X => "w1031-version-x",
-            Version::Y => "w1031-version-y",
+            Version::X => "widen-version-x",
+            Version::Y => "widen-version-y",
         }
     }
 
@@ -84,13 +84,13 @@ impl Version {
         vec![
             ("etag", self.etag()),
             ("last-modified", self.last_modified()),
-            ("content-type", "application/x-w1031"),
+            ("content-type", "application/x-widen"),
             ("cache-control", "max-age=60"),
-            ("content-disposition", "attachment; filename=\"w1031.bin\""),
-            ("content-encoding", "x-w1031"),
+            ("content-disposition", "attachment; filename=\"widen.bin\""),
+            ("content-encoding", "x-widen"),
             ("expires", "Thu, 01 Jan 2099 00:00:00 GMT"),
             ("x-amz-version-id", self.version_id()),
-            ("x-amz-meta-owner", "w1031"),
+            ("x-amz-meta-owner", "widen"),
             ("x-amz-server-side-encryption", "AES256"),
         ]
     }
@@ -502,7 +502,7 @@ impl Harness {
         };
         let path = cache_manager.get_new_metadata_file_path(&key);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let marker = serde_json::json!({ "token": "w1031-overwrite", "cache_key": key });
+        let marker = serde_json::json!({ "token": "widen-overwrite", "cache_key": key });
         std::fs::write(path.with_extension("wtok"), marker.to_string()).unwrap();
         std::fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
     }

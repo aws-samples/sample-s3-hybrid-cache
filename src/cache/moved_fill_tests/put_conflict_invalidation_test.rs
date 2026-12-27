@@ -1,7 +1,4 @@
-#[path = "common/common.rs"]
-mod common;
-
-use s3_proxy::{cache::CacheManager, Result};
+use crate::{cache::CacheManager, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tempfile::TempDir;
@@ -44,7 +41,7 @@ async fn test_put_invalidates_existing_complete_cache() -> Result<()> {
         ("content-type".to_string(), "text/plain".to_string()),
         ("etag".to_string(), "initial-etag".to_string()),
     ]);
-    let initial_metadata = s3_proxy::cache_types::CacheMetadata {
+    let initial_metadata = crate::cache_types::CacheMetadata {
         etag: "initial-etag".to_string(),
         last_modified: "2024-01-01T00:00:00Z".to_string(),
         content_length: initial_data.len() as u64,
@@ -54,7 +51,7 @@ async fn test_put_invalidates_existing_complete_cache() -> Result<()> {
         last_accessed: std::time::SystemTime::now(),
     };
 
-    common::put_through_write_cache(
+    super::support::put_through_write_cache(
         &cache_manager,
         &cache_key,
         initial_data,
@@ -73,7 +70,7 @@ async fn test_put_invalidates_existing_complete_cache() -> Result<()> {
 
     // Read initial metadata to verify it exists
     let initial_metadata_content = std::fs::read_to_string(&metadata_file_path)?;
-    let initial_cached_metadata: s3_proxy::cache_types::NewCacheMetadata =
+    let initial_cached_metadata: crate::cache_types::NewCacheMetadata =
         serde_json::from_str(&initial_metadata_content)?;
     assert_eq!(initial_cached_metadata.object_metadata.etag, "initial-etag");
     assert_eq!(
@@ -87,7 +84,7 @@ async fn test_put_invalidates_existing_complete_cache() -> Result<()> {
         ("content-type".to_string(), "text/plain".to_string()),
         ("etag".to_string(), "new-etag".to_string()),
     ]);
-    let new_metadata = s3_proxy::cache_types::CacheMetadata {
+    let new_metadata = crate::cache_types::CacheMetadata {
         etag: "new-etag".to_string(),
         last_modified: "2024-01-02T00:00:00Z".to_string(),
         content_length: new_data.len() as u64,
@@ -97,7 +94,7 @@ async fn test_put_invalidates_existing_complete_cache() -> Result<()> {
         last_accessed: std::time::SystemTime::now(),
     };
 
-    common::put_through_write_cache(
+    super::support::put_through_write_cache(
         &cache_manager,
         &cache_key,
         new_data,
@@ -115,7 +112,7 @@ async fn test_put_invalidates_existing_complete_cache() -> Result<()> {
 
     // Read and verify new metadata
     let new_metadata_content = std::fs::read_to_string(&metadata_file_path)?;
-    let new_cached_metadata: s3_proxy::cache_types::NewCacheMetadata =
+    let new_cached_metadata: crate::cache_types::NewCacheMetadata =
         serde_json::from_str(&new_metadata_content)?;
 
     // Verify it's the new data, not the old data
@@ -126,7 +123,7 @@ async fn test_put_invalidates_existing_complete_cache() -> Result<()> {
     );
     assert_eq!(
         new_cached_metadata.object_metadata.upload_state,
-        s3_proxy::cache_types::UploadState::Complete
+        crate::cache_types::UploadState::Complete
     );
 
     Ok(())
@@ -148,7 +145,7 @@ async fn test_put_deletes_range_files_on_conflict() -> Result<()> {
         ("content-type".to_string(), "text/plain".to_string()),
         ("etag".to_string(), "initial-etag".to_string()),
     ]);
-    let initial_metadata = s3_proxy::cache_types::CacheMetadata {
+    let initial_metadata = crate::cache_types::CacheMetadata {
         etag: "initial-etag".to_string(),
         last_modified: "2024-01-01T00:00:00Z".to_string(),
         content_length: initial_data.len() as u64,
@@ -158,7 +155,7 @@ async fn test_put_deletes_range_files_on_conflict() -> Result<()> {
         last_accessed: std::time::SystemTime::now(),
     };
 
-    common::put_through_write_cache(
+    super::support::put_through_write_cache(
         &cache_manager,
         &cache_key,
         initial_data,
@@ -173,7 +170,7 @@ async fn test_put_deletes_range_files_on_conflict() -> Result<()> {
     // this fixture off the retired `store_write_cache_entry` (task 61):
     //   - `store_write_cache_entry` -> `store_full_object_as_range_witnessed` ->
     //     `CacheManager::get_new_range_file_path` -> FLAT `ranges/{key}_{s}-{e}.bin`
-    //   - `common::put_through_write_cache` -> `store_put_as_write_cached_range` ->
+    //   - `super::support::put_through_write_cache` -> `store_put_as_write_cached_range_guarded` ->
     //     `WriteCacheRangeSink` -> `DiskCacheManager::get_new_range_file_path` ->
     //     SHARDED `ranges/{bucket}/{XX}/{YYY}/{key}_{s}-{e}.bin`
     // (`get_sharded_path` in disk_cache.rs). This fixture originally assumed the
@@ -193,7 +190,7 @@ async fn test_put_deletes_range_files_on_conflict() -> Result<()> {
         ("content-type".to_string(), "text/plain".to_string()),
         ("etag".to_string(), "new-etag".to_string()),
     ]);
-    let new_metadata = s3_proxy::cache_types::CacheMetadata {
+    let new_metadata = crate::cache_types::CacheMetadata {
         etag: "new-etag".to_string(),
         last_modified: "2024-01-02T00:00:00Z".to_string(),
         content_length: new_data.len() as u64,
@@ -203,7 +200,7 @@ async fn test_put_deletes_range_files_on_conflict() -> Result<()> {
         last_accessed: std::time::SystemTime::now(),
     };
 
-    common::put_through_write_cache(
+    super::support::put_through_write_cache(
         &cache_manager,
         &cache_key,
         new_data,

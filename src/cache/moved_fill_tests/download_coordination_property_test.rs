@@ -2354,25 +2354,18 @@ async fn run_leader_waiter_version_change(shape: WaiterShape, primed: bool, name
         .expect("consolidation cycle");
     let settled = fx.cache_contents().await;
     let held = one_version_held(&settled, &versions, "settled read");
-    // After the fold, with nothing cached before: the waiter's version. With the old version
-    // cached, the waiter's fill reads the new version and removes it, so the cache holds the
-    // new version or nothing, never the old one.
-    if primed {
-        assert!(
-            held.is_none_or(|version| version.etag == NEW_VERSION.etag),
-            "after the fold the cache must hold {} or nothing, but it holds {}",
-            NEW_VERSION.etag,
-            held.map_or("nothing", |version| version.etag)
-        );
-    } else {
-        assert_eq!(
-            held.map(|version| version.etag),
-            Some(NEW_VERSION.etag),
-            "after the fold the cache must hold {}, but it holds {}",
-            NEW_VERSION.etag,
-            held.map_or("nothing", |version| version.etag)
-        );
-    }
+    // After the fold the cache holds the new version or nothing, never the old one. With the
+    // old version cached, the waiter's fill reads the new version and removes it. With nothing
+    // cached, an answer that arrives after this proxy journaled its fill of the other version
+    // retires that fill, and its own fill declines (`CacheManager::act_on_origin_answer`), so
+    // neither version stays; when the answers arrive before either fill is journaled, the
+    // fold keeps the new version.
+    assert!(
+        held.is_none_or(|version| version.etag == NEW_VERSION.etag),
+        "after the fold the cache must hold {} or nothing, but it holds {} (primed: {primed})",
+        NEW_VERSION.etag,
+        held.map_or("nothing", |version| version.etag)
+    );
 }
 
 #[tokio::test]

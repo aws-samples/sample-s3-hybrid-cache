@@ -5,12 +5,9 @@
 //! - upload_state is set to Complete
 //! - PUT_TTL is used for expiration
 
-#[path = "common/common.rs"]
-mod common;
-
-use s3_proxy::cache::{CacheEvictionAlgorithm, CacheManager};
-use s3_proxy::cache_types::{CacheMetadata, UploadState};
-use s3_proxy::config::SharedStorageConfig;
+use crate::cache::{CacheEvictionAlgorithm, CacheManager};
+use crate::cache_types::{CacheMetadata, UploadState};
+use crate::config::SharedStorageConfig;
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
@@ -38,7 +35,7 @@ async fn test_put_storage_creates_correct_metadata_and_range_files() {
         10.0,
         true,                       // write_cache_enabled: true - required for write cache tests
         Duration::from_secs(86400), // 1 day incomplete_upload_ttl
-        s3_proxy::config::MetadataCacheConfig::default(),
+        crate::config::MetadataCacheConfig::default(),
         95,                                 // eviction_trigger_percent
         80,                                 // eviction_target_percent
         true,                               // read_cache_enabled
@@ -65,7 +62,7 @@ async fn test_put_storage_creates_correct_metadata_and_range_files() {
     };
 
     // Store as write cache entry
-    common::put_through_write_cache(
+    super::support::put_through_write_cache(
         &cache_manager,
         cache_key,
         test_data,
@@ -136,7 +133,7 @@ async fn test_upload_state_is_complete() {
         10.0,
         true,                       // write_cache_enabled: true - required for write cache tests
         Duration::from_secs(86400), // 1 day incomplete_upload_ttl
-        s3_proxy::config::MetadataCacheConfig::default(),
+        crate::config::MetadataCacheConfig::default(),
         95,                                 // eviction_trigger_percent
         80,                                 // eviction_target_percent
         true,                               // read_cache_enabled
@@ -161,7 +158,7 @@ async fn test_upload_state_is_complete() {
     };
 
     // Store as write cache entry
-    common::put_through_write_cache(
+    super::support::put_through_write_cache(
         &cache_manager,
         cache_key,
         test_data,
@@ -212,7 +209,7 @@ async fn test_put_ttl_is_used_for_expiration() {
         10.0,
         true,                       // write_cache_enabled: true - required for write cache tests
         Duration::from_secs(86400), // 1 day incomplete_upload_ttl
-        s3_proxy::config::MetadataCacheConfig::default(),
+        crate::config::MetadataCacheConfig::default(),
         95,                                 // eviction_trigger_percent
         80,                                 // eviction_target_percent
         true,                               // read_cache_enabled
@@ -239,7 +236,7 @@ async fn test_put_ttl_is_used_for_expiration() {
     let _before_store = SystemTime::now();
 
     // Store as write cache entry
-    common::put_through_write_cache(
+    super::support::put_through_write_cache(
         &cache_manager,
         cache_key,
         test_data,
@@ -316,7 +313,7 @@ async fn test_put_storage_with_headers() {
         10.0,
         true,                       // write_cache_enabled: true - required for write cache tests
         Duration::from_secs(86400), // 1 day incomplete_upload_ttl
-        s3_proxy::config::MetadataCacheConfig::default(),
+        crate::config::MetadataCacheConfig::default(),
         95,                                 // eviction_trigger_percent
         80,                                 // eviction_target_percent
         true,                               // read_cache_enabled
@@ -345,7 +342,7 @@ async fn test_put_storage_with_headers() {
     };
 
     // Store with headers
-    common::put_through_write_cache(
+    super::support::put_through_write_cache(
         &cache_manager,
         cache_key,
         test_data,
@@ -393,7 +390,7 @@ async fn test_multiple_put_operations_same_key() {
         10.0,
         true,                       // write_cache_enabled: true - required for write cache tests
         Duration::from_secs(86400), // 1 day incomplete_upload_ttl
-        s3_proxy::config::MetadataCacheConfig::default(),
+        crate::config::MetadataCacheConfig::default(),
         95,                                 // eviction_trigger_percent
         80,                                 // eviction_target_percent
         true,                               // read_cache_enabled
@@ -418,7 +415,7 @@ async fn test_multiple_put_operations_same_key() {
         last_accessed: SystemTime::now(),
     };
 
-    common::put_through_write_cache(
+    super::support::put_through_write_cache(
         &cache_manager,
         cache_key,
         test_data_1,
@@ -449,7 +446,7 @@ async fn test_multiple_put_operations_same_key() {
         last_accessed: SystemTime::now(),
     };
 
-    common::put_through_write_cache(
+    super::support::put_through_write_cache(
         &cache_manager,
         cache_key,
         test_data_2,

@@ -17,7 +17,7 @@ T8	T8	0080	core	1	groups/0080-T8-if-none-match-comma-separated-list.sh	1427	1436
 T9	T9	0090	core	1	groups/0090-T9-put-get-round-trip-small.sh	1437	1445	-
 T10	T10	0100	core	1	groups/0100-T10-large-single-part-put-256-mib.sh	1446	1458	-
 T11	T11	0110	core	14	groups/0110-T11-multipart-upload.sh	1459	1790	-
-T12	T12	0120	core	1	groups/0120-T12-delete-invalidates-cache.sh	1791	1810	-
+T12	T12	0120	core	2	groups/0120-T12-delete-invalidates-cache.sh	1791	1810	-
 T13	T13	0130	core	2	groups/0130-T13-presigned-url.sh	1811	1822	-
 T14	T14	0140	core	3	groups/0140-T14-sse-c-bypass-over-a-tls.sh	1823	2047	-
 T15	T15	0150	core	3	groups/0150-T15-virtual-hosted-addressing.sh	2048	2142	-
@@ -64,7 +64,7 @@ T65	T65	0620	core-destructive	3	groups/0620-T65-a-signed-open-ended-suffix-range
 T68	T68	0630	core	10	groups/0630-T68-a-versioned-read-must-not-fill.sh	14748	15045	-
 T69	T69	0640	core-destructive	5	groups/0640-T69-one-client-s-uncovered-host-header.sh	15046	15426	proxy_state
 T70	T70	0650	core	7	groups/0650-T70-write-ordering-across-proxies-and-one.sh	15427	16262	-
-T71	T71	0660	core	12	groups/0660-T71-a-cached-range-hit-reports-the.sh	16263	16538	-
+T71	T71	0660	core	11	groups/0660-T71-a-cached-range-hit-reports-the.sh	16263	16538	-
 T72	T72	0670	core	9	groups/0670-T72-a-malformed-host-header-is-refused.sh	16539	16681	-
 T73	T73	0680	core	10	groups/0680-T73-a-streamed-write-to-an-origin.sh	16682	16865	-
 T74	T74	0690	core	3	groups/0690-T74-selectobjectcontent-is-refused-with-501.sh	16866	16941	-
@@ -76,4 +76,9 @@ T86	T86	0800	core-destructive	2	groups/0800-T86-a-mainline-revalidation-s-outcom
 T85	T85	0810	core-destructive	5	groups/0810-T85-the-listener-connection-cap-the-header.sh	19868	20118	restart
 T58	T58	0815	core-destructive	7	groups/0815-T58-a-ram-warm-proxy-must-not.sh	12360	12852	restart
 T88	T88	0820	core-destructive	7	groups/0820-T88-a-multi-region-access-point-request-is.sh	-	-	cache_rules
+T90	T90	0840	core	5	groups/0840-T90-an-x-query-parameter-is-served.sh	-	-	-
+T91	T91	0850	core	2	groups/0850-T91-a-range-read-across-two-holes.sh	-	-	-
+T92	T92	0860	core	1	groups/0860-T92-a-chunked-request-body-through-the-tls.sh	-	-	-
+T93	T93	0870	core	3	groups/0870-T93-an-answer-naming-another-version-removes.sh	-	-	-
+T94	T94	0880	core	6	groups/0880-T94-a-read-an-s3-compatible-store-may.sh	-	-	-
 T46	T46	9990	core-destructive	5	groups/9990-T46-access-log-retention-is-a-property.sh	20119	20257	restart

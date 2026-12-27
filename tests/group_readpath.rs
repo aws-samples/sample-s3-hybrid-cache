@@ -35,10 +35,6 @@ mod download_coordination_stampede_test;
 mod fetch_time_freshness_test;
 #[path = "forward_request_pinned_test.rs"]
 mod forward_request_pinned_test;
-#[path = "hedged_fetch_wiring_test.rs"]
-mod hedged_fetch_wiring_test;
-#[path = "http_proxy_handlers_test.rs"]
-mod http_proxy_handlers_test;
 #[path = "informational_response_get_test.rs"]
 mod informational_response_get_test;
 #[path = "integration_test.rs"]
@@ -47,10 +43,8 @@ mod integration_test;
 mod lz4_roundtrip_preservation_test;
 #[path = "mrap_two_bucket_test.rs"]
 mod mrap_two_bucket_test;
-#[path = "part_layout_trust_unverified_test.rs"]
-mod part_layout_trust_unverified_test;
-#[path = "permit_lifetime_integration_test.rs"]
-mod permit_lifetime_integration_test;
+#[path = "part_number_resident_extent_test.rs"]
+mod part_number_resident_extent_test;
 #[path = "range_invalidation_divergent_instance_test.rs"]
 mod range_invalidation_divergent_instance_test;
 #[path = "range_invalidation_marker_suppression_test.rs"]
@@ -63,11 +57,9 @@ mod s3_integration_test;
 mod spurious_error_status_test;
 #[path = "streaming_decompression_property_test.rs"]
 mod streaming_decompression_property_test;
-#[path = "trust_unverified_ranges_test.rs"]
-mod trust_unverified_ranges_test;
-#[path = "unified_storage_consistency_property_test.rs"]
-mod unified_storage_consistency_property_test;
-#[path = "unservable_mark_trust_test.rs"]
-mod unservable_mark_trust_test;
+#[path = "superseding_answers_test.rs"]
+mod superseding_answers_test;
+#[path = "version_at_headers_test.rs"]
+mod version_at_headers_test;
 #[path = "widened_read_head_test.rs"]
 mod widened_read_head_test;

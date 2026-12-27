@@ -3121,7 +3121,7 @@ const _: () = assert!(MAX_REPAIR_AGE_SECS >= MAX_AUTHORITY_AGE_SECS);
 mod tests {
     use super::*;
 
-    /// The two remedy selectors (§ 16.6.13 Problem 3, U6 red side (b)): the limiter text
+    /// The two remedy selectors (§ 16.6.13 Problem 3, red side (b)): the limiter text
     /// applies only when the rotation is reachable and behind schedule, and it never tells the
     /// operator to add instances; the population text applies whenever the rotation is
     /// unreachable, and it does.
@@ -6635,7 +6635,7 @@ mod tests {
         );
     }
 
-    // ── Per-visit sampling (ADAPT-U4, § 16.6.13 K2) ─────────────────────────────────────────
+    // ── Per-visit sampling (§ 16.6.13 K2) ─────────────────────────────────────────
     // These test the RECORDING, not the controller's decision.
 
     const SAMPLING_PEER: &str = "ip-10-9-9-9.internal:4242";

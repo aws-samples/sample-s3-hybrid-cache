@@ -1209,6 +1209,9 @@ async fn after_a_412_with_a_failed_unlink(fx: &Fixture, path: &str) -> std::path
         .lock()
         .expect("fail_once")
         .push("bytes=10-19".to_string());
+    // Twice: the 412's invalidation, then the removal the retried fetch's v2 answer makes
+    // when its headers arrive (`CacheManager::act_on_origin_answer`).
+    crate::disk_cache::unlink_fault::arm(&kept);
     crate::disk_cache::unlink_fault::arm(&kept);
     let answer = send(fx.addr, Method::GET, path, &[("range", "bytes=0-29")]).await;
     let seen = fx.origin.seen();

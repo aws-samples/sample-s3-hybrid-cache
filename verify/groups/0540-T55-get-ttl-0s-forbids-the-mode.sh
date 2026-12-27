@@ -314,8 +314,8 @@ except Exception:
     # Poll for the positive condition — the .meta appearing — never for quiescence.
     T55_SUBJ_META=""; T55_CTL_META=""
     for _ in $(seq 1 12); do
-        [[ -z "$T55_SUBJ_META" ]] && T55_SUBJ_META=$(find_cache_meta "gttlzero/subject.bin" | head -1)
-        [[ -z "$T55_CTL_META" ]] && T55_CTL_META=$(find_cache_meta "gttlctl/control.bin" | head -1)
+        [[ -z "$T55_SUBJ_META" ]] && T55_SUBJ_META=$(dv_meta_seen "gttlzero/subject.bin")
+        [[ -z "$T55_CTL_META" ]] && T55_CTL_META=$(dv_meta_seen "gttlctl/control.bin")
         [[ -n "$T55_SUBJ_META" && -n "$T55_CTL_META" ]] && break
         sleep 5
     done

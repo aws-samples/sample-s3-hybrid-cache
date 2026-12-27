@@ -1102,9 +1102,12 @@ impl LoggerManager {
         }
     }
 
-    /// Bucket and key of a request. A virtual-hosted or access point `Host` names the bucket,
-    /// as in `CacheManager::generate_cache_key`, and the whole path is the key; any other
-    /// `Host` leaves the bucket as the path's first segment.
+    /// Bucket and key of a request, with the bucket the cache key names
+    /// ([`crate::cache::CacheManager::request_bucket_and_key`]). A virtual-hosted or access point
+    /// `Host` names the bucket and the whole path is the key. Otherwise the bucket is the path's
+    /// first segment, except where the cache key reads the path differently, as it does for an
+    /// Amazon S3 endpoint (`//bkt/k` and `/bkt%2Fk` both name `bkt`): there the key is the part
+    /// of the cache key after the bucket, so the logged bucket and key join to the cache key.
     pub fn parse_s3_uri_for_host(&self, uri: &str, host: Option<&str>) -> (String, String) {
         if let Some(namespace) = host.and_then(crate::cache::host_cache_namespace) {
             let path = uri.split('?').next().unwrap_or(uri);
@@ -1112,7 +1115,14 @@ impl LoggerManager {
             let key = if key.is_empty() { "-" } else { key };
             return (namespace, key.to_string());
         }
-        self.parse_s3_uri(uri)
+        let (literal_bucket, literal_key) = self.parse_s3_uri(uri);
+        let path = uri.split('?').next().unwrap_or(uri);
+        let (bucket, key) = crate::cache::CacheManager::request_bucket_and_key(path, host);
+        if bucket == literal_bucket {
+            return (literal_bucket, literal_key);
+        }
+        let key = if key.is_empty() { "-".to_string() } else { key };
+        (bucket, key)
     }
     /// Parse S3 URI to extract bucket and key
     pub fn parse_s3_uri(&self, uri: &str) -> (String, String) {

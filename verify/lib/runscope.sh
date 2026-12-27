@@ -322,7 +322,7 @@ dv_leftovers() {
     [[ "$DV_LEFTOVERS_DONE" == 1 ]] && return 0
     DV_LEFTOVERS_DONE=1
     dv_rules_check
-    local l kind p got o=0 v=0 bo bv sample files=0 flist=() err where r vers tlsopt bad="" list=()
+    local l kind p got o=0 v=0 bo bv sample files=0 flist=() err where r vers bad="" list=() tlsopt=()
     for l in "${DV_LEDGER_LINES[@]}"; do
         IFS=$'\t' read -r kind p _ <<< "$l"
         [[ "$kind" == file && -e "$p" ]] && { files=$(( files + 1 )); flist+=("$p"); }
@@ -336,9 +336,12 @@ dv_leftovers() {
                 | python3 "${DV_ROOT}/lib/runscope.py" count "${RUN_ID}/" "$vers") && [[ -n "$got" ]] \
                 || { bad="s3://${where}/${RUN_ID}/"; break; }
         else
-            tlsopt=""; [[ "$where" == https:* ]] && tlsopt=--no-verify-ssl
+            tlsopt=(); if [[ "$where" == https:* ]]; then
+                if [[ -n "${DV_ORIGINS_S3_COMPATIBLE_CA_BUNDLE:-}" ]]; then tlsopt=(--ca-bundle "$DV_ORIGINS_S3_COMPATIBLE_CA_BUNDLE")
+                elif [[ "${DV_ORIGINS_S3_COMPATIBLE_SKIP_TLS_VERIFY:-false}" == true ]]; then tlsopt=(--no-verify-ssl); fi
+            fi
             got=$(AWS_MAX_ATTEMPTS=1 AWS_ACCESS_KEY_ID="$MINIO_USER" AWS_SECRET_ACCESS_KEY="$MINIO_PASS" AWS_REGION="${MINIO_REGION}" \
-                HTTP_PROXY= HTTPS_PROXY= NO_PROXY="*" aws --endpoint-url "$where" ${tlsopt} \
+                HTTP_PROXY= HTTPS_PROXY= NO_PROXY="*" aws --endpoint-url "$where" ${tlsopt[@]+"${tlsopt[@]}"} \
                 --cli-connect-timeout 10 --cli-read-timeout 20 s3api list-object-versions --bucket "$MINIO_BUCKET" \
                 --prefix "${RUN_ID}/" --output json --no-cli-pager 2>"$err" \
                 | python3 "${DV_ROOT}/lib/runscope.py" count "${RUN_ID}/" false) && [[ -n "$got" ]]

@@ -2801,60 +2801,127 @@ fn canonical_s3_request_path(raw: &str, encode_slash: bool) -> String {
     }
 }
 
+/// `raw` decoded as one store's reading of a request path: `%XX` (either hex case) is the
+/// byte `XX`, a `%` not followed by two hex digits is itself, a literal `+` is a space when
+/// `plus_is_space` (Amazon S3) or itself (RFC 3986), and a raw byte above `0x7F` is a `?` when
+/// `high_is_question` (Amazon S3) or itself. The readings a write through a spelling the proxy
+/// sends uncached invalidates ([`CacheManager::uncacheable_spelling_write_keys`]).
+fn decode_request_path_reading(raw: &str, plus_is_space: bool, high_is_question: bool) -> Vec<u8> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(byte) = bytes
+                .get(i + 1..i + 3)
+                .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+                .and_then(|hex| std::str::from_utf8(hex).ok())
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(match bytes[i] {
+            b'+' if plus_is_space => b' ',
+            b if b > 0x7F && high_is_question => b'?',
+            b => b,
+        });
+        i += 1;
+    }
+    out
+}
+
+/// Whether `path`, split at every `/`, has a segment that is exactly `.` or `..`.
+fn has_dot_segment(path: &[u8]) -> bool {
+    path.split(|&b| b == b'/')
+        .any(|segment| segment == b"." || segment == b"..")
+}
+
+/// `path` (a request path with its leading `/` removed, or a decoding of one) with its `.` and
+/// `..` segments removed as RFC 3986 section 5.2.4's `remove_dot_segments` removes them, a
+/// segment counting as one when `read` of it is `.` or `..`. A `..` also removes the segment
+/// before it, if any, and a dot segment at the end leaves a trailing `/`. So `x/../a` is `a`,
+/// `../x/a` is `x/a` and `x/./a` is `x/a`.
+fn remove_dot_segments(path: &[u8], read: impl Fn(&[u8]) -> Vec<u8>) -> Vec<u8> {
+    let segments: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
+    let last = segments.len().saturating_sub(1);
+    let mut out: Vec<&[u8]> = Vec::with_capacity(segments.len());
+    for (i, segment) in segments.iter().enumerate() {
+        let reading = read(segment);
+        let up = reading == b"..";
+        if up || reading == b"." {
+            if up {
+                out.pop();
+            }
+            if i == last {
+                out.push(&[]);
+            }
+        } else {
+            out.push(segment);
+        }
+    }
+    out.join(&b'/')
+}
 /// The leading cache-key segment a `Host` names, if it names one: an access point or
 /// Multi-Region Access Point prefix, else a virtual-hosted bucket. `None` means the request is
-/// path-style and its first path segment is the bucket. The cache key and the access log both
-/// derive the bucket from this, so the logged bucket and the cache key's leading segment cannot
-/// disagree.
+/// path-style and the bucket comes from the path. The cache key and the access log both take a
+/// virtual-hosted or access point bucket from this. For a path-style request the bucket is the one
+/// [`CacheManager::request_bucket_and_key`] reads from the path, which for an Amazon S3
+/// endpoint is how S3 reads it (`//bkt/k` and `/bkt%2Fk` name `bkt`).
+///
+/// The host is read as `origin_identity::classification_host` spells it, without a port or
+/// trailing dots, so `<bucket>.s3.<region>.amazonaws.com.` names the bucket the host without
+/// the dot names.
 pub fn host_cache_namespace(host: &str) -> Option<String> {
+    let host = crate::origin_identity::classification_host(host);
     extract_access_point_prefix(host)
         .or_else(|| extract_virtual_hosted_bucket(host).map(str::to_string))
 }
 
 /// Extract an access point prefix from the Host header for cache key namespacing.
 ///
-/// Returns `Some("{name}-{account_id}")` for regional AP hosts matching
-/// `*.s3-accesspoint.*.amazonaws.com`, `Some("{mrap_alias}")` for MRAP hosts
-/// matching `*.accesspoint.s3-global.amazonaws.com`, or `None` for all other hosts.
+/// Returns `Some("{name}-{account_id}-s3alias")` for a regional access point host,
+/// `{name}-{account_id}.s3-accesspoint[.dualstack].{region}.amazonaws.com`, `Some("{mrap_alias}")`
+/// for a Multi-Region Access Point host, `{mrap_alias}.accesspoint.s3-global.amazonaws.com`, and
+/// `None` for every other host. Each shape is matched label by label, as
+/// `origin_identity::is_cacheable_s3_host` matches it: the access point label is
+/// `{name}-{account_id}` with a 12-digit account ID, the alias is one label and the region is a
+/// region name. So a virtual-hosted host whose bucket name holds
+/// `.s3-accesspoint.`, such as `{ap}.s3-accesspoint.s3.{region}.amazonaws.com` (the general
+/// purpose bucket `{ap}.s3-accesspoint`), is read as that bucket and never as the access point
+/// `{ap}`.
 pub fn extract_access_point_prefix(host: &str) -> Option<String> {
-    // Check MRAP first — more specific pattern
-    if host.ends_with(".accesspoint.s3-global.amazonaws.com") {
-        let prefix = host.strip_suffix(".accesspoint.s3-global.amazonaws.com")?;
-        if !prefix.is_empty() {
-            // A cacheable MRAP host is `<alias>.mrap.accesspoint.s3-global`, so its prefix
-            // already ends with `.mrap` and is returned as is. The suffix-appending line
-            // below is reached only by a host `is_cacheable_s3_host` refuses (for example
-            // `<label>.accesspoint.s3-global`), where `host_cache_namespace` still names
-            // the bucket for the access log and the leading segment of the cache keys
-            // (`generate_cache_key`, `generate_request_spelling_cache_key`). The host is always the one the client sent;
-            // no path-style host is reconstructed.
-            if prefix.ends_with(".mrap") {
-                return Some(prefix.to_string());
-            }
-            return Some(format!("{}.mrap", prefix));
+    if let Some(prefix) = host.strip_suffix(".accesspoint.s3-global.amazonaws.com") {
+        // A cacheable MRAP host is `<alias>.mrap.accesspoint.s3-global`, so its prefix
+        // already ends with `.mrap` and is returned as is. A one-label prefix without it
+        // (`<label>.accesspoint.s3-global`) is a host `is_cacheable_s3_host` refuses, where
+        // `host_cache_namespace` still names the bucket for the access log and the leading
+        // segment of the cache keys (`generate_cache_key`,
+        // `generate_request_spelling_cache_key`). The host is always the one the client
+        // sent; no path-style host is reconstructed.
+        let alias = prefix.strip_suffix(".mrap").unwrap_or(prefix);
+        if alias.is_empty() || alias.contains('.') {
+            return None;
         }
-        return None;
+        return Some(format!("{}.mrap", alias));
     }
-
-    // Check regional access point
-    if host.contains(".s3-accesspoint.") && host.ends_with(".amazonaws.com") {
-        let prefix = host.split(".s3-accesspoint.").next()?;
-        if !prefix.is_empty() {
-            // A real regional access point host carries `<name>-<account id>`, which does
-            // not end in `-s3alias`, so the suffix is appended and keys it apart from the
-            // alias bucket. A client-sent host whose label already ends in `-s3alias` is
-            // returned unchanged so it is not suffixed twice. No host is reconstructed.
-            if prefix.ends_with("-s3alias") {
-                return Some(prefix.to_string());
-            }
-            return Some(format!("{}-s3alias", prefix));
+    let labels = host.strip_suffix(".amazonaws.com")?;
+    match labels.split('.').collect::<Vec<_>>().as_slice() {
+        // The label is `<name>-<account id>`, which ends in 12 digits and never in `-s3alias`,
+        // so the appended suffix keys it apart from every alias and bucket. The Region is not in
+        // the namespace: it is recorded in the namespace's region marker
+        // (`origin_identity::NamespaceScope`), so one path serves every proxy on the volume.
+        [ap, "s3-accesspoint", region] | [ap, "s3-accesspoint", "dualstack", region]
+            if crate::origin_identity::is_access_point_host_label(ap)
+                && crate::origin_identity::is_region_label(region) =>
+        {
+            Some(format!("{}-s3alias", ap))
         }
-        return None;
+        _ => None,
     }
-
-    None
 }
-
 /// Extract a bucket name from the Host header for virtual-hosted-style S3 requests.
 ///
 /// Recognises three hostname families and returns the bucket segment used for
@@ -2900,12 +2967,15 @@ pub fn extract_virtual_hosted_bucket(host: &str) -> Option<&str> {
     //     or: <bucket>.s3.amazonaws.com (legacy global)
     //
     // <bucket> may contain dots (general-purpose bucket naming rules).
-    // <region> may not be empty and must not contain a dot.
+    // <region> is a region name (`origin_identity::is_region_label`), as
+    // `origin_identity::is_cacheable_s3_host` requires, so `x.s3.s3.amazonaws.com` and
+    // `x.s3.dualstack.s3.amazonaws.com` are the legacy global form of the buckets `x.s3` and
+    // `x.s3.dualstack`, never the bucket `x` in a region named `s3`.
     if let Some(without_tld) = host.strip_suffix(".amazonaws.com") {
         // Peel off "<region>" (last dot-separated label) and check whether the
         // remainder ends with ".s3" or ".s3.dualstack".
         if let Some((before_region, region)) = without_tld.rsplit_once('.') {
-            if !region.is_empty() && !region.contains('.') {
+            if crate::origin_identity::is_region_label(region) {
                 // dualstack variant
                 if let Some(bucket) = before_region.strip_suffix(".s3.dualstack") {
                     if !bucket.is_empty() {
@@ -3474,7 +3544,7 @@ pub(crate) struct WorklistAuthored {
     /// Selected extents left off the list because they carried no object identity or no shard.
     pub unlisted: u64,
     /// Unfinished chunks of `previous` whose done-marker read failed with an I/O error twice
-    /// (review issue 3). Each defers the author; each is logged at WARN with its path.
+    /// Each defers the author; each is logged at WARN with its path.
     pub markers_unreadable: u64,
     /// `SelectedWork::exhausted_shortfall` of the selection behind this list.
     pub exhausted_shortfall: Option<u64>,
@@ -3900,7 +3970,7 @@ const AUTHOR_SKIPS_EXECUTOR_PICKUP: bool = false;
 /// Red-side lever (task 48 b): the executor ignores the abort marker at batch boundaries.
 #[cfg(test)]
 const EXECUTOR_IGNORES_ABORT: bool = false;
-/// Red-side lever (review issue 2): a failed accumulator flush reads as success.
+/// Red-side lever: a failed accumulator flush reads as success.
 #[cfg(test)]
 const FLUSH_ERR_READS_OK: bool = false;
 
@@ -6061,7 +6131,7 @@ pub(crate) fn write_marker_path(meta_path: &Path) -> PathBuf {
 /// Stamp `token` as the key's marker. Caller holds the key's slot lock, which every reader of the
 /// marker also holds, so a plain write is enough: a torn file reads as no token and only makes a
 /// store decline.
-fn stamp_write_marker_locked(
+pub(crate) fn stamp_write_marker_locked(
     meta_path: &Path,
     cache_key: &str,
     token: &WriteToken,
@@ -6114,6 +6184,84 @@ pub(crate) fn stamp_write_marker_for_test(meta_path: &Path, cache_key: &str) -> 
     .expect("serialize the marker");
     std::fs::write(&path, doc).expect("write the marker");
     token
+}
+/// Test fixtures that store a PUT through the guarded store the binary uses.
+#[cfg(test)]
+impl CacheManager {
+    /// A token whose marker holds on `cache_key`, stamped without invalidating anything, so
+    /// the entry already on disk survives to the store.
+    pub(crate) fn stamp_token_for_test(&self, cache_key: &str) -> WriteToken {
+        stamp_write_marker_for_test(&self.get_new_metadata_file_path(cache_key), cache_key)
+    }
+    /// The guarded store over whatever is already on disk, with the bucket's resolved
+    /// `put_ttl`. For a test that needs the prior entry in place when the store runs.
+    pub(crate) async fn put_guarded_for_test(
+        &self,
+        cache_key: &str,
+        data: &[u8],
+        etag: String,
+        last_modified: String,
+        content_type: Option<String>,
+        response_headers: HashMap<String, String>,
+    ) -> Result<()> {
+        self.put_guarded_outcome_for_test(
+            cache_key,
+            data,
+            etag,
+            last_modified,
+            content_type,
+            response_headers,
+        )
+        .await
+        .map(|_| ())
+    }
+    /// [`Self::put_guarded_for_test`], returning the store's [`PublishOutcome`] for a test that
+    /// asserts why nothing was published.
+    pub(crate) async fn put_guarded_outcome_for_test(
+        &self,
+        cache_key: &str,
+        data: &[u8],
+        etag: String,
+        last_modified: String,
+        content_type: Option<String>,
+        response_headers: HashMap<String, String>,
+    ) -> Result<PublishOutcome> {
+        let token = self.stamp_token_for_test(cache_key);
+        self.store_put_as_write_cached_range_guarded(
+            cache_key,
+            data,
+            etag,
+            last_modified,
+            content_type,
+            response_headers,
+            token,
+        )
+        .await
+    }
+    /// The production order: `invalidate_for_write` stamps the token and clears the prior
+    /// entry, then the guarded store publishes.
+    pub(crate) async fn put_after_invalidate_for_test(
+        &self,
+        cache_key: &str,
+        data: &[u8],
+        etag: String,
+        last_modified: String,
+        content_type: Option<String>,
+        response_headers: HashMap<String, String>,
+    ) -> Result<()> {
+        let token = self.invalidate_for_write(cache_key).await?;
+        self.store_put_as_write_cached_range_guarded(
+            cache_key,
+            data,
+            etag,
+            last_modified,
+            content_type,
+            response_headers,
+            token,
+        )
+        .await
+        .map(|_| ())
+    }
 }
 /// The marker's token, or `None` when it is absent or unreadable.
 pub(crate) fn read_write_marker(meta_path: &Path) -> Option<WriteMarker> {
@@ -6211,8 +6359,13 @@ pub(crate) enum WriteStampRetry {
     /// [`WRITE_STAMP_RETRY_WARN_INTERVAL`].
     Abandoned,
     /// An origin-change stamp ([`CacheManager::spawn_origin_change_stamp_retry`]) found half
-    /// its directory's retry tasks busy: it is not retried, and the key is not pending here.
+    /// its directory's retry tasks busy: no task starts for it now. The key waits in the
+    /// untracked set, pending here, until a retry task with nothing queued stamps it.
     Shed,
+    /// As [`Self::Shed`], but origin-change stamps already held their share of the untracked
+    /// set ([`untracked_origin_share_bytes`]): the stamp is not retried and the key is not
+    /// pending. Counted and logged.
+    Dropped,
 }
 
 /// Every key awaiting a stamp retry in this process, and the tasks and queues that retry them.
@@ -6245,7 +6398,188 @@ struct WriteStampRetries {
     /// Keys in `keys` whose retry is an origin-change stamp that no failed write has joined
     /// ([`CacheManager::spawn_origin_change_stamp_retry`]).
     origin_only: std::collections::HashSet<Arc<str>>,
+    /// Keys in `untracked` that an origin-change stamp put there and no failed write has
+    /// joined. A task that takes one ([`take_untracked_write_stamp`]) holds it in `origin_only`,
+    /// so it still gives way to a waiting write and is counted as deferred, not abandoned.
+    untracked_origin: std::collections::HashSet<Arc<str>>,
+    /// The bytes `untracked_origin`'s keys are accounted at, bounded by
+    /// [`untracked_origin_share_bytes`].
+    untracked_origin_bytes: usize,
+    /// For a key in `keys` or `untracked` whose answer step could not read its document
+    /// ([`CacheManager::spawn_unread_document_retry`]), what S3 answered. While the key is in
+    /// `origin_only` its retry compares the document with this before removing anything
+    /// ([`CacheManager::settle_unread_document`]); a failed write or a removal that joins it
+    /// makes it a removal. Dropped when the retry lands or the key is dropped; at most
+    /// [`UNREAD_ANSWERS_MAX_KEYS`].
+    unread_answers: HashMap<Arc<str>, UnreadAnswer>,
+    /// Keys in `unread_answers` whose answer an answer step handed to the retry without failing
+    /// to read the document ([`CacheManager::hand_origin_answer_to_retry`]): its comparison is
+    /// counted in `origin_answer_deferred_total`, not as an unread document.
+    deferred_answers: std::collections::HashSet<Arc<str>>,
+    /// Keys whose removal runs after their retry let them go, each with how many such removals
+    /// run ([`hold_removal_pending`]). Pending on this proxy until the removal has landed or
+    /// handed the key to a stamp retry, so the version it removes is neither served from the
+    /// volume nor filled meanwhile.
+    removing: HashMap<Arc<str>, u32>,
+    /// Keys an answer step holds pending while it judges whose answer S3's is
+    /// ([`CacheManager::hold_pending_while_judged`]), each with how many such holds run. Not a
+    /// retry's hold: an answer acted on for a key pending only this way goes to a retry.
+    judging: HashMap<Arc<str>, u32>,
 }
+
+/// What S3 answered a read whose answer step could not read the key's document, held for the
+/// key's retry ([`CacheManager::settle_unread_document`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UnreadAnswer {
+    /// A `2xx` or `304` naming this ETag, without its quotes.
+    Version(String),
+    /// A `416` to a range starting at this byte: the current object is no longer than that.
+    RangeNotSatisfiable(u64),
+    /// A `412` to a single strong `If-Match` naming this ETag, without its quotes: the current
+    /// object, if any, is another version.
+    NotVersion(String),
+}
+/// What a key's retry needs of an origin answer: `None` for one naming no version (an empty
+/// `ETag`), `Some(None)` for a `404`, which removes whatever is cached, and `Some(Some(_))` for one
+/// the retry compares the key's document with.
+fn retry_answer(answer: &OriginAnswer<'_>) -> Option<Option<UnreadAnswer>> {
+    match *answer {
+        OriginAnswer::Version { etag, .. } => {
+            let etag = crate::http_proxy::strip_etag_quotes(etag.trim());
+            (!etag.is_empty()).then(|| Some(UnreadAnswer::Version(etag.to_string())))
+        }
+        OriginAnswer::Gone => Some(None),
+        OriginAnswer::RangeNotSatisfiable { start } => {
+            Some(Some(UnreadAnswer::RangeNotSatisfiable(start)))
+        }
+        OriginAnswer::NotVersion { etag } => {
+            let etag = crate::http_proxy::strip_etag_quotes(etag.trim());
+            (!etag.is_empty()).then(|| Some(UnreadAnswer::NotVersion(etag.to_string())))
+        }
+    }
+}
+/// Most keys [`WriteStampRetries::unread_answers`] holds. Past it a key's retry removes it, as
+/// the step did before it compared ([`note_unread_answer`]).
+const UNREAD_ANSWERS_MAX_KEYS: usize = 65_536;
+
+/// Record what S3 answered `slot`'s unread-document read (`unread`), or, for any other retry of
+/// it (`None`), that the retry must remove. A key already pending keeps its answer only when
+/// this one names the same: two answers that disagree leave neither cached.
+/// `deferred` marks an answer the answer step handed over without failing to read the document
+/// ([`WriteStampRetries::deferred_answers`]); a key keeps the cause of the answer it first held.
+fn note_unread_answer(
+    st: &mut WriteStampRetries,
+    slot: &Arc<str>,
+    unread: Option<UnreadAnswer>,
+    deferred: bool,
+) {
+    let already = st.keys.contains_key(&**slot) || st.untracked.contains_key(&**slot);
+    let next = match unread {
+        Some(new) if !already => Some(new),
+        Some(new) if st.unread_answers.get(&**slot) == Some(&new) => Some(new),
+        _ => None,
+    };
+    match next {
+        Some(answer)
+            if st.unread_answers.contains_key(&**slot)
+                || st.unread_answers.len() < UNREAD_ANSWERS_MAX_KEYS =>
+        {
+            if !st.unread_answers.contains_key(&**slot) {
+                if deferred {
+                    st.deferred_answers.insert(Arc::clone(slot));
+                } else {
+                    st.deferred_answers.remove(&**slot);
+                }
+            }
+            st.unread_answers.insert(Arc::clone(slot), answer);
+        }
+        _ => {
+            forget_unread_answer(st, slot);
+        }
+    }
+}
+
+/// Drop `slot`'s recorded answer ([`note_unread_answer`]) and its cause; whether one was held.
+fn forget_unread_answer(st: &mut WriteStampRetries, slot: &str) -> bool {
+    st.deferred_answers.remove(slot);
+    st.unread_answers.remove(slot).is_some()
+}
+/// [`forget_unread_answer`] for a key its retry let go before comparing: `Some` when an answer
+/// was held, with whether the answer step handed it over without failing to read the document
+/// ([`WriteStampRetries::deferred_answers`]), read before the cause is dropped so the removal is
+/// counted under it ([`note_uncompared_removal`]).
+fn take_unread_answer(st: &mut WriteStampRetries, slot: &str) -> Option<bool> {
+    let deferred = st.deferred_answers.contains(slot);
+    forget_unread_answer(st, slot).then_some(deferred)
+}
+/// Count the removal, without a comparison, of a key whose retry let it go holding an answer
+/// ([`take_unread_answer`]): `origin_answer_deferred_total`'s `dropped` for an answer handed over
+/// by an answer step (`deferred`), `origin_answer_unread_document_total`'s `removed` for one whose
+/// document could not be read. Returns why the key is removed, for the removal's log line.
+fn note_uncompared_removal(deferred: bool, retry_ended: &'static str) -> String {
+    if deferred {
+        note_deferred_answer(DeferredAnswerOutcome::Dropped);
+        format!("the origin's answer was handed to its retry and {retry_ended}")
+    } else {
+        note_unread_document(UnreadDocumentOutcome::Removed);
+        format!("the key's document could not be read and {retry_ended}")
+    }
+}
+
+/// A removal running for a key its retry let go ([`WriteStampRetries::removing`]): the key is
+/// pending on this proxy from [`hold_removal_pending`] until this is dropped. Never dropped with
+/// the retry state's lock held.
+struct RemovalPending(Option<Arc<str>>);
+impl RemovalPending {
+    /// Release the hold inside a hold of the retry state the caller already has, so nothing the
+    /// caller checked under it can change before the key stops pending.
+    fn release_locked(mut self, st: &mut WriteStampRetries) {
+        if let Some(slot) = self.0.take() {
+            release_removal_hold(st, &slot);
+        }
+    }
+}
+fn release_removal_hold(st: &mut WriteStampRetries, slot: &str) {
+    if let Some(n) = st.removing.get_mut(slot) {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            st.removing.remove(slot);
+        }
+    }
+}
+impl Drop for RemovalPending {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0.take() {
+            release_removal_hold(&mut lock_write_stamp_retries(), &slot);
+        }
+    }
+}
+/// A key held pending on this proxy while an answer step judges whose answer S3's is
+/// ([`WriteStampRetries::judging`], [`CacheManager::hold_pending_while_judged`]), until this is
+/// dropped. Never dropped with the retry state's lock held.
+pub(crate) struct JudgingPending(Arc<str>);
+impl Drop for JudgingPending {
+    fn drop(&mut self) {
+        let mut st = lock_write_stamp_retries();
+        if let Some(n) = st.judging.get_mut(&*self.0) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                st.judging.remove(&*self.0);
+            }
+        }
+    }
+}
+/// Hold `slot` pending for a removal about to run: taken under the same hold of the retry
+/// state in which the key leaves the retry table, so it is pending throughout.
+fn hold_removal_pending(st: &mut WriteStampRetries, slot: &Arc<str>) -> RemovalPending {
+    *st.removing.entry(Arc::clone(slot)).or_insert(0) += 1;
+    RemovalPending(Some(Arc::clone(slot)))
+}
+/// How many times the judged-only arm of [`CacheManager::hand_answer_to_retry`] tries to read the
+/// key's document under the slot lock's whole schedule before it removes the key uncompared.
+const JUDGED_ONLY_SETTLE_ATTEMPTS: u32 = 3;
+/// The pause between those attempts.
+const JUDGED_ONLY_SETTLE_PAUSE: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct WriteStampRetryDir {
@@ -6272,6 +6606,46 @@ fn lock_write_stamp_retries() -> std::sync::MutexGuard<'static, WriteStampRetrie
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
+/// Drop the process-wide stamp-retry state of every retry scope whose directory no longer
+/// exists: a finished test's temporary cache directory, whose runtime ended its retry tasks.
+/// Other tests' scopes, whose directories exist, are left as they are.
+#[cfg(test)]
+pub(crate) fn forget_write_stamp_retries_of_removed_dirs() {
+    let mut guard = lock_write_stamp_retries();
+    let st = &mut *guard;
+    let dead: Vec<PathBuf> = st.dirs.keys().filter(|p| !p.exists()).cloned().collect();
+    for scope in dead {
+        let Some(dir) = st.dirs.remove(&scope) else {
+            continue;
+        };
+        for slot in dir.queue {
+            st.queued_keys = st.queued_keys.saturating_sub(1);
+            st.queued_bytes = st
+                .queued_bytes
+                .saturating_sub(write_stamp_overflow_cost(&slot));
+        }
+        for slot in dir.untracked {
+            let cost = write_stamp_overflow_cost(&slot);
+            if st.untracked.remove(&*slot).is_some() {
+                st.untracked_bytes = st.untracked_bytes.saturating_sub(cost);
+            }
+            if st.untracked_origin.remove(&*slot) {
+                st.untracked_origin_bytes = st.untracked_origin_bytes.saturating_sub(cost);
+            }
+        }
+    }
+    let gone = |slot: &str| {
+        slot.split_once('\u{0}')
+            .is_some_and(|(dir, _)| !std::path::Path::new(dir).exists())
+    };
+    st.keys.retain(|slot, _| !gone(slot));
+    st.origin_only.retain(|slot| !gone(slot));
+    st.log_tokens.retain(|slot, _| !gone(slot));
+    st.unread_answers.retain(|slot, _| !gone(slot));
+    st.deferred_answers.retain(|slot| !gone(slot));
+    st.removing.retain(|slot, _| !gone(slot));
+    st.judging.retain(|slot, _| !gone(slot));
+}
 
 fn write_stamp_overflow_cost(slot: &str) -> usize {
     slot.len() + WRITE_STAMP_OVERFLOW_PER_KEY_BYTES
@@ -6297,49 +6671,104 @@ fn note_log_token(
 }
 
 fn write_stamp_untracked_max_bytes() -> usize {
+    #[cfg(test)]
+    if let Some(n) = WRITE_STAMP_UNTRACKED_MAX_BYTES_OVERRIDE.with(|c| c.get()) {
+        return n;
+    }
     write_stamp_bound_for_tests(&WRITE_STAMP_UNTRACKED_MAX_BYTES_FOR_TESTS)
         .unwrap_or(WRITE_STAMP_UNTRACKED_MAX_BYTES)
 }
 
+/// The share of the untracked-key set origin-change stamps may hold: half its bytes, as they
+/// may hold half the retry tasks. Reads can fail in bursts far larger than writes do; within
+/// this share and the set's own bound they can never fill the set and so never make the whole
+/// retry scope pending ([`WriteStampRetryDir::untracked_overflow`]).
+fn untracked_origin_share_bytes() -> usize {
+    write_stamp_untracked_max_bytes() / 2
+}
+
+/// What [`note_untracked_write_stamp`] did with a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UntrackedNote {
+    /// Held pending, or already held.
+    Held,
+    /// The set was at its bound, so the whole scope is pending; `newly` when this call made
+    /// it so, for the caller's ERROR.
+    ScopeOverflowed { newly: bool },
+    /// An origin-change stamp past its share ([`untracked_origin_share_bytes`]) or with the
+    /// set at its bound: not held, and the key is not pending. The scope is left as it was.
+    OriginDropped,
+}
+
 /// Keep `slot`, a key whose failed write's stamp has no retry and no log record, pending on this
 /// proxy, with `early_ends` consecutive early ends of its retry task (0 for an
-/// abandoned write). Past [`WRITE_STAMP_UNTRACKED_MAX_BYTES`] the whole scope becomes pending
-/// instead. Returns whether this call made it so, for the caller's ERROR.
+/// abandoned write). `origin` is whether the stamp is an origin-change stamp no failed write
+/// joined; a failed write's key held as an origin key becomes a write's. Past
+/// [`WRITE_STAMP_UNTRACKED_MAX_BYTES`] the whole scope becomes pending instead, for a failed
+/// write's key. An origin-change stamp never does that: past its share
+/// ([`untracked_origin_share_bytes`]), or with the set at its bound, it is dropped.
 fn note_untracked_write_stamp(
     st: &mut WriteStampRetries,
     scope: &Path,
     slot: &Arc<str>,
     early_ends: u32,
-) -> bool {
+    origin: bool,
+) -> UntrackedNote {
+    let cost = write_stamp_overflow_cost(slot);
     if let Some(held) = st.untracked.get_mut(&**slot) {
         *held = (*held).max(early_ends);
-        return false;
+        if !origin && st.untracked_origin.remove(&**slot) {
+            st.untracked_origin_bytes = st.untracked_origin_bytes.saturating_sub(cost);
+        }
+        return UntrackedNote::Held;
     }
-    let cost = write_stamp_overflow_cost(slot);
+    let max_bytes = write_stamp_untracked_max_bytes();
+    if origin
+        && (st.untracked_origin_bytes + cost > untracked_origin_share_bytes()
+            || st.untracked_bytes + cost > max_bytes)
+    {
+        return UntrackedNote::OriginDropped;
+    }
     let dir = st.dirs.entry(scope.to_path_buf()).or_default();
-    if st.untracked_bytes + cost <= write_stamp_untracked_max_bytes() {
+    if st.untracked_bytes + cost <= max_bytes {
         dir.untracked.push_back(Arc::clone(slot));
         st.untracked.insert(Arc::clone(slot), early_ends);
         st.untracked_bytes += cost;
-        false
+        if origin {
+            st.untracked_origin.insert(Arc::clone(slot));
+            st.untracked_origin_bytes += cost;
+        }
+        UntrackedNote::Held
     } else {
-        !std::mem::replace(&mut dir.untracked_overflow, true)
+        UntrackedNote::ScopeOverflowed {
+            newly: !std::mem::replace(&mut dir.untracked_overflow, true),
+        }
     }
 }
 
 /// For a retry task in `scope` with nothing queued: the scope's oldest untracked key,
 /// moved into the pending set as a key the task now holds. A key already in a task or queue is
 /// left to that retry, which began after it was abandoned. `None` when there is none. The key
-/// comes with its consecutive early ends.
+/// comes with its consecutive early ends, and an origin-change stamp's key stays one
+/// (`origin_only`).
 fn take_untracked_write_stamp(st: &mut WriteStampRetries, scope: &Path) -> Option<(Arc<str>, u32)> {
     let dir = st.dirs.get_mut(scope)?;
     while let Some(slot) = dir.untracked.pop_front() {
         let early_ends = st.untracked.remove(&*slot).unwrap_or(0);
+        let origin = st.untracked_origin.remove(&*slot);
         st.untracked_bytes = st
             .untracked_bytes
             .saturating_sub(write_stamp_overflow_cost(&slot));
+        if origin {
+            st.untracked_origin_bytes = st
+                .untracked_origin_bytes
+                .saturating_sub(write_stamp_overflow_cost(&slot));
+        }
         if !st.keys.contains_key(&*slot) {
             st.keys.insert(Arc::clone(&slot), 0);
+            if origin {
+                st.origin_only.insert(Arc::clone(&slot));
+            }
             return Some((slot, early_ends));
         }
     }
@@ -6433,6 +6862,102 @@ pub(crate) fn write_stamp_retry_abandoned_total() -> u64 {
 pub(crate) fn write_stamp_pending_declined_total() -> u64 {
     WRITE_STAMP_PENDING_DECLINED.load(AtomicOrdering::Relaxed)
 }
+/// Read fills this proxy declined because its unpublished-fill record
+/// ([`crate::journal_manager::UnpublishedFills`]) held its cap of keys and not theirs,
+/// process-wide. `cache.read_fills_declined_unpublished_record_full_total`.
+static UNPUBLISHED_RECORD_FULL_DECLINED: AtomicU64 = AtomicU64::new(0);
+/// Count one read fill declined because the unpublished-fill record was full: at its
+/// header-time step, or at its journal append for a fill whose step recorded nothing.
+pub(crate) fn note_unpublished_record_full_decline() {
+    UNPUBLISHED_RECORD_FULL_DECLINED.fetch_add(1, AtomicOrdering::Relaxed);
+}
+/// Read fills this proxy declined because its unpublished-fill record was full.
+pub(crate) fn read_fills_declined_unpublished_record_full_total() -> u64 {
+    UNPUBLISHED_RECORD_FULL_DECLINED.load(AtomicOrdering::Relaxed)
+}
+/// How this proxy's answer step ended when its own lookup could not read the key's document
+/// ([`CacheManager::act_on_unread_document`]), and how the retry it handed such a key to
+/// settled it ([`CacheManager::settle_unread_document`]).
+/// `cache.origin_answer_unread_document_total`, one series per outcome.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum UnreadDocumentOutcome {
+    /// A later read loaded the document or found none, and the answer was judged as usual.
+    Reread,
+    /// The key was handed to the retry and is pending on this proxy until it settles.
+    Pending,
+    /// The key was removed at once: S3 answered `404`, or no retry could hold the key.
+    Removed,
+    /// The answer named no version (no `ETag`), so there was nothing to judge.
+    Unjudged,
+    /// The retry read the document and it names S3's version: nothing was removed.
+    Kept,
+    /// The retry read another version, or no document, and removed the key.
+    RetryRemoved,
+    /// The document still did not parse at a stable size: it names no version, so the answer
+    /// was judged as for no document, and the fill's publish replaces it.
+    Corrupt,
+}
+static UNREAD_DOCUMENT_OUTCOMES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// Count one [`UnreadDocumentOutcome`].
+pub(crate) fn note_unread_document(outcome: UnreadDocumentOutcome) {
+    UNREAD_DOCUMENT_OUTCOMES[outcome as usize].fetch_add(1, AtomicOrdering::Relaxed);
+}
+/// `cache.origin_answer_unread_document_total`, by outcome, since process start.
+pub(crate) fn origin_answer_unread_document_totals(
+) -> crate::metrics::OriginAnswerUnreadDocumentTotals {
+    let n = |o: UnreadDocumentOutcome| {
+        UNREAD_DOCUMENT_OUTCOMES[o as usize].load(AtomicOrdering::Relaxed)
+    };
+    crate::metrics::OriginAnswerUnreadDocumentTotals {
+        reread: n(UnreadDocumentOutcome::Reread),
+        pending: n(UnreadDocumentOutcome::Pending),
+        removed: n(UnreadDocumentOutcome::Removed),
+        unjudged: n(UnreadDocumentOutcome::Unjudged),
+        kept: n(UnreadDocumentOutcome::Kept),
+        retry_removed: n(UnreadDocumentOutcome::RetryRemoved),
+        corrupt: n(UnreadDocumentOutcome::Corrupt),
+    }
+}
+/// How an answer step handed S3's answer to a background retry for a reason other than an
+/// unreadable document ([`CacheManager::hand_origin_answer_to_retry`]), and how that retry's
+/// comparison settled. `cache.origin_answer_deferred_total`, one series per outcome.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DeferredAnswerOutcome {
+    /// The answer step did not finish within [`ORIGIN_ANSWER_STEP_BUDGET`]: S3's answer went to
+    /// the key's retry, and the key is pending on this proxy until it lands.
+    StepTimeout,
+    /// The key was pending on this proxy for a stamp no retry held in memory (only in the
+    /// node-local log, or in a scope whose untracked set overflowed), or its retry landed since
+    /// the check: S3's answer went to a new retry.
+    StampPending,
+    /// No retry could hold the key, at the handoff or when its retry let it go before comparing
+    /// (it gave way to a waiting write, or its task ended early): its removal was started in the
+    /// background, and the key is pending on this proxy until that has landed or handed the key
+    /// to a stamp retry.
+    Dropped,
+    /// The retry read the document and it names S3's version: nothing was removed.
+    Kept,
+    /// The retry read another version, or no document, and removed the key.
+    RetryRemoved,
+}
+static DEFERRED_ANSWER_OUTCOMES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Count one [`DeferredAnswerOutcome`].
+pub(crate) fn note_deferred_answer(outcome: DeferredAnswerOutcome) {
+    DEFERRED_ANSWER_OUTCOMES[outcome as usize].fetch_add(1, AtomicOrdering::Relaxed);
+}
+/// `cache.origin_answer_deferred_total`, by outcome, since process start.
+pub(crate) fn origin_answer_deferred_totals() -> crate::metrics::OriginAnswerDeferredTotals {
+    let n = |o: DeferredAnswerOutcome| {
+        DEFERRED_ANSWER_OUTCOMES[o as usize].load(AtomicOrdering::Relaxed)
+    };
+    crate::metrics::OriginAnswerDeferredTotals {
+        step_timeout: n(DeferredAnswerOutcome::StepTimeout),
+        stamp_pending: n(DeferredAnswerOutcome::StampPending),
+        dropped: n(DeferredAnswerOutcome::Dropped),
+        kept: n(DeferredAnswerOutcome::Kept),
+        retry_removed: n(DeferredAnswerOutcome::RetryRemoved),
+    }
+}
 
 /// Whether this proxy holds a write-order stamp pending for one key: in a retry task or
 /// queue, or in the node-local log. A pending stamp means a write or delete of the key was
@@ -6453,10 +6978,21 @@ pub(crate) struct PendingStampProbe {
 
 impl PendingStampProbe {
     pub(crate) fn pending(&self) -> bool {
+        self.pending_counting_judging(true)
+    }
+    /// [`Self::pending`] without the holds of answer steps judging whose answer S3's is
+    /// ([`WriteStampRetries::judging`]): whether a write, a removal, a retry, an overflowed scope
+    /// or the node-local log keeps the key pending.
+    fn pending_beyond_judging(&self) -> bool {
+        self.pending_counting_judging(false)
+    }
+    fn pending_counting_judging(&self, judging: bool) -> bool {
         {
             let state = lock_write_stamp_retries();
             if state.keys.contains_key(self.slot.as_str())
                 || state.untracked.contains_key(self.slot.as_str())
+                || state.removing.contains_key(self.slot.as_str())
+                || (judging && state.judging.contains_key(self.slot.as_str()))
                 || state
                     .dirs
                     .get(&self.scope)
@@ -6499,9 +7035,27 @@ fn write_stamp_warn_due(last: &AtomicU64) -> bool {
         .is_ok()
 }
 
+static UNREAD_DOCUMENT_RETRY_LAST_WARN: AtomicU64 = AtomicU64::new(0);
 /// A retry attempt failed. One WARN per [`WRITE_STAMP_RETRY_WARN_INTERVAL`] for the whole
-/// retry system, with its pending and queued key counts; debug otherwise.
-fn note_write_stamp_retry_failed(cache_key: &str, attempts: u64, error: &ProxyError) {
+/// retry system, with its pending and queued key counts; debug otherwise. An unread-document
+/// comparison (`unread`) stamps nothing, so its failure has its own WARN, at the same rate.
+fn note_write_stamp_retry_failed(cache_key: &str, attempts: u64, error: &ProxyError, unread: bool) {
+    if unread {
+        if write_stamp_warn_due(&UNREAD_DOCUMENT_RETRY_LAST_WARN) {
+            warn!(
+                "The cached metadata of a key S3 answered for cannot yet be read under the \
+                 key's lock to compare it with S3's answer; this proxy forwards the key to S3 and \
+                 removes nothing until it reads: cache_key={}, attempts={}, error={}",
+                cache_key, attempts, error
+            );
+        } else {
+            debug!(
+                "Unread-document retry failed: cache_key={}, attempts={}, error={}",
+                cache_key, attempts, error
+            );
+        }
+        return;
+    }
     let failed = WRITE_STAMP_RETRY_FAILED_ATTEMPTS.fetch_add(1, AtomicOrdering::Relaxed) + 1;
     if write_stamp_warn_due(&WRITE_STAMP_RETRY_LAST_WARN) {
         let (pending, queued) = {
@@ -6523,21 +7077,61 @@ fn note_write_stamp_retry_failed(cache_key: &str, attempts: u64, error: &ProxyEr
 }
 
 static ORIGIN_CHANGE_STAMP_SHED_LAST_WARN: AtomicU64 = AtomicU64::new(0);
-/// An origin-change stamp that is not retried ([`WriteStampRetry::Shed`]): WARN at most once
-/// per [`WRITE_STAMP_RETRY_WARN_INTERVAL`], debug otherwise.
+static ORIGIN_CHANGE_STAMP_DROPPED_LAST_WARN: AtomicU64 = AtomicU64::new(0);
+/// Origin-change stamps deferred to the untracked set (shed, given up for a waiting write, or
+/// left by a retry task that ended early), process-wide.
+static ORIGIN_CHANGE_STAMP_DEFERRED: AtomicU64 = AtomicU64::new(0);
+/// Origin-change stamps deferred to the untracked set: shed when half the retry tasks were
+/// busy, given up after failed attempts while a write waited, or left by a retry task that
+/// ended early. Each key stays pending on this proxy until a retry task stamps it. Also counts
+/// those dropped past origin-change stamps' share of the set
+/// ([`note_origin_change_stamp_dropped`]), which are not pending.
+pub(crate) fn origin_change_stamp_deferred_total() -> u64 {
+    ORIGIN_CHANGE_STAMP_DEFERRED.load(AtomicOrdering::Relaxed)
+}
+/// An origin-change stamp deferred to the untracked set ([`WriteStampRetry::Shed`] and the
+/// other two arms): counted, and a WARN at most once per [`WRITE_STAMP_RETRY_WARN_INTERVAL`],
+/// debug otherwise.
 fn note_origin_change_stamp_shed(cache_key: &str, reason: &str) {
+    let deferred = ORIGIN_CHANGE_STAMP_DEFERRED.fetch_add(1, AtomicOrdering::Relaxed) + 1;
     if write_stamp_warn_due(&ORIGIN_CHANGE_STAMP_SHED_LAST_WARN) {
         warn!(
-            "Write-order marker retry not run for a key S3 showed deleted or replaced: {}, so a \
-             fill of the key whose S3 request began before the invalidation can still publish: \
-             cache_key={}",
-            reason, cache_key
+            "Write-order marker retry deferred for a key S3 showed deleted or replaced: {}; the \
+             key stays pending on this proxy (its GET and HEAD go to S3 and its fills decline) \
+             until a free retry task stamps it: cache_key={}, deferred_total={}",
+            reason, cache_key, deferred
         );
     } else {
         debug!(
-            "Write-order marker retry not run for a key S3 showed deleted or replaced: {}: \
-             cache_key={}",
-            reason, cache_key
+            "Write-order marker retry deferred for a key S3 showed deleted or replaced: {}: \
+             cache_key={}, deferred_total={}",
+            reason, cache_key, deferred
+        );
+    }
+}
+/// An origin-change stamp that could not be kept pending: origin-change stamps already hold
+/// their share of the untracked-key set ([`untracked_origin_share_bytes`]), or the set is at
+/// its bound. Counted with the deferred ones, and a WARN at most once per
+/// [`WRITE_STAMP_RETRY_WARN_INTERVAL`] on its own timer, debug otherwise. The one bounded case
+/// where a learned change does not stay pending: this proxy can serve the older object again.
+fn note_origin_change_stamp_dropped(cache_key: &str, reason: &str) {
+    let deferred = ORIGIN_CHANGE_STAMP_DEFERRED.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+    if write_stamp_warn_due(&ORIGIN_CHANGE_STAMP_DROPPED_LAST_WARN) {
+        warn!(
+            "Write-order marker retry dropped for a key S3 showed deleted or replaced: {}; \
+             origin-change stamps already hold their {} byte share of the untracked-key set, so \
+             no retry keeps the key pending: unless its removal is still running, this proxy can \
+             serve the older object again until its get_ttl: cache_key={}, deferred_total={}",
+            reason,
+            untracked_origin_share_bytes(),
+            cache_key,
+            deferred
+        );
+    } else {
+        debug!(
+            "Write-order marker retry dropped for a key S3 showed deleted or replaced, past the \
+             origin-change share of the untracked-key set: {}: cache_key={}, deferred_total={}",
+            reason, cache_key, deferred
         );
     }
 }
@@ -6568,6 +7162,9 @@ thread_local! {
     pub(crate) static WRITE_STAMP_RETRY_MAX_TASKS_OVERRIDE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
     pub(crate) static WRITE_STAMP_OVERFLOW_MAX_BYTES_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    /// Test override of [`WRITE_STAMP_UNTRACKED_MAX_BYTES`] for calls made from this thread.
+    pub(crate) static WRITE_STAMP_UNTRACKED_MAX_BYTES_OVERRIDE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -6752,7 +7349,7 @@ impl Drop for WriteStampRetryTask {
         };
         let can_spawn = tokio::runtime::Handle::try_current().is_ok();
         let early_ends = self.early_ends.saturating_add(1);
-        let (next, logged, newly_overflowed) = {
+        let (next, logged, noted, origin, unread_dropped) = {
             let mut state = lock_write_stamp_retries();
             let st = &mut *state;
             st.keys.remove(&*slot);
@@ -6776,9 +7373,19 @@ impl Drop for WriteStampRetryTask {
                     .saturating_sub(write_stamp_overflow_cost(queued));
             }
             // a key with no log record stays pending here, untracked, until a task takes it.
-            let newly_overflowed = !logged
-                && !origin
-                && note_untracked_write_stamp(st, &self.scope, &slot, early_ends);
+            // An origin-change stamp stays pending the same way (counted below).
+            let noted = (!logged)
+                .then(|| note_untracked_write_stamp(st, &self.scope, &slot, early_ends, origin));
+            // A dropped unread-document key was never compared: removed below, as the
+            // spawn-time drop removes it, and pending on this proxy until that removal has
+            // landed or handed the key to a stamp retry, so it is never servable unpending.
+            let unread_dropped = if noted == Some(UntrackedNote::OriginDropped) {
+                take_unread_answer(st, &slot)
+                    .filter(|_| can_spawn)
+                    .map(|deferred| (hold_removal_pending(st, &slot), deferred))
+            } else {
+                None
+            };
             let next = match queued {
                 Some(queued) => Some((queued, 0)),
                 None if can_spawn => next_untracked_or_end(st, &self.scope),
@@ -6789,13 +7396,26 @@ impl Drop for WriteStampRetryTask {
                     None
                 }
             };
-            (next, logged, newly_overflowed)
+            (next, logged, noted, origin, unread_dropped)
         };
         let key = cache_key_of_slot(&slot);
-        if newly_overflowed {
+        if let Some((pending, deferred)) = unread_dropped {
+            let manager = Arc::clone(&self.manager);
+            let key = key.to_string();
+            tokio::spawn(async move {
+                let why = note_uncompared_removal(deferred, "its retry ended unsettled");
+                manager.remove_for_origin_answer(&key, &why).await;
+                drop(pending);
+            });
+        }
+        if noted == Some(UntrackedNote::ScopeOverflowed { newly: true }) {
             note_write_stamp_untracked_overflow(key);
         }
-        if !logged {
+        if noted == Some(UntrackedNote::OriginDropped) {
+            note_origin_change_stamp_dropped(key, "its retry task ended before the stamp landed");
+        } else if origin && !logged {
+            note_origin_change_stamp_shed(key, "its retry task ended before the stamp landed");
+        } else if !logged {
             note_write_stamp_retry_abandoned(
                 key,
                 "its retry task ended before the stamp landed and the node-local log holds no \
@@ -6923,6 +7543,42 @@ pub(crate) mod stamp_pre_hold_gate {
     }
 }
 
+/// Test-only gate the judgement of an uncached forward's bucket passes before it reads the
+/// bucket's origin marker (`HttpProxy::uncached_answer_key`), so a test can let S3's answer
+/// arrive before the judgement lands. One-shot per key.
+#[cfg(test)]
+pub(crate) mod origin_judgement_gate {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use tokio::sync::Notify;
+    #[derive(Clone)]
+    pub(crate) struct Gate {
+        pub(crate) reached: Arc<Notify>,
+        pub(crate) resume: Arc<Notify>,
+    }
+    fn registry() -> &'static Mutex<HashMap<String, Gate>> {
+        static R: OnceLock<Mutex<HashMap<String, Gate>>> = OnceLock::new();
+        R.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+    pub(crate) fn arm(cache_key: &str) -> Gate {
+        let g = Gate {
+            reached: Arc::new(Notify::new()),
+            resume: Arc::new(Notify::new()),
+        };
+        registry()
+            .lock()
+            .unwrap()
+            .insert(cache_key.to_string(), g.clone());
+        g
+    }
+    pub(crate) async fn hit(cache_key: &str) {
+        let g = registry().lock().unwrap().remove(cache_key);
+        if let Some(g) = g {
+            g.reached.notify_one();
+            g.resume.notified().await;
+        }
+    }
+}
 /// Test-only gate a write-stamp retry passes before its first attempt (`hit`) and signals on
 /// success (`done`), so a test can let an older store publish while the retry is held.
 #[cfg(test)]
@@ -7108,6 +7764,10 @@ pub(crate) struct FillWitness {
     /// The capturing proxy's copies to clear when the fill removes another version
     /// ([`VersionChangeSink`]); `None` for a witness captured without a `CacheManager`.
     version_change: Option<Arc<VersionChangeSink>>,
+    /// The unpublished-fill holds this fill's step took
+    /// ([`crate::journal_manager::FillNoteHold`]), shared with the witness it adopts, so they
+    /// last until the fill's last witness is dropped, after its journal append.
+    fill_notes: Arc<std::sync::Mutex<Vec<crate::journal_manager::FillNoteHold>>>,
 }
 
 impl PartialEq for FillWitness {
@@ -7119,6 +7779,23 @@ impl PartialEq for FillWitness {
 impl Eq for FillWitness {}
 
 impl FillWitness {
+    /// The witness of `token`, which this fill stamped itself under the key's slot lock when it
+    /// removed an older cached version for the newer one its own answer names
+    /// ([`CacheManager::apply_version_rule_locked`]). Nothing can stamp the marker between that
+    /// stamp and this witness's first check, so the removal does not void the fill's own
+    /// witness, while every fill whose witness is the marker's earlier token, of either version,
+    /// can no longer publish. The capture's lease stays with the original witness; the
+    /// pending-stamp check and the in-memory copies are shared.
+    pub(crate) fn adopting(&self, token: &WriteToken) -> Self {
+        Self {
+            token: Some(token.0.clone()),
+            lease: None,
+            probe: self.probe.clone(),
+            version_change: self.version_change.clone(),
+            fill_notes: self.fill_notes.clone(),
+        }
+    }
+
     /// A witness that matches no marker: the fill publishes nothing.
     pub(crate) fn unestablished() -> Self {
         Self {
@@ -7126,6 +7803,7 @@ impl FillWitness {
             lease: None,
             probe: None,
             version_change: None,
+            fill_notes: Arc::default(),
         }
     }
 
@@ -7137,6 +7815,7 @@ impl FillWitness {
             lease: lease.map(Arc::new),
             probe: None,
             version_change: None,
+            fill_notes: Arc::default(),
         }
     }
 
@@ -7150,6 +7829,13 @@ impl FillWitness {
     fn with_version_change_sink(mut self, sink: VersionChangeSink) -> Self {
         self.version_change = Some(Arc::new(sink));
         self
+    }
+    /// Keep `hold` until this fill's last witness is dropped.
+    pub(crate) fn keep_fill_note(&self, hold: crate::journal_manager::FillNoteHold) {
+        self.fill_notes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(hold);
     }
     /// After the fill removed the key's cached version for another version it read from S3:
     /// clear the capturing proxy's in-memory copies of the removed version.
@@ -7208,6 +7894,250 @@ impl FillWitness {
         }
         Self::journal_token_holds(meta_path, self.token.as_deref().unwrap_or(""))
     }
+}
+
+/// Whether an origin answer that names another non-empty ETag than a cached version is the
+/// newer version: both carry a `Last-Modified` and the answer's is strictly later. Amazon S3
+/// orders a key's writes by `Last-Modified` (a multipart upload's is the time it was created),
+/// on versioned and unversioned buckets alike. An equal or earlier value can be a late answer,
+/// or an older version made current again after the newer one was deleted, and the proxy
+/// cannot tell which; with either value missing there is no order. In those cases neither
+/// version stays cached. The one rule the publish gate, the fills' header-time step and the
+/// HEAD merge apply.
+pub(crate) fn answer_is_newer_version(cached: Option<&str>, answer: Option<&str>) -> bool {
+    let parse = |v: Option<&str>| v.and_then(|s| httpdate::parse_http_date(s.trim()).ok());
+    matches!((parse(cached), parse(answer)), (Some(c), Some(a)) if a > c)
+}
+
+/// What [`CacheManager::apply_version_rule_locked`] did with a cached version whose ETag differs
+/// from an answer's.
+pub(crate) enum VersionRuleOutcome {
+    /// The answer is the newer version: the cached one was removed and a fresh marker stamped,
+    /// and this witness of that marker lets the answer's fill publish.
+    AnswerCurrent(FillWitness),
+    /// The cached version was removed and the answer's fill declines. `stamped` is false when
+    /// the marker could not be stamped.
+    Removed { stamped: bool },
+}
+
+/// What an origin answer to a read says about the key, at its headers.
+#[derive(Clone, Copy)]
+pub(crate) enum OriginAnswer<'a> {
+    /// A `2xx` naming `etag`, with its `Last-Modified` when it has one.
+    Version {
+        etag: &'a str,
+        last_modified: Option<&'a str>,
+    },
+    /// A `404`: the object is gone.
+    Gone,
+    /// A `416` to a range that starts at `start`.
+    RangeNotSatisfiable { start: u64 },
+    /// A `412` to a request whose one `If-Match` was the single strong entity tag `etag`
+    /// (without its quotes): S3 holds no object of that version under the key now.
+    NotVersion { etag: &'a str },
+}
+
+/// What a fill does after [`CacheManager::act_on_origin_answer`].
+pub(crate) enum AnswerStep {
+    /// Go on as before.
+    Unchanged,
+    /// Go on, carrying this witness: the answer's version replaced the cached one.
+    Adopt(FillWitness),
+    /// Store nothing: the cached version was removed and neither version is cached.
+    Decline,
+}
+
+/// The version a request found cached for a key, from the document its own lookup loaded.
+#[derive(Debug, Clone)]
+pub(crate) struct LoadedVersion {
+    pub(crate) etag: String,
+    pub(crate) content_length: u64,
+}
+
+tokio::task_local! {
+    /// Per GET or HEAD request: each key's document as the request's last lookup of it found
+    /// it (`None` when no document was found), and when that lookup began. The fills'
+    /// header-time step compares an origin answer with it, so a key with nothing cached gains
+    /// no cache-volume work.
+    static REQUEST_DOCUMENTS: std::cell::RefCell<
+        HashMap<String, (Option<LoadedVersion>, std::time::Instant)>,
+    >;
+}
+
+/// Run `f` with a record of the documents its lookups load ([`note_request_document`]), or in
+/// the record already open.
+pub(crate) async fn with_request_documents<F: std::future::Future>(f: F) -> F::Output {
+    if REQUEST_DOCUMENTS.try_with(|_| ()).is_ok() {
+        f.await
+    } else {
+        let scope = RequestLookupScope(
+            NEXT_REQUEST_SCOPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        );
+        let id = scope.0;
+        let output = REQUEST_SCOPE
+            .scope(
+                id,
+                REQUEST_DOCUMENTS.scope(std::cell::RefCell::new(HashMap::new()), f),
+            )
+            .await;
+        drop(scope);
+        output
+    }
+}
+
+/// Record that this request's lookup of `cache_key`, begun at `looked_up_at`, found `doc`.
+/// No-op outside a request.
+pub(crate) fn note_request_document(
+    cache_key: &str,
+    doc: Option<&crate::cache_types::NewCacheMetadata>,
+    looked_up_at: std::time::Instant,
+) {
+    note_request_version(
+        cache_key,
+        doc.map(|d| LoadedVersion {
+            etag: d.object_metadata.etag.clone(),
+            content_length: d.object_metadata.content_length,
+        }),
+        looked_up_at,
+    );
+}
+
+/// [`note_request_document`] for a lookup that holds the version it found rather than the
+/// document (the HEAD entry's RAM tier, `CacheManager::get_head_cache_entry_unified`).
+pub(crate) fn note_request_version(
+    cache_key: &str,
+    version: Option<LoadedVersion>,
+    looked_up_at: std::time::Instant,
+) {
+    if let Ok(id) = REQUEST_SCOPE.try_with(|id| *id) {
+        register_request_lookup(id, cache_key, Some(looked_up_at));
+    }
+    let _ = REQUEST_DOCUMENTS.try_with(|docs| {
+        docs.borrow_mut()
+            .insert(cache_key.to_string(), (version, looked_up_at));
+    });
+}
+
+/// [`note_request_document`] for a lookup that found the `.meta` there but could not stat, read
+/// or parse it (`unreadable`). That is not absence, so the request's record of the key is
+/// dropped instead, and the answer step looks the key up itself
+/// ([`CacheManager::act_on_origin_answer`]).
+pub(crate) fn note_request_lookup(
+    cache_key: &str,
+    doc: Option<&crate::cache_types::NewCacheMetadata>,
+    unreadable: bool,
+    looked_up_at: std::time::Instant,
+) {
+    if unreadable {
+        let _ = REQUEST_DOCUMENTS.try_with(|docs| docs.borrow_mut().remove(cache_key));
+    } else {
+        note_request_document(cache_key, doc, looked_up_at);
+    }
+}
+
+/// What this request's lookups found for `cache_key`: `None` when it looked up nothing (or
+/// runs outside a request), `Some(None)` when it found no document.
+pub(crate) fn request_document(cache_key: &str) -> Option<Option<LoadedVersion>> {
+    REQUEST_DOCUMENTS
+        .try_with(|docs| docs.borrow().get(cache_key).map(|(doc, _)| doc.clone()))
+        .ok()
+        .flatten()
+}
+
+/// When this request's last lookup of `cache_key` began: `None` when it looked up nothing
+/// (or runs outside a request).
+pub(crate) fn request_lookup_at(cache_key: &str) -> Option<std::time::Instant> {
+    REQUEST_DOCUMENTS
+        .try_with(|docs| docs.borrow().get(cache_key).map(|(_, at)| *at))
+        .ok()
+        .flatten()
+}
+
+tokio::task_local! {
+    /// The request's entry in [`REQUEST_LOOKUPS`], set with [`REQUEST_DOCUMENTS`].
+    static REQUEST_SCOPE: u64;
+}
+
+/// Every lookup a GET or HEAD in flight has begun, by request: each key's hash
+/// ([`crate::journal_manager::unpublished_hash`]) and when the request's earliest lookup of it
+/// began. The unpublished-fill sweep prunes no entry such a lookup can still count
+/// ([`live_request_lookups`]).
+static REQUEST_LOOKUPS: std::sync::LazyLock<std::sync::Mutex<RequestLookups>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Request to its `(key hash, earliest lookup)` pairs.
+type RequestLookups = HashMap<u64, Vec<(u64, std::time::Instant)>>;
+
+/// The next request's [`REQUEST_LOOKUPS`] entry.
+static NEXT_REQUEST_SCOPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn request_lookups() -> std::sync::MutexGuard<'static, RequestLookups> {
+    REQUEST_LOOKUPS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// A request's [`REQUEST_LOOKUPS`] entry, removed when the request ends or is dropped.
+struct RequestLookupScope(u64);
+
+impl Drop for RequestLookupScope {
+    fn drop(&mut self) {
+        request_lookups().remove(&self.0);
+    }
+}
+
+/// Register, for the request, that a lookup of `cache_key` begins now, and return the instant.
+/// A lookup site calls this before it reads, so the unpublished-fill sweep cannot prune an
+/// entry this lookup may yet count. Outside a request, just the instant.
+pub(crate) fn begin_request_lookup(cache_key: &str) -> std::time::Instant {
+    match REQUEST_SCOPE.try_with(|id| *id) {
+        Ok(id) => register_request_lookup(id, cache_key, None),
+        Err(_) => std::time::Instant::now(),
+    }
+}
+
+/// Record in [`REQUEST_LOOKUPS`] that request `id` began a lookup of `cache_key` at `at` (now,
+/// read under the lock, when `None`), keeping the earliest per key. Returns the instant.
+fn register_request_lookup(
+    id: u64,
+    cache_key: &str,
+    at: Option<std::time::Instant>,
+) -> std::time::Instant {
+    let key = crate::journal_manager::unpublished_hash(cache_key);
+    let mut lookups = request_lookups();
+    let at = at.unwrap_or_else(std::time::Instant::now);
+    let list = lookups.entry(id).or_default();
+    match list.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, earliest)) => {
+            if at < *earliest {
+                *earliest = at;
+            }
+        }
+        None => list.push((key, at)),
+    }
+    at
+}
+
+/// For each key some GET or HEAD in flight has looked up, the earliest such lookup, and the
+/// instant the registry was read: a lookup registered after the read began after it.
+pub(crate) fn live_request_lookups() -> (std::time::Instant, HashMap<u64, std::time::Instant>) {
+    let lookups = request_lookups();
+    let taken_at = std::time::Instant::now();
+    let mut earliest: HashMap<u64, std::time::Instant> = HashMap::new();
+    for &(key, at) in lookups.values().flatten() {
+        earliest
+            .entry(key)
+            .and_modify(|e| {
+                if at < *e {
+                    *e = at;
+                }
+            })
+            .or_insert(at);
+    }
+    (taken_at, earliest)
+}
+
+/// Whether this runs inside a GET or HEAD's record ([`with_request_documents`]).
+fn in_request() -> bool {
+    REQUEST_DOCUMENTS.try_with(|_| ()).is_ok()
 }
 
 /// A marker a fill's capture created, and the shard directories it created for it.
@@ -7787,11 +8717,21 @@ enum HeadStoreOutcome {
         metadata: Box<crate::cache_types::NewCacheMetadata>,
         object_changed: bool,
     },
-    /// A HEAD-only `.meta` published where no parseable one was read.
+    /// A HEAD-only `.meta` published where no `.meta` was found.
     Created,
+    /// A HEAD-only `.meta` published over a document stored for another key that shares the
+    /// path (`NewCacheMetadata::is_stored_for`). One parseable `.meta` replaced another, so
+    /// nothing is credited.
+    ReplacedForeign,
+    /// Nothing published: the key's `.meta` is there but could not be read, so what it lists is
+    /// unknown and nothing replaces it.
+    Unreadable,
     /// Nothing published: the HEAD's version witness was superseded by a write or delete
     /// of the key acknowledged after its S3 request began.
     Superseded,
+    /// The HEAD named another version than the cached one with no later `Last-Modified`
+    /// ([`answer_is_newer_version`]): the cached entry was removed and nothing recorded.
+    Removed { was_staged: bool },
 }
 
 /// Test-only gate in the invalidation's range-unlink loop: parks the thread doing the
@@ -8168,6 +9108,15 @@ pub(crate) const PUT_ROUTER_READ_BOUND: std::time::Duration = std::time::Duratio
 /// finish goes to the background stamp retry ([`CacheManager::spawn_write_stamp_retry`]).
 pub(crate) const WRITE_CACHE_DELAY_BUDGET: std::time::Duration =
     std::time::Duration::from_millis(1000);
+/// The most cache work may hold a GET's or HEAD's response while acting on S3's answer to it:
+/// the answer step (`HttpProxy::act_on_origin_answer_at_headers`), and the removal an answer
+/// shows is due ([`CacheManager::invalidate_after_origin_change`]). The write's
+/// [`WRITE_CACHE_DELAY_BUDGET`], so a read's response waits on the cache no longer than a
+/// write's acknowledgement does, while another proxy's slot-lock hold or a cache volume failing
+/// over can last tens of seconds. Work that does not finish in time goes to the key's background
+/// retry with S3's answer, and the key is pending on this proxy until that retry lands
+/// ([`CacheManager::hand_origin_answer_to_retry`]).
+pub(crate) const ORIGIN_ANSWER_STEP_BUDGET: std::time::Duration = WRITE_CACHE_DELAY_BUDGET;
 /// One write's [`WRITE_CACHE_DELAY_BUDGET`]: the time its cache waits have held the
 /// response so far, shared by every clone. Only cache waits are charged, by their elapsed time,
 /// so S3's own time and the client's upload never are. Concurrent waits are each charged in
@@ -8963,9 +9912,93 @@ impl CacheManager {
             Ok((bucket, _)) => bucket.to_string(),
             Err(_) => return Some(OriginVerdict::Matches),
         };
-        self.origin_markers
+        if crate::origin_identity::is_uncacheable_reserved_bucket(&bucket) {
+            return Some(OriginVerdict::UncacheableHost);
+        }
+        let scope = crate::origin_identity::namespace_scope(host, &origin, &bucket);
+        if scope == crate::origin_identity::NamespaceScope::Uncacheable {
+            return Some(OriginVerdict::UncacheableHost);
+        }
+        let verdict = self
+            .origin_markers
             .get(&bucket)
-            .map(|state| state.verdict_for(&origin))
+            .map(|state| state.verdict_for(&origin))?;
+        match scope {
+            crate::origin_identity::NamespaceScope::Region(region) if verdict.permits_cache() => {
+                self.origin_markers
+                    .get(&crate::origin_identity::region_marker_memo_key(&bucket))
+                    .map(|state| crate::origin_identity::region_verdict(state.verdict_for(region)))
+            }
+            _ => Some(verdict),
+        }
+    }
+
+    /// [`Self::origin_verdict`] without claiming the bucket, for a read the proxy forwards
+    /// uncached, which writes nothing to the volume: the memoised verdict, else the bucket's
+    /// marker read within [`crate::origin_identity::ORIGIN_CLAIM_BOUND`] and memoised. `None`
+    /// when no marker is recorded, or it was not read in time.
+    pub(crate) async fn origin_verdict_without_claim(
+        &self,
+        cache_key: &str,
+        host: &str,
+    ) -> Option<crate::origin_identity::OriginVerdict> {
+        if let Some(verdict) = self.origin_verdict_memoised(cache_key, host) {
+            return Some(verdict);
+        }
+        let origin = crate::origin_identity::origin_identity(host)?;
+        let bucket = crate::disk_cache::parse_cache_key(cache_key)
+            .ok()?
+            .0
+            .to_string();
+        let path = crate::origin_identity::marker_path(&self.cache_dir.join("metadata"), &bucket);
+        let read = tokio::task::spawn_blocking(move || crate::origin_identity::read_marker(&path));
+        let state = tokio::time::timeout(crate::origin_identity::ORIGIN_CLAIM_BOUND, read)
+            .await
+            .ok()?
+            .ok()??;
+        let state = self
+            .origin_markers
+            .entry(bucket.clone())
+            .or_insert(state)
+            .value()
+            .clone();
+        let verdict = state.verdict_for(&origin);
+        let crate::origin_identity::NamespaceScope::Region(region) =
+            crate::origin_identity::namespace_scope(host, &origin, &bucket)
+        else {
+            return Some(verdict);
+        };
+        if !verdict.permits_cache() {
+            return Some(verdict);
+        }
+        let memo_key = crate::origin_identity::region_marker_memo_key(&bucket);
+        let memoised = self
+            .origin_markers
+            .get(&memo_key)
+            .map(|state| state.value().clone());
+        let state = match memoised {
+            Some(state) => state,
+            None => {
+                let path = crate::origin_identity::region_marker_path(
+                    &self.cache_dir.join("metadata"),
+                    &bucket,
+                );
+                let read =
+                    tokio::task::spawn_blocking(move || crate::origin_identity::read_marker(&path));
+                let state = tokio::time::timeout(crate::origin_identity::ORIGIN_CLAIM_BOUND, read)
+                    .await
+                    .ok()?
+                    .ok()??;
+                self.origin_markers
+                    .entry(memo_key)
+                    .or_insert(state)
+                    .value()
+                    .clone()
+            }
+        };
+        Some(crate::origin_identity::region_verdict(
+            state.verdict_for(region),
+        ))
     }
 
     /// [`Self::origin_verdict`], waiting at most `bound` for the bucket's first marker read or
@@ -8995,7 +10028,7 @@ impl CacheManager {
         host: &str,
         bound: std::time::Duration,
     ) -> crate::origin_identity::OriginVerdict {
-        use crate::origin_identity::{MarkerState, OriginVerdict};
+        use crate::origin_identity::{NamespaceScope, OriginVerdict};
 
         // A non-S3 host under an AWS partition suffix is uncacheable, decided before the
         // marker so it can neither claim a bucket nor match one.
@@ -9007,6 +10040,53 @@ impl CacheManager {
             // Nothing can be stored under this key — see the doc comment above.
             Err(_) => return OriginVerdict::Matches,
         };
+        // A reserved bucket name, such as an S3 Object Lambda Access Point alias, is
+        // uncacheable in every host and path form. Decided before the marker, as the host test
+        // is, so the bucket is never claimed. A path-style request reaches only this check.
+        if crate::origin_identity::is_uncacheable_reserved_bucket(&bucket) {
+            return OriginVerdict::UncacheableHost;
+        }
+        // A regional access point namespace is also bound to one Region by its region marker,
+        // read or claimed the same way once the origin marker matches, within what remains of
+        // `bound` (`origin_identity::NamespaceScope`).
+        let scope = crate::origin_identity::namespace_scope(host, &origin, &bucket);
+        if scope == NamespaceScope::Uncacheable {
+            return OriginVerdict::UncacheableHost;
+        }
+        let started = tokio::time::Instant::now();
+        let verdict = self
+            .marker_verdict_within(bucket.clone(), origin, bound, OriginVerdict::Matches)
+            .await;
+        match scope {
+            NamespaceScope::Region(region) if verdict.permits_cache() => {
+                crate::origin_identity::region_verdict(
+                    self.marker_verdict_within(
+                        crate::origin_identity::region_marker_memo_key(&bucket),
+                        region.to_string(),
+                        bound.saturating_sub(started.elapsed()),
+                        OriginVerdict::Unresolved,
+                    )
+                    .await,
+                )
+            }
+            _ => verdict,
+        }
+    }
+
+    /// The verdict of the marker memoised under `bucket` (a bucket, whose origin marker it is, or
+    /// a `origin_identity::region_marker_memo_key`) for a request recording `origin`, reading or
+    /// claiming the marker within `bound` when this process has not read it.
+    /// `on_claim_failure` is the verdict when the claim ends without a result: `Matches` for an
+    /// origin marker, which fails open (`origin_identity::read_or_claim`), and `Unresolved` for a
+    /// region marker, which fails closed (`origin_identity::read_or_claim_region`).
+    async fn marker_verdict_within(
+        &self,
+        bucket: String,
+        origin: String,
+        bound: std::time::Duration,
+        on_claim_failure: crate::origin_identity::OriginVerdict,
+    ) -> crate::origin_identity::OriginVerdict {
+        use crate::origin_identity::{MarkerState, OriginVerdict};
 
         if let Some(state) = self.origin_markers.get(&bucket) {
             return state.verdict_for(&origin);
@@ -9041,7 +10121,7 @@ impl CacheManager {
                 tokio::spawn(async move {
                     let claim_bucket = bucket_for_task.clone();
                     let claimed = tokio::task::spawn_blocking(move || {
-                        crate::origin_identity::read_or_claim(
+                        crate::origin_identity::read_or_claim_memo_key(
                             &metadata_dir,
                             &claim_bucket,
                             &origin_for_task,
@@ -9049,7 +10129,7 @@ impl CacheManager {
                     })
                     .await;
                     match claimed {
-                        Ok(state) => {
+                        Ok(Some(state)) => {
                             // A racing claim in an earlier process state may have inserted
                             // first. Its value came from the same on-disk marker, so either
                             // is correct; `or_insert` keeps whichever landed.
@@ -9064,10 +10144,15 @@ impl CacheManager {
                             ));
                             let _ = tx.send(Some(state));
                         }
+                        Ok(None) => {
+                            // A region claim that could not be recorded on the volume. Dropping
+                            // `tx` without sending tells waiters, which take `on_claim_failure`
+                            // (below). Not memoised, so the next request retries.
+                        }
                         Err(e) => {
                             // The blocking pool is gone or the task panicked. Dropping `tx`
-                            // without sending tells waiters, which fail open (below). Not
-                            // memoised, so the next request retries.
+                            // without sending tells waiters, which take `on_claim_failure`
+                            // (below). Not memoised, so the next request retries.
                             warn!(
                                 "Origin marker: claim task for bucket {} failed to run: {}. \
                                  Proceeding as though the bucket were unclaimed.",
@@ -9093,10 +10178,11 @@ impl CacheManager {
                 Some(state) => state.verdict_for(&origin),
                 None => OriginVerdict::Matches,
             },
-            // The claim task ended without a result: fail open, as before the change, on the
-            // reasoning that an infrastructure failure must not become a fleet-wide caching
-            // outage.
-            Ok(Err(_)) => OriginVerdict::Matches,
+            // The claim ended without a result. An origin marker fails open, as before the
+            // change, on the reasoning that an infrastructure failure must not become a
+            // fleet-wide caching outage. A region marker fails closed, since two Regions' access
+            // points of one name are ordinary use (`origin_identity::read_or_claim_region`).
+            Ok(Err(_)) => on_claim_failure,
             Err(_) => {
                 // At most one WARN per minute; the counter carries the total.
                 static LAST_WARN_SECS: std::sync::atomic::AtomicU64 =
@@ -9563,9 +10649,24 @@ impl CacheManager {
     /// The cache key of the object a request path names: `{bucket}/{object key}`, with the
     /// object key in its canonical spelling ([`canonical_s3_request_path`]), so every
     /// spelling of one S3 object (`%20` or `+`, either hex case, `%2F` or `/`) gives one
-    /// key. The bucket comes from a virtual-hosted host or, path-style, from the path's
-    /// first segment; an access point or Multi-Region Access Point host prefixes its own
+    /// key. The bucket comes from a virtual-hosted host or, path-style, from the path as S3
+    /// reads it; an access point or Multi-Region Access Point host prefixes its own
     /// namespace instead ([`extract_access_point_prefix`]).
+    ///
+    /// A path-style path to an Amazon S3 endpoint
+    /// ([`crate::origin_identity::is_aws_s3_endpoint`] of the same `host`) is read as S3 reads
+    /// it (measured, us-west-2): the whole path is decoded first, `%2F` included, then one
+    /// empty leading segment is dropped, and the bucket is what precedes the first `/` of what
+    /// remains. So `//bkt/k`, `/%2Fbkt/k` and `/bkt%2Fk` all name `bkt/k`, and `/bk%2Ft/k`
+    /// names `t/k` in `bk`. A second empty leading segment (`///bkt/k`), which S3 refuses as
+    /// `InvalidBucketName`, gives a key with two leading slashes, which cannot be sharded. No
+    /// such key that can be sharded starts with `/`. A read through `//bkt/k` or `/bkt%2Fk`
+    /// is sent to S3 uncached ([`Self::is_uncacheable_request_spelling`]), and a write through
+    /// one invalidates this key ([`Self::uncacheable_spelling_write_keys`]).
+    ///
+    /// Every other host (an S3-compatible store, or a virtual-hosted request to one, whose
+    /// path parsing is not measured) keeps the per-segment key: the bucket is the text before
+    /// the path's first literal `/`, and each segment is canonicalised on its own.
     pub fn generate_cache_key(path: &str, host: Option<&str>) -> String {
         let normalized_path = crate::disk_cache::normalize_cache_key(path);
         if let Some(namespace) = host.and_then(host_cache_namespace) {
@@ -9575,17 +10676,264 @@ impl CacheManager {
                 canonical_s3_request_path(&normalized_path, false)
             );
         }
-        // Path-style: S3 takes the bucket from the path's first literal segment.
-        match normalized_path.split_once('/') {
-            Some((bucket, key)) => format!(
+        if !host.is_some_and(crate::origin_identity::is_aws_s3_endpoint) {
+            return match normalized_path.split_once('/') {
+                Some((bucket, key)) => format!(
+                    "{}/{}",
+                    canonical_s3_request_path(bucket, true),
+                    canonical_s3_request_path(key, false)
+                ),
+                None => canonical_s3_request_path(&normalized_path, true),
+            };
+        }
+        Self::s3_path_style_cache_key(normalized_path)
+    }
+    /// The path-style cache key of `normalized_path` (a request path with one leading `/`
+    /// removed) read as Amazon S3 reads it, the branch of [`Self::generate_cache_key`] for an
+    /// Amazon S3 endpoint: decoded first, `%2F` included, then one empty leading segment
+    /// dropped and split at the first `/` of what remains.
+    fn s3_path_style_cache_key(normalized_path: String) -> String {
+        let Some(decoded) = decode_s3_request_path(&normalized_path) else {
+            // A malformed `%`, which S3 refuses: each segment keeps its literal spelling.
+            if normalized_path.starts_with("//") {
+                return normalized_path;
+            }
+            let raw = normalized_path
+                .strip_prefix('/')
+                .unwrap_or(&normalized_path);
+            return match raw.split_once('/') {
+                Some((bucket, key)) => format!(
+                    "{}/{}",
+                    canonical_s3_request_path(bucket, true),
+                    canonical_s3_request_path(key, false)
+                ),
+                None => canonical_s3_request_path(raw, true),
+            };
+        };
+        let rest = decoded.strip_prefix(b"/").unwrap_or(&decoded);
+        if rest.starts_with(b"/") {
+            return encode_s3_object_key(&decoded, false);
+        }
+        match rest.iter().position(|&b| b == b'/') {
+            Some(slash) => format!(
                 "{}/{}",
-                canonical_s3_request_path(bucket, true),
-                canonical_s3_request_path(key, false)
+                encode_s3_object_key(&rest[..slash], true),
+                encode_s3_object_key(&rest[slash + 1..], false)
             ),
-            None => canonical_s3_request_path(&normalized_path, true),
+            None => encode_s3_object_key(rest, true),
         }
     }
 
+    /// The bucket and object key a request names, exactly as [`Self::generate_cache_key`] takes
+    /// them for that `host` and `path` (the query already removed): the cache key's text before
+    /// its first `/`, and the text after it. The access log's bucket field, the per-bucket
+    /// metrics and the cache entry all take their bucket from here, so they name one bucket
+    /// for every spelling the cache key reads (a virtual-hosted or access point `Host`, and
+    /// `//bkt/k` or `/bkt%2Fk` to an Amazon S3 path-style host). A key with no object part
+    /// (`GET /bucket`) returns an empty key.
+    pub fn request_bucket_and_key(path: &str, host: Option<&str>) -> (String, String) {
+        let cache_key = Self::generate_cache_key(path, host);
+        match cache_key.split_once('/') {
+            Some((bucket, key)) => (bucket.to_string(), key.to_string()),
+            None => (cache_key, String::new()),
+        }
+    }
+    /// The cache key of the object Amazon S3 reads from `path`, whatever `host` is: for a
+    /// path-style request, the path decoded before it is split at the bucket, as
+    /// [`Self::generate_cache_key`] reads a path to an Amazon S3 endpoint, so `//bkt/k` and
+    /// `/bkt%2Fk` name `bkt/k`. A host that names a bucket or access point gives
+    /// [`Self::generate_cache_key`]'s key.
+    pub(crate) fn s3_reading_cache_key(path: &str, host: Option<&str>) -> String {
+        if host.and_then(host_cache_namespace).is_some() {
+            return Self::generate_cache_key(path, host);
+        }
+        Self::s3_path_style_cache_key(crate::disk_cache::normalize_cache_key(path))
+    }
+    /// Whether the proxy sends a request through `path` to S3 uncached: never read from or
+    /// filled into the cache, and, for a write, invalidating every key a store's reading of
+    /// the path gives ([`Self::uncacheable_spelling_write_keys`]). RFC 3986 (read 2026-12-18)
+    /// decides, with S3 object keys read as flat, so no reserved character delimits anything
+    /// inside a key:
+    ///
+    /// * A raw byte above `0x7F`, a raw `\`, or a `%` not followed by two hex digits: none is a
+    ///   URI character or a percent-encoding (RFC 3986 section 2). Amazon S3 reads a raw
+    ///   non-ASCII byte as `?`, and a store that keeps it reads another object.
+    /// * For a path-style request (no bucket or access point in `host`), an empty bucket
+    ///   segment (`//bkt/k`) or a `%2F` in the bucket segment (`/bkt%2Fk`). Split before it is
+    ///   decoded (section 2.4), each path names a bucket S3's naming rules forbid.
+    /// * A literal `+`, unless `host` is an Amazon S3 endpoint
+    ///   ([`crate::origin_identity::is_aws_s3_endpoint`]). Amazon S3 reads it as a space, RFC
+    ///   3986 as the octet `+`, and an S3-compatible store that follows the RFC holds another
+    ///   object under it.
+    /// * A `.` or `..` segment in the bucket or the key once every `%XX` is decoded, `%2F`
+    ///   included, unless `host` is an Amazon S3 endpoint. Amazon S3 keeps dot segments in the
+    ///   key, and RFC 3986 section 5.2.4 removes them, as front ends do: one that resolves them
+    ///   before it decodes reads `/bkt/x/../a` as `a` and `/bkt/x%2F..%2Fa` as `x/../a`, and one
+    ///   that decodes first reads both as `a`, so the two spellings, which share one key, name
+    ///   two objects there.
+    /// * A `\` spelled `%5C` (either hex case), unless `host` is an Amazon S3 endpoint. Amazon S3
+    ///   keeps it in the key, and a store that reads `\` as `/` holds one object under `x%5Ca`
+    ///   and `x/a`, which have two keys.
+    ///
+    /// Any other path is cached under [`Self::generate_cache_key`], which reads hex digits in
+    /// either case, an encoded unreserved character, and an encoded reserved character inside
+    /// the key as the octet each encodes (sections 2.1 to 2.3), so `a%2Fb`, `a%2fb` and `a/b`
+    /// share one entry.
+    pub(crate) fn is_uncacheable_request_spelling(path: &str, host: Option<&str>) -> bool {
+        let bytes = path.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'%' => {
+                    if !bytes
+                        .get(i + 1..i + 3)
+                        .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+                    {
+                        return true;
+                    }
+                    i += 3;
+                    continue;
+                }
+                b'\\' => return true,
+                b if b > 0x7F => return true,
+                _ => {}
+            }
+            i += 1;
+        }
+        let off_amazon_s3 = !host.is_some_and(crate::origin_identity::is_aws_s3_endpoint);
+        if bytes.contains(&b'+') && off_amazon_s3 {
+            return true;
+        }
+        let normalized = crate::disk_cache::normalize_cache_key(path);
+        let decoded = decode_request_path_reading(&normalized, true, true);
+        if off_amazon_s3 && has_dot_segment(&decoded) {
+            return true;
+        }
+        if off_amazon_s3 && decoded.contains(&b'\\') {
+            return true;
+        }
+        if host.and_then(host_cache_namespace).is_some() {
+            return false;
+        }
+        if normalized.starts_with('/') {
+            return true;
+        }
+        let bucket = normalized.split('/').next().unwrap_or_default();
+        bucket.to_ascii_lowercase().contains("%2f")
+    }
+    /// The cache keys a write through `path` may have changed the object of, when
+    /// [`Self::is_uncacheable_request_spelling`] holds for it, and none otherwise. Each key is
+    /// computed on its own and kept only if it can be sharded, because a key that cannot be
+    /// sharded is never settled, so none stands in for another: [`Self::generate_cache_key`]'s
+    /// key, and the key of every combination of the readings stores give the spellings that
+    /// set them apart. A literal `+` is a space (Amazon S3) or itself (RFC 3986), a raw byte
+    /// above `0x7F` is a `?` (Amazon S3) or itself, a `\`, raw or `%5C`, is itself or `/` (as
+    /// some servers read it), a malformed `%` is itself, and a path-style path is decoded before it
+    /// is split at the bucket (Amazon S3, measured: so `//bkt/k` and `/bkt%2Fk` name `bkt/k`)
+    /// or split first (RFC 3986 section 2.4). Each reading keeps its `.` and `..` segments (Amazon
+    /// S3) or removes them (RFC 3986 section 5.2.4): after decoding (so `/bkt/x%2F..%2Fa` names
+    /// `bkt/a`), or before it, from the segments between literal `/`s (so `/bkt/x/../a` names
+    /// `bkt/a`, and `/bkt/../other/k` names `other/k`).
+    pub(crate) fn uncacheable_spelling_write_keys(path: &str, host: Option<&str>) -> Vec<String> {
+        if !Self::is_uncacheable_request_spelling(path, host) {
+            return Vec::new();
+        }
+        let normalized = crate::disk_cache::normalize_cache_key(path);
+        let namespace = host.and_then(host_cache_namespace);
+        let mut keys = vec![
+            Self::generate_cache_key(path, host),
+            Self::s3_reading_cache_key(path, host),
+        ];
+        // A `\` as itself, and as `/`: raw, `%5C` in either hex case, or both.
+        let mut spellings = vec![normalized.clone()];
+        let raw_folded = normalized.replace('\\', "/");
+        let encoded_folded = normalized.replace("%5C", "/").replace("%5c", "/");
+        let both_folded = raw_folded.replace("%5C", "/").replace("%5c", "/");
+        for folded in [raw_folded, encoded_folded, both_folded] {
+            if !spellings.contains(&folded) {
+                spellings.push(folded);
+            }
+        }
+        for spelling in &spellings {
+            // The spelling with the dot segments between its literal `/`s removed, a segment
+            // counting as one when it decodes to `.` or `..` (`%2E` included).
+            let resolved =
+                String::from_utf8_lossy(&remove_dot_segments(spelling.as_bytes(), |segment| {
+                    decode_request_path_reading(&String::from_utf8_lossy(segment), false, false)
+                }))
+                .into_owned();
+            for plus_is_space in [true, false] {
+                for high_is_question in [true, false] {
+                    let decode = |raw: &str| {
+                        decode_request_path_reading(raw, plus_is_space, high_is_question)
+                    };
+                    let decoded = decode(spelling);
+                    // Decoded, with its dot segments kept, and removed after decoding.
+                    for path in [
+                        decoded.clone(),
+                        remove_dot_segments(&decoded, <[u8]>::to_vec),
+                    ] {
+                        if let Some(namespace) = &namespace {
+                            keys.push(format!(
+                                "{}/{}",
+                                namespace,
+                                encode_s3_object_key(&path, false)
+                            ));
+                            continue;
+                        }
+                        // Split at the bucket after decoding, as Amazon S3 reads it.
+                        let rest = path.strip_prefix(b"/").unwrap_or(&path);
+                        if !rest.starts_with(b"/") {
+                            if let Some(slash) = rest.iter().position(|&b| b == b'/') {
+                                keys.push(format!(
+                                    "{}/{}",
+                                    encode_s3_object_key(&rest[..slash], true),
+                                    encode_s3_object_key(&rest[slash + 1..], false)
+                                ));
+                            }
+                        }
+                    }
+                    // Split at the bucket, then decoded, as RFC 3986 reads it, with the dot
+                    // segments kept, and removed before decoding.
+                    for raw in [spelling.as_str(), resolved.as_str()] {
+                        if let Some(namespace) = &namespace {
+                            keys.push(format!(
+                                "{}/{}",
+                                namespace,
+                                encode_s3_object_key(&decode(raw), false)
+                            ));
+                            continue;
+                        }
+                        if let Some((bucket, key)) = raw.split_once('/') {
+                            keys.push(format!(
+                                "{}/{}",
+                                encode_s3_object_key(&decode(bucket), true),
+                                encode_s3_object_key(&decode(key), false)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        keys.retain(|k| Self::is_shardable_cache_key(k) && seen.insert(k.clone()));
+        keys
+    }
+    /// The cache key a write through a spelling [`Self::is_uncacheable_request_spelling`]
+    /// sends uncached settles first: [`Self::generate_cache_key`]'s key when it can be
+    /// sharded, else the first key of [`Self::uncacheable_spelling_write_keys`] (for
+    /// `/bkt%2Fk` to a store that is not Amazon S3, `bkt/k`). The write's other keys are
+    /// settled as its request-spelling keys.
+    pub(crate) fn uncacheable_spelling_settle_key(path: &str, host: Option<&str>) -> String {
+        let key = Self::generate_cache_key(path, host);
+        if Self::is_shardable_cache_key(&key) {
+            return key;
+        }
+        Self::uncacheable_spelling_write_keys(path, host)
+            .into_iter()
+            .next()
+            .unwrap_or(key)
+    }
     /// The cache key earlier versions derived: the request path exactly as the client
     /// spelled it. A proxy on an earlier version, sharing the cache during a rolling
     /// upgrade, caches and serves an object under this key, so a write also invalidates
@@ -9719,7 +11067,19 @@ impl CacheManager {
         let token = WriteToken::fresh();
         self.invalidate_cache_hierarchy_stamped(cache_key, Some(token.clone()))
             .await?;
+        self.forget_unpublished_fills(cache_key).await;
         Ok(token)
+    }
+
+    /// The key's marker was stamped here, so the fold supersedes every earlier fill of it on
+    /// this instance: drop its [`crate::journal_manager::UnpublishedFills`] entry.
+    async fn forget_unpublished_fills(&self, cache_key: &str) {
+        if let Some(consolidator) = self.journal_consolidator.read().await.as_ref() {
+            consolidator
+                .journal_manager()
+                .unpublished_fills()
+                .forget(cache_key);
+        }
     }
 
     /// [`Self::invalidate_for_write`] for the background stamp retry: the slot lock's
@@ -9736,7 +11096,116 @@ impl CacheManager {
             crate::metadata_lock_manager::LockExhaustionLog::Debug,
         )
         .await?;
+        self.forget_unpublished_fills(cache_key).await;
         Ok(token)
+    }
+
+    /// One attempt of the retry [`Self::act_on_unread_document`] handed a key to: read the key's
+    /// `.meta` under its slot lock and act on what S3 answered the read whose own lookup could
+    /// not read it. A document naming S3's version (for a `416`, one no longer than the range's
+    /// start) is left as it is, and nothing is removed or stamped: `Ok(false)`. Another version,
+    /// or no document, is removed as S3 showing it replaced removes it
+    /// ([`Self::invalidate_for_write_retry`], which stamps the marker, so every proxy's
+    /// fill-visibility copy stops serving and the fold retires the key's pending `Add`s):
+    /// `Ok(true)`. A document that still does not parse at a stable size
+    /// ([`crate::disk_cache::MetadataReadOutcome::Corrupt`]) names no version and is removed the
+    /// same way, so a corrupt `.meta` heals. `Err` while the read stays transient or the lock is
+    /// not taken: the key stays pending on this proxy and the retry tries again.
+    ///
+    /// `deferred` is for an answer the answer step handed over without failing to read the
+    /// document ([`Self::hand_origin_answer_to_retry`]): its outcome is counted in
+    /// `origin_answer_deferred_total`, not `origin_answer_unread_document_total`.
+    async fn settle_unread_document(
+        &self,
+        cache_key: &str,
+        answer: &UnreadAnswer,
+        deferred: bool,
+    ) -> Result<bool> {
+        let path = self.get_new_metadata_file_path(cache_key);
+        let stored_key = cache_key.to_string();
+        let document = self
+            .metadata_lock_manager()
+            .run_locked_blocking_logged(
+                cache_key,
+                crate::metadata_lock_manager::LockExhaustionLog::Debug,
+                move |meta_lock| {
+                    // The fill path's classifier, which retries a stale handle, an empty read
+                    // and a parse failure, and takes a failed stat for a transient miss.
+                    use crate::disk_cache::MetadataReadOutcome;
+                    let read = match crate::disk_cache::read_and_parse_metadata_blocking(
+                        &path,
+                        u64::MAX,
+                    ) {
+                        // Another key's document at this key's path names nothing of this
+                        // key's, so it is left alone.
+                        MetadataReadOutcome::Parsed(doc) => {
+                            Ok(Some(*doc).filter(|doc| doc.is_stored_for(&stored_key)))
+                        }
+                        MetadataReadOutcome::Missing | MetadataReadOutcome::Corrupt { .. } => {
+                            Ok(None)
+                        }
+                        MetadataReadOutcome::TransientMiss => Err(ProxyError::CacheError(
+                            "the metadata file still cannot be read".to_string(),
+                        )),
+                    };
+                    drop(meta_lock);
+                    read
+                },
+            )
+            .await??;
+        // A document with no ETag names no version, so it never names the answer's: it is
+        // removed as another version is.
+        let names_answer = document.as_ref().is_some_and(|doc| match answer {
+            UnreadAnswer::Version(etag) => {
+                !doc.object_metadata.etag.is_empty()
+                    && crate::revalidation::etags_equal_ignoring_quotes(
+                        &doc.object_metadata.etag,
+                        etag,
+                    )
+            }
+            UnreadAnswer::RangeNotSatisfiable(start) => {
+                *start >= doc.object_metadata.content_length
+            }
+            // Kept only when the document names a version, and not the one S3 disproved.
+            UnreadAnswer::NotVersion(etag) => {
+                !doc.object_metadata.etag.is_empty()
+                    && !crate::revalidation::etags_equal_ignoring_quotes(
+                        &doc.object_metadata.etag,
+                        etag,
+                    )
+            }
+        });
+        let read_when = if deferred {
+            "read after the origin's answer was handed to its retry"
+        } else {
+            "unreadable when the origin's answer arrived"
+        };
+        if names_answer {
+            if deferred {
+                note_deferred_answer(DeferredAnswerOutcome::Kept);
+            } else {
+                note_unread_document(UnreadDocumentOutcome::Kept);
+            }
+            info!(
+                "The key's document, {}, names the answer's version: kept: cache_key={}",
+                read_when, cache_key
+            );
+            return Ok(false);
+        }
+        self.invalidate_for_write_retry(cache_key).await?;
+        if deferred {
+            note_deferred_answer(DeferredAnswerOutcome::RetryRemoved);
+        } else {
+            note_unread_document(UnreadDocumentOutcome::RetryRemoved);
+        }
+        info!(
+            "The key's document, {}, names another version or is gone: removed: cache_key={}, \
+             document_found={}",
+            read_when,
+            cache_key,
+            document.is_some()
+        );
+        Ok(true)
     }
 
     /// After an acknowledged write's [`Self::invalidate_for_write`] failed: keep
@@ -9777,7 +11246,8 @@ impl CacheManager {
     /// they are kept out of the capacity acknowledged writes' retries need:
     ///
     /// - The key starts a retry task only while its directory runs fewer than half of
-    ///   [`WRITE_STAMP_RETRY_MAX_TASKS`]; otherwise it is not retried ([`WriteStampRetry::Shed`]).
+    ///   [`WRITE_STAMP_RETRY_MAX_TASKS`]; otherwise it waits in the untracked set
+    ///   ([`WriteStampRetry::Shed`]).
     ///   At most half the tasks therefore hold such a key at any time.
     /// - It is never put in the overflow queue or the node-local pending-stamp log, so it
     ///   costs no queue memory and no fsync on the response path, and no write waits in the
@@ -9788,44 +11258,97 @@ impl CacheManager {
     ///
     /// A failed write of the same key joins the retry and makes it a write's retry from then
     /// on. While it runs this proxy forwards the key's GET and HEAD to S3 and declines its
-    /// fills, as for a write. A shed or given-up stamp leaves the key as the failed invalidation
-    /// left it: a fill of it whose S3 request began before the invalidation can publish once the
-    /// key's slot lock admits it, as before these invalidations stamped. Logged at WARN at most
-    /// once per [`WRITE_STAMP_RETRY_WARN_INTERVAL`].
+    /// fills, as for a write. A shed or given-up stamp, or one whose task ended early, stays
+    /// pending the same way, in the untracked set, until a retry task with nothing queued takes
+    /// it and its stamp lands. Each is counted (`origin_change_stamp_deferred_total`) and logged
+    /// at WARN at most once per [`WRITE_STAMP_RETRY_WARN_INTERVAL`]. Such keys hold at most half
+    /// the set's bytes ([`untracked_origin_share_bytes`]), so a burst of them never makes the
+    /// whole scope pending; a key past that share is dropped ([`WriteStampRetry::Dropped`]),
+    /// counted the same way, and is not pending.
     pub(crate) fn spawn_origin_change_stamp_retry(
         self: &Arc<Self>,
         cache_key: &str,
     ) -> WriteStampRetry {
+        self.spawn_origin_retry(cache_key, None, false)
+    }
+
+    /// [`Self::spawn_origin_change_stamp_retry`] for a key whose answer step could not read its
+    /// document ([`Self::act_on_unread_document`]), with what S3 answered. The retry reads the
+    /// document under the slot lock until it can and then keeps it or removes it
+    /// ([`Self::settle_unread_document`]); the key is pending on this proxy until then, with the
+    /// same arms (started, joined, shed, dropped) as an origin-change stamp. Not counted in
+    /// `write_stamp_retried_total` or `write_stamp_retry_landed_total`, which count stamps:
+    /// its outcomes are `origin_answer_unread_document_total`'s.
+    pub(crate) fn spawn_unread_document_retry(
+        self: &Arc<Self>,
+        cache_key: &str,
+        answer: UnreadAnswer,
+    ) -> WriteStampRetry {
+        self.spawn_origin_retry(cache_key, Some(answer), false)
+    }
+
+    /// `deferred` marks `unread` as an answer the answer step handed over without failing to
+    /// read the document ([`Self::hand_origin_answer_to_retry`]).
+    fn spawn_origin_retry(
+        self: &Arc<Self>,
+        cache_key: &str,
+        unread: Option<UnreadAnswer>,
+        deferred: bool,
+    ) -> WriteStampRetry {
+        let counts_stamp = unread.is_none();
         let scope = self.stamp_retry_scope();
         let slot = Self::stamp_retry_slot(&scope, cache_key);
         let max_tasks = write_stamp_retry_max_tasks();
+        let mut overflowed = false;
         let outcome = {
             let mut state = lock_write_stamp_retries();
             let st = &mut *state;
+            note_unread_answer(st, &slot, unread, deferred);
             if let Some(joined) = st.keys.get_mut(&*slot) {
                 *joined += 1;
                 WriteStampRetry::Joined
             } else {
-                let dir = st.dirs.entry(scope).or_default();
+                let dir = st.dirs.entry(scope.clone()).or_default();
                 if dir.tasks < max_tasks / 2 {
                     dir.tasks += 1;
                     st.keys.insert(Arc::clone(&slot), 0);
                     st.origin_only.insert(Arc::clone(&slot));
                     WriteStampRetry::Started
                 } else {
-                    WriteStampRetry::Shed
+                    match note_untracked_write_stamp(st, &scope, &slot, 0, true) {
+                        UntrackedNote::OriginDropped => {
+                            forget_unread_answer(st, &slot);
+                            WriteStampRetry::Dropped
+                        }
+                        noted => {
+                            overflowed = noted == UntrackedNote::ScopeOverflowed { newly: true };
+                            WriteStampRetry::Shed
+                        }
+                    }
                 }
             }
         };
         match outcome {
             WriteStampRetry::Started => {
-                WRITE_STAMP_RETRIED.fetch_add(1, AtomicOrdering::Relaxed);
+                if counts_stamp {
+                    WRITE_STAMP_RETRIED.fetch_add(1, AtomicOrdering::Relaxed);
+                }
                 self.run_write_stamp_retry_task(slot, 0);
             }
             WriteStampRetry::Joined => {
-                WRITE_STAMP_RETRIED.fetch_add(1, AtomicOrdering::Relaxed);
+                if counts_stamp {
+                    WRITE_STAMP_RETRIED.fetch_add(1, AtomicOrdering::Relaxed);
+                }
             }
-            _ => note_origin_change_stamp_shed(cache_key, "half the stamp-retry tasks are busy"),
+            WriteStampRetry::Dropped => {
+                note_origin_change_stamp_dropped(cache_key, "half the stamp-retry tasks are busy");
+            }
+            _ => {
+                note_origin_change_stamp_shed(cache_key, "half the stamp-retry tasks are busy");
+                if overflowed {
+                    note_write_stamp_untracked_overflow(cache_key);
+                }
+            }
         }
         outcome
     }
@@ -9891,6 +11414,20 @@ impl CacheManager {
         }
     }
 
+    /// Hold `cache_key` pending on this proxy until the returned value is dropped: its GET and
+    /// HEAD go to S3 and its fills decline. For an answer step that waits, off the response
+    /// path, on the judgement of which origin S3's answer is about, so a retry of the key that
+    /// lands meanwhile does not leave the key servable before that answer has been acted on. A
+    /// key held only this way is not held by a retry: an answer acted on meanwhile is handed to
+    /// one ([`Self::note_origin_answer_while_pending`]).
+    pub(crate) fn hold_pending_while_judged(&self, cache_key: &str) -> JudgingPending {
+        let slot = Self::stamp_retry_slot(&self.stamp_retry_scope(), cache_key);
+        *lock_write_stamp_retries()
+            .judging
+            .entry(Arc::clone(&slot))
+            .or_insert(0) += 1;
+        JudgingPending(slot)
+    }
     /// Whether this proxy holds a pending write-order stamp for `cache_key`.
     #[cfg(test)]
     pub(crate) fn write_stamp_pending(&self, cache_key: &str) -> bool {
@@ -9959,7 +11496,8 @@ impl CacheManager {
                 }
                 if outcome == WriteStampRetry::Abandoned {
                     // the key stays pending here, untracked, until a task takes it.
-                    newly_overflowed = note_untracked_write_stamp(st, &scope, &slot, 0);
+                    newly_overflowed = note_untracked_write_stamp(st, &scope, &slot, 0, false)
+                        == UntrackedNote::ScopeOverflowed { newly: true };
                 }
                 outcome
             }
@@ -9982,7 +11520,8 @@ impl CacheManager {
             WriteStampRetry::Joined
             | WriteStampRetry::Queued
             | WriteStampRetry::Spilled
-            | WriteStampRetry::Shed => {
+            | WriteStampRetry::Shed
+            | WriteStampRetry::Dropped => {
                 WRITE_STAMP_RETRIED.fetch_add(1, AtomicOrdering::Relaxed);
             }
         }
@@ -10146,6 +11685,20 @@ impl CacheManager {
         for p in pending {
             let slot = Self::stamp_retry_slot(scope, &p.key);
             if st.keys.contains_key(&*slot) {
+                // A retry already holds the key. The write's record joins it, as a failed write
+                // of a held key does ([`Self::enqueue_write_stamp_retry`]): an origin retry (an
+                // origin-change stamp, or a comparison that keeps a document naming S3's
+                // version) becomes the write's and stamps, and its landing marks this record
+                // landed. Skipped, the record waited in the log with no task to reload it, and an
+                // origin retry that kept the document landed without the write's stamp.
+                if st.origin_only.remove(&*slot) {
+                    st.deferred_answers.remove(&*slot);
+                    st.unread_answers.remove(&*slot);
+                    if let Some(joined) = st.keys.get_mut(&*slot) {
+                        *joined += 1;
+                    }
+                }
+                note_log_token(&mut st.log_tokens, &slot, (read_seq, p.token));
                 continue;
             }
             let cost = write_stamp_overflow_cost(&slot);
@@ -10181,7 +11734,10 @@ impl CacheManager {
     fn run_write_stamp_retry_task(self: &Arc<Self>, first: Arc<str>, early_ends: u32) {
         let manager = Arc::clone(self);
         let scope = self.stamp_retry_scope();
+        // A landing stamp invalidates the key, which debits its ranges.
+        let cache_work = crate::shutdown::CacheWorkGuard::begin();
         tokio::spawn(async move {
+            let _cache_work = cache_work;
             let mut task = WriteStampRetryTask {
                 manager: Arc::clone(&manager),
                 scope,
@@ -10204,6 +11760,13 @@ impl CacheManager {
                     panic!("test seam: forced write-stamp retry task panic: cache_key={key}");
                 }
                 let mut attempts: u64 = 0;
+                // Whether the landing attempt wrote a stamp `write_stamp_retry_landed_total`
+                // counts: an unread-document comparison is counted in its own figure.
+                let mut counted = true;
+                // An unread-document or deferred key given up for a waiting write and dropped,
+                // with whether its answer was deferred: pending on this proxy until its removal
+                // below has landed or handed it to a stamp retry.
+                let mut removal: Option<(RemovalPending, bool)> = None;
                 let (landed, next, log_token, reload) = loop {
                     let joined_before = lock_write_stamp_retries()
                         .keys
@@ -10211,8 +11774,30 @@ impl CacheManager {
                         .copied()
                         .unwrap_or(0);
                     attempts += 1;
-                    match manager.invalidate_for_write_retry(&key).await {
+                    // A key whose answer step could not read its document, with no failed write
+                    // or removal joined since, is compared before anything is removed.
+                    let unread = {
+                        let st = lock_write_stamp_retries();
+                        if st.origin_only.contains(&*slot) {
+                            st.unread_answers
+                                .get(&*slot)
+                                .cloned()
+                                .map(|answer| (answer, st.deferred_answers.contains(&*slot)))
+                        } else {
+                            None
+                        }
+                    };
+                    let attempt = match &unread {
+                        Some((answer, deferred)) => {
+                            manager
+                                .settle_unread_document(&key, answer, *deferred)
+                                .await
+                        }
+                        None => manager.invalidate_for_write_retry(&key).await.map(|_| true),
+                    };
+                    match attempt {
                         Ok(_) => {
+                            counted = unread.is_none();
                             let mut state = lock_write_stamp_retries();
                             let st = &mut *state;
                             if st.keys.get(&*slot).copied().unwrap_or(0) != joined_before {
@@ -10224,6 +11809,7 @@ impl CacheManager {
                             }
                             st.keys.remove(&*slot);
                             st.origin_only.remove(&*slot);
+                            forget_unread_answer(st, &slot);
                             let log_token = st.log_tokens.remove(&*slot).map(|(_, token)| token);
                             let dir = st.dirs.entry(task.scope.clone()).or_default();
                             let queued = dir.queue.pop_front();
@@ -10245,7 +11831,7 @@ impl CacheManager {
                             break (true, next, log_token, reload);
                         }
                         Err(e) => {
-                            note_write_stamp_retry_failed(&key, attempts, &e);
+                            note_write_stamp_retry_failed(&key, attempts, &e, unread.is_some());
                             if attempts >= WRITE_STAMP_RETRY_ROTATE_AFTER {
                                 let mut state = lock_write_stamp_retries();
                                 let st = &mut *state;
@@ -10259,10 +11845,35 @@ impl CacheManager {
                                         st.queued_bytes = st
                                             .queued_bytes
                                             .saturating_sub(write_stamp_overflow_cost(&queued));
-                                        note_origin_change_stamp_shed(
-                                            &key,
-                                            "a write waited for its retry task",
+                                        // It waits, still pending, in the untracked set.
+                                        let noted = note_untracked_write_stamp(
+                                            st,
+                                            &task.scope,
+                                            &slot,
+                                            0,
+                                            true,
                                         );
+                                        if noted == (UntrackedNote::ScopeOverflowed { newly: true })
+                                        {
+                                            note_write_stamp_untracked_overflow(&key);
+                                        }
+                                        if noted == UntrackedNote::OriginDropped {
+                                            // Never compared: removed once the lock is
+                                            // released, as the spawn-time drop removes it.
+                                            removal =
+                                                take_unread_answer(st, &slot).map(|deferred| {
+                                                    (hold_removal_pending(st, &slot), deferred)
+                                                });
+                                            note_origin_change_stamp_dropped(
+                                                &key,
+                                                "a write waited for its retry task",
+                                            );
+                                        } else {
+                                            note_origin_change_stamp_shed(
+                                                &key,
+                                                "a write waited for its retry task",
+                                            );
+                                        }
                                         break (false, Some((queued, 0)), None, false);
                                     }
                                     // Head-of-line bound: this key stays pending and
@@ -10280,6 +11891,11 @@ impl CacheManager {
                         }
                     }
                 };
+                if let Some((pending, deferred)) = removal.take() {
+                    let why = note_uncompared_removal(deferred, "its retry gave way");
+                    manager.remove_for_origin_answer(&key, &why).await;
+                    drop(pending);
+                }
                 let (next_slot, next_early_ends) = match next {
                     Some((s, n)) => (Some(s), n),
                     None => (None, 0),
@@ -10288,7 +11904,9 @@ impl CacheManager {
                 task.early_ends = next_early_ends;
                 if landed {
                     backoff = WRITE_STAMP_RETRY_INITIAL_BACKOFF;
-                    WRITE_STAMP_RETRY_LANDED.fetch_add(1, AtomicOrdering::Relaxed);
+                    if counted {
+                        WRITE_STAMP_RETRY_LANDED.fetch_add(1, AtomicOrdering::Relaxed);
+                    }
                     if let Some(token) = log_token {
                         manager.note_write_stamp_landed_in_log(&key, token).await;
                     }
@@ -10358,15 +11976,70 @@ impl CacheManager {
     /// `invalidate_cache_hierarchy_stamped`). On an `Err` the key goes to the background stamp
     /// retry, within the share kept for these stamps ([`Self::spawn_origin_change_stamp_retry`]),
     /// and while it is pending this proxy forwards the key's GET and HEAD to S3.
+    ///
+    /// The removal holds the caller's response for at most [`ORIGIN_ANSWER_STEP_BUDGET`]. One that
+    /// has not finished by then (another process holds the key's slot lock, or the volume is
+    /// slow) is dropped: this proxy's in-memory copies of the key are cleared and the key goes to
+    /// the same retry, as a write's invalidation past its budget does. When no retry can hold the
+    /// key ([`WriteStampRetry::Dropped`]), the removal runs again in the background to the end of
+    /// the slot lock's schedule, and the key is pending on this proxy until it has
+    /// ([`Self::finish_cut_removal_in_background`]). Only a removal that failed after that
+    /// schedule leaves a dropped key not pending, the give-up the origin-change share allows.
     pub(crate) async fn invalidate_after_origin_change(
         self: &Arc<Self>,
         cache_key: &str,
     ) -> Result<()> {
-        let result = self.invalidate_for_write(cache_key).await.map(|_| ());
-        if result.is_err() {
-            self.spawn_origin_change_stamp_retry(cache_key);
+        let (result, cut) = match tokio::time::timeout(
+            ORIGIN_ANSWER_STEP_BUDGET,
+            self.invalidate_for_write(cache_key),
+        )
+        .await
+        {
+            Ok(result) => (result.map(|_| ()), false),
+            Err(_) => {
+                self.clear_in_memory_tiers(cache_key).await;
+                (
+                    Err(ProxyError::CacheError(format!(
+                        "the removal did not finish within {:?} and was handed to the background \
+                         stamp retry: cache_key={}",
+                        ORIGIN_ANSWER_STEP_BUDGET, cache_key
+                    ))),
+                    true,
+                )
+            }
+        };
+        if result.is_err()
+            && self.spawn_origin_change_stamp_retry(cache_key) == WriteStampRetry::Dropped
+            && cut
+        {
+            self.finish_cut_removal_in_background(cache_key);
         }
         result
+    }
+    /// The removal [`Self::invalidate_after_origin_change`] cut at [`ORIGIN_ANSWER_STEP_BUDGET`]
+    /// for a key no stamp retry could hold, run again in the background with no budget, so it
+    /// waits for the key's slot lock through the lock's whole schedule. The key is pending on
+    /// this proxy from here until the removal has landed or failed: its GET and HEAD go to S3 and
+    /// its fills decline, and no response waits for it. A removal that fails goes to the stamp
+    /// retry once more, and is dropped there only if the share is still full.
+    fn finish_cut_removal_in_background(self: &Arc<Self>, cache_key: &str) {
+        let slot = Self::stamp_retry_slot(&self.stamp_retry_scope(), cache_key);
+        let pending = hold_removal_pending(&mut lock_write_stamp_retries(), &slot);
+        let manager = Arc::clone(self);
+        let key = cache_key.to_string();
+        let cache_work = crate::shutdown::CacheWorkGuard::begin();
+        tokio::spawn(async move {
+            let _cache_work = cache_work;
+            if let Err(e) = manager.invalidate_for_write(&key).await {
+                warn!(
+                    "Cached entry removal failed in the background after its answer step's \
+                     budget; handing the key to the stamp retry: cache_key={}, error={}",
+                    key, e
+                );
+                manager.spawn_origin_change_stamp_retry(&key);
+            }
+            drop(pending);
+        });
     }
 
     /// [`Self::invalidate_acknowledged_write`] within what remains of `budget`. If it does
@@ -11277,10 +12950,13 @@ impl CacheManager {
             read
         };
         let metadata_content = match read {
-            Ok(content) => content,
+            Ok(content) => Some(content),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return LockedEntryRead::Done(ObjectEntryRemoval::NothingRemoved);
             }
+            // Read whole, but its bytes are not UTF-8: no proxy can parse it, so it is an
+            // unparseable document, removed below. A stamping caller's stamp then lands.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => None,
             // The document is there and may list the version this removal is for, so it is
             // not reported as absent.
             Err(e) => {
@@ -11292,12 +12968,13 @@ impl CacheManager {
                 return LockedEntryRead::Done(ObjectEntryRemoval::Unreadable);
             }
         };
-        let Ok(mut new_metadata) =
-            serde_json::from_str::<crate::cache_types::NewCacheMetadata>(&metadata_content)
-        else {
-            // Unparseable (a legacy `CacheEntry` shape, a corrupt document). It names no ranges
-            // this proxy can read, so there is nothing to debit, but the caller has decided the
-            // entry is stale: remove the document, or it outlives every invalidation.
+        let Some(mut new_metadata) = metadata_content.as_deref().and_then(|content| {
+            serde_json::from_str::<crate::cache_types::NewCacheMetadata>(content).ok()
+        }) else {
+            // Unparseable (a legacy `CacheEntry` shape, a corrupt document, bytes that are not
+            // UTF-8). It names no ranges this proxy can read, so there is nothing to debit, but
+            // the caller has decided the entry is stale: remove the document, or it outlives
+            // every invalidation.
             return LockedEntryRead::Done(match std::fs::remove_file(new_metadata_file_path) {
                 Ok(()) => {
                     warn!(
@@ -13614,14 +15291,21 @@ impl CacheManager {
             );
         }
         if summary.installed.len() < evicted_shards.len() {
+            let superseded = summary
+                .retained
+                .iter()
+                .filter(|(_, r)| *r == crate::staged_fold::FoldRetainReason::SupersededByLaterVisit)
+                .count();
             info!(
                 "Staging eviction: re-folded {} of {} evicted shard(s) ({} busy, {} \
-                 retained, reason={:?}); the rest keep their pre-eviction figure until \
+                 retained, {} of them superseded, reason={:?}); a superseded shard keeps a \
+                 later visit's figure, and the rest keep their pre-eviction figure until \
                  the periodic fold reaches them",
                 summary.installed.len(),
                 evicted_shards.len(),
                 summary.busy.len(),
                 summary.retained.len(),
+                superseded,
                 outcome.retain_reason().map(|r| r.label())
             );
         } else {
@@ -18941,6 +20625,18 @@ impl CacheManager {
         &self,
         cache_key: &str,
     ) -> Result<Option<crate::cache_types::NewCacheMetadata>> {
+        let looked_up_at = begin_request_lookup(cache_key);
+        let found = self.metadata_cached_unjudged_unnoted(cache_key).await;
+        match &found {
+            Ok(doc) => note_request_document(cache_key, doc.as_ref(), looked_up_at),
+            Err(_) => note_request_lookup(cache_key, None, true, looked_up_at),
+        }
+        found
+    }
+    async fn metadata_cached_unjudged_unnoted(
+        &self,
+        cache_key: &str,
+    ) -> Result<Option<crate::cache_types::NewCacheMetadata>> {
         // First, try to get from MetadataCache
         if let Some(metadata) = self.metadata_cache.get(cache_key).await {
             debug!("Metadata cache hit (RAM) for key: {}", cache_key);
@@ -18949,16 +20645,44 @@ impl CacheManager {
 
         // Cache miss or stale - read from disk
         let metadata_path = self.get_new_metadata_file_path(cache_key);
-        if !metadata_path.exists() {
+        // A stat that fails (EIO, ESTALE, EACCES) is not absence: `Path::exists` reports it as no
+        // file, and an answer would then find nothing to remove.
+        let present = metadata_path
+            .try_exists()
+            .map_err(|e| ProxyError::CacheError(format!("Failed to stat metadata file: {}", e)))?;
+        if !present {
+            #[cfg(test)]
+            crate::fill_visibility_tracker::fold_straddle_seam::run(
+                crate::fill_visibility_tracker::fold_straddle_seam::Site::MetadataCached,
+                cache_key,
+            )
+            .await;
             // No `.meta` yet. A streamed fill this instance committed but the consolidator has
             // not folded is described by the fill-visibility tracker. Returned, never cached.
             if let Some(tracked) = self.tracked_fill_metadata(cache_key).await {
                 return Ok(Some(tracked));
             }
-            debug!("Metadata not found on disk for key: {}", cache_key);
-            return Ok(None);
+            // A fold renames the `.meta` into place before it drops the entry it folded, so a
+            // read that found neither straddled a fold: stat once more, and read the `.meta` if
+            // it is there now (disk wins).
+            let present_now = metadata_path.try_exists().map_err(|e| {
+                ProxyError::CacheError(format!("Failed to stat metadata file: {}", e))
+            })?;
+            if !present_now {
+                debug!("Metadata not found on disk for key: {}", cache_key);
+                return Ok(None);
+            }
         }
         match self.read_new_cache_metadata_from_disk(&metadata_path).await {
+            // Another key's document at this key's path: read as an absent `.meta`.
+            Ok(metadata) if !metadata.is_stored_for(cache_key) => {
+                debug!(
+                    "The .meta at this key's path was stored for another key, treating as \
+                     absent: cache_key={}, stored_key={}",
+                    cache_key, metadata.cache_key
+                );
+                Ok(self.tracked_fill_metadata(cache_key).await)
+            }
             Ok(metadata) => {
                 // Disk wins, with one exception: a HEAD-only `.meta` of the same version as a
                 // fill this instance tracks (`tracked_fill_over_disk_meta`). That document is
@@ -19567,6 +21291,27 @@ impl CacheManager {
             .await
     }
 
+    /// Whether `metadata` may answer a `?partNumber=` read from the cache without asking S3, by
+    /// the document-level rules [`Self::lookup_part`] applies: not a write-cached entry with no
+    /// effective `Last-Modified`, a non-zero live `get_ttl` not yet passed since the entry was
+    /// cached or last confirmed by S3, not expired by a write, within stored expiry, and not a
+    /// staged entry past `put_ttl` that no origin `304` has confirmed since.
+    fn part_document_serves_from_cache(
+        metadata: &crate::cache_types::NewCacheMetadata,
+        get_ttl: std::time::Duration,
+        now: SystemTime,
+    ) -> bool {
+        let age = now
+            .duration_since(metadata.freshness_anchor())
+            .unwrap_or(std::time::Duration::ZERO);
+        !(metadata.object_metadata.is_write_cached
+            && metadata.object_metadata.effective_last_modified().is_none())
+            && !get_ttl.is_zero()
+            && age <= get_ttl
+            && !metadata.is_write_expired()
+            && now <= metadata.expires_at
+            && !metadata.is_put_ttl_expired_unvalidated(now)
+    }
     /// Whether the part lookup may use `part_ranges[part_number] = extent`: an entry a release
     /// from 3.0.7 on recorded (`part_layout_marked`), and not a part after the first at offset 0.
     /// Parts are contiguous from byte 0, so a later part at offset 0 is the shape a release
@@ -19757,6 +21502,59 @@ impl CacheManager {
         }
     }
 
+    /// The bytes `start..=end` of the object, out of the larger range `range_spec` lists, read
+    /// as a ranged GET's hit reads a slice of a cached range
+    /// ([`crate::disk_cache::DiskCacheManager::stream_range_data_between`]): the descriptor is
+    /// checked against the listing's file identity before its first byte, and the read stops at
+    /// the part's last byte. An LZ4 range file has no index of frame offsets, so the bytes before
+    /// the part are decoded and discarded into a 64 KiB scratch buffer on the reading thread.
+    ///
+    /// The read holds the part's bytes, at most `STREAM_QUEUE_DEPTH + 1` chunks of
+    /// [`PART_SLICE_CHUNK_BYTES`] in flight, the file reader's buffer (at most 256 KiB) and the
+    /// LZ4 decoder's two block buffers (64 KiB each for the independent 64 KiB blocks this proxy
+    /// writes), never the covering range. A part that ends before the range does is not checked
+    /// against the frame's content checksum, which follows the range's last byte, as for a
+    /// ranged GET's slice. Returns the part and the largest chunk the read received.
+    async fn load_part_slice(
+        disk_cache: &crate::disk_cache::DiskCacheManager,
+        range_spec: &crate::cache_types::RangeSpec,
+        start: u64,
+        end: u64,
+    ) -> Result<(Vec<u8>, usize)> {
+        use futures::StreamExt;
+        let (from, to) = (start - range_spec.start, end - range_spec.start + 1);
+        let part_length = usize::try_from(end - start + 1).map_err(|_| {
+            ProxyError::CacheError(format!(
+                "part of {} bytes is too large to read",
+                end - start + 1
+            ))
+        })?;
+        let (stream, skipped) = disk_cache
+            .stream_range_data_between(range_spec, PART_SLICE_CHUNK_BYTES, from, to)
+            .await?;
+        if skipped != from {
+            return Err(ProxyError::CacheError(format!(
+                "part slice of {} skipped {} bytes, not {}",
+                range_spec.file_path, skipped, from
+            )));
+        }
+        let mut stream = std::pin::pin!(stream);
+        let mut part = Vec::with_capacity(part_length);
+        let mut largest_read = 0usize;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            largest_read = largest_read.max(chunk.len());
+            if part.len() + chunk.len() > part_length {
+                return Err(ProxyError::CacheError(format!(
+                    "part slice of {} returned more than the part's {} bytes",
+                    range_spec.file_path, part_length
+                )));
+            }
+            part.extend_from_slice(&chunk);
+        }
+        Ok((part, largest_read))
+    }
+
     async fn lookup_part_inner(
         &self,
         cache_key: &str,
@@ -19880,8 +21678,10 @@ impl CacheManager {
         let age = SystemTime::now()
             .duration_since(metadata.freshness_anchor())
             .unwrap_or(std::time::Duration::ZERO);
-        // An entry a write expired is served only after an origin `304`.
-        if !for_revalidation && (get_ttl.is_zero() || age > get_ttl || metadata.is_write_expired())
+        // An entry a write expired is served only after an origin `304`, and so is a staged entry
+        // past `put_ttl`. The rules are `part_document_serves_from_cache`.
+        if !for_revalidation
+            && !Self::part_document_serves_from_cache(&metadata, get_ttl, SystemTime::now())
         {
             debug!(
                 "Part lookup: live get_ttl verdict is expired, forwarding to S3: cache_key={}, part_number={}, get_ttl={:?}, age={:?}",
@@ -19980,8 +21780,21 @@ impl CacheManager {
         } else {
             crate::cache_types::RangeLookupPurpose::FreshServe
         };
+        // `find_cached_ranges` answers with the first listing, in `.meta` order, that holds the
+        // whole extent. A listing that begins at the part's first byte goes first, so a part
+        // stored as its own range is read from that range, not out of a larger one listed
+        // earlier (the whole object a GET cached), which is decoded from its first byte. Only
+        // this copy's order changes; nothing writes it back.
+        let mut metadata = metadata;
+        metadata.ranges.sort_by_key(|r| r.start != start);
+        #[cfg(test)]
+        part_lookup_hook::before_coverage(cache_key);
+        // The `.meta` read above, not a second read: the listing whose file identity the read
+        // below checks is then the one the response's headers and the part's extent come from,
+        // so a document another proxy replaced between two reads cannot pair one version's
+        // headers and extent with another version's bytes.
         let overlapping_ranges = match disk_cache
-            .find_cached_ranges(cache_key, start, end, None, purpose)
+            .find_cached_ranges(cache_key, start, end, Some(&metadata), purpose)
             .await
         {
             Ok(lookup) => lookup.ranges,
@@ -20008,10 +21821,16 @@ impl CacheManager {
             }
         };
 
-        // Check if we have a complete match for the requested range
+        // Check if we have a complete match for the requested range. A listing that begins at
+        // the part's first byte (its own range, or one the part begins) is preferred, because a
+        // range file is decoded from its first byte.
+        let covers =
+            |range: &&crate::cache_types::RangeSpec| range.start <= start && range.end >= end;
         let complete_range = overlapping_ranges
             .iter()
-            .find(|range| range.start <= start && range.end >= end);
+            .filter(covers)
+            .find(|range| range.start == start)
+            .or_else(|| overlapping_ranges.iter().find(covers));
 
         if let Some(range_spec) = complete_range {
             debug!(
@@ -20019,8 +21838,20 @@ impl CacheManager {
                 cache_key, part_number, range_spec.start, range_spec.end
             );
 
-            // Load range data from disk - Handle cached part read failures (Requirement 11.3)
-            let range_data = match disk_cache.load_range_data(range_spec).await {
+            // Load range data from disk - Handle cached part read failures (Requirement 11.3).
+            // An exact listing is the part's own range file, read whole and checked as every
+            // buffered serve reads one. A larger listing is read as the part's slice
+            // ([`Self::load_part_slice`]), so the read holds the part, not the covering range.
+            let exact = range_spec.start == start && range_spec.end == end;
+            let loaded = if exact {
+                disk_cache.load_range_data(range_spec).await.map(|data| {
+                    let len = data.len();
+                    (data, len)
+                })
+            } else {
+                Self::load_part_slice(&disk_cache, range_spec, start, end).await
+            };
+            let (range_data, _largest_read) = match loaded {
                 Ok(data) => data,
                 Err(e) => {
                     // Handle cached part read failures - log and fall back to S3 (Requirement 11.3)
@@ -20067,53 +21898,46 @@ impl CacheManager {
                     return Ok(None); // Fall back to S3
                 }
             };
+            #[cfg(test)]
+            part_read_log::note(cache_key, range_data.len(), _largest_read);
 
-            // Extract the exact part data if the cached range is larger than the part
-            // Handle potential corruption during data extraction (Requirement 11.5)
-            let part_data = if range_spec.start == start && range_spec.end == end {
-                // Exact match - use all data
+            // Both reads return exactly the part's bytes, so any other length is damage
+            // (Requirement 11.5).
+            let part_length = (end - start + 1) as usize;
+            let part_data = if range_data.len() == part_length {
                 range_data
             } else {
-                // Cached range is larger - extract the part
-                let part_start_offset = (start - range_spec.start) as usize;
-                let part_length = (end - start + 1) as usize;
+                warn!("Cache corruption detected: part data length mismatch for cache_key={}, part_number={}, expected_length={}, actual_length={}",
+                      cache_key, part_number, part_length, range_data.len());
 
-                // Handle cache corruption - data size mismatch (Requirement 11.5)
-                if part_start_offset + part_length > range_data.len() {
-                    warn!("Cache corruption detected: part data extraction out of bounds for cache_key={}, part_number={}, expected_length={}, actual_length={}",
-                          cache_key, part_number, part_start_offset + part_length, range_data.len());
-
-                    // Record part cache error metric - Requirement 8.5
-                    if let Some(metrics_manager) = self.metrics_manager.read().await.as_ref() {
-                        metrics_manager
-                            .read()
-                            .await
-                            .record_part_cache_error(
-                                cache_key,
-                                part_number,
-                                "data_corruption",
-                                "part data extraction out of bounds",
-                            )
-                            .await;
-                    }
-
-                    // Invalidate the corrupted cache entry (Requirement 11.5)
-                    if let Err(invalidate_err) = self.invalidate_cache_hierarchy(cache_key).await {
-                        error!(
-                            "Failed to invalidate corrupted cache entry for cache_key={}: {}",
-                            cache_key, invalidate_err
-                        );
-                    } else {
-                        info!(
-                            "Successfully invalidated corrupted cache entry for cache_key={}",
-                            cache_key
-                        );
-                    }
-
-                    return Ok(None); // Fall back to S3
+                // Record part cache error metric - Requirement 8.5
+                if let Some(metrics_manager) = self.metrics_manager.read().await.as_ref() {
+                    metrics_manager
+                        .read()
+                        .await
+                        .record_part_cache_error(
+                            cache_key,
+                            part_number,
+                            "data_corruption",
+                            "part data length mismatch",
+                        )
+                        .await;
                 }
 
-                range_data[part_start_offset..part_start_offset + part_length].to_vec()
+                // Invalidate the corrupted cache entry (Requirement 11.5)
+                if let Err(invalidate_err) = self.invalidate_cache_hierarchy(cache_key).await {
+                    error!(
+                        "Failed to invalidate corrupted cache entry for cache_key={}: {}",
+                        cache_key, invalidate_err
+                    );
+                } else {
+                    info!(
+                        "Successfully invalidated corrupted cache entry for cache_key={}",
+                        cache_key
+                    );
+                }
+
+                return Ok(None); // Fall back to S3
             };
 
             // Construct response headers
@@ -20315,38 +22139,68 @@ impl CacheManager {
         let resolved = self.resolve_settings(cache_key).await;
         let should_compress = self.effective_compression(&resolved, cache_key, body.len() as u64);
 
+        // A listing of the part's version that begins at the part's first byte and holds its
+        // extent (the whole object a GET cached, for the first part) holds the part's bytes at
+        // the start of its file, so no second copy is compressed, written or published. A range
+        // file is one LZ4 frame decoded from its first byte, so a part that begins further into
+        // a listing is stored as its own range, as before, and each part hit decodes only the
+        // part's own bytes. The layout is still recorded below, under the populate's ETag gate.
+        // Judged from the `.meta` on disk without the slot lock: a listing removed or replaced
+        // in the meantime makes the next read of the part a miss, which fills it.
+        let resident = match self.read_metadata_file(cache_key).await {
+            Ok(Some(mut metadata)) => {
+                metadata.ranges.retain(|r| r.start == start);
+                crate::revalidation::etags_equal_ignoring_quotes(
+                    &metadata.object_metadata.etag,
+                    &object_metadata.etag,
+                ) && disk_cache.lists_servable_extent_containing(&metadata, start, end)
+            }
+            _ => false,
+        };
+
         // `prepare_range_store`'s two phases, with the witness attached to the publish.
-        let stored = match disk_cache
-            .prepare_range_store(
-                cache_key,
-                start,
-                end,
-                body,
-                object_metadata,
-                resolved.get_ttl,
-                should_compress,
-                fill_witness.clone(),
-            )
-            .await
-        {
-            Ok(Some(fill)) => fill.finish().await,
-            Ok(None) => Ok(()),
-            Err(e) => Err(e),
+        let stored = if resident {
+            debug!(
+                "Part {} for {} begins a cached range of its version; recording its layout \
+                 and storing no copy: range={}-{}",
+                part_number, cache_key, start, end
+            );
+            Ok(())
+        } else {
+            match disk_cache
+                .prepare_range_store(
+                    cache_key,
+                    start,
+                    end,
+                    body,
+                    object_metadata,
+                    resolved.get_ttl,
+                    should_compress,
+                    fill_witness.clone(),
+                )
+                .await
+            {
+                Ok(Some(fill)) => fill.finish().await,
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            }
         };
         match stored {
             Ok(()) => {
-                debug!(
-                    "Caching part {} for {} as range {}-{}",
-                    part_number, cache_key, start, end
-                );
+                if !resident {
+                    debug!(
+                        "Caching part {} for {} as range {}-{}",
+                        part_number, cache_key, start, end
+                    );
 
-                // Record part cache store metric - Requirement 8.2
-                if let Some(metrics_manager) = self.metrics_manager.read().await.as_ref() {
-                    metrics_manager
-                        .read()
-                        .await
-                        .record_part_cache_store(cache_key, part_number, body.len() as u64)
-                        .await;
+                    // Record part cache store metric - Requirement 8.2
+                    if let Some(metrics_manager) = self.metrics_manager.read().await.as_ref() {
+                        metrics_manager
+                            .read()
+                            .await
+                            .record_part_cache_store(cache_key, part_number, body.len() as u64)
+                            .await;
+                    }
                 }
 
                 // Populate metadata on first part if needed - Handle metadata update failures (Requirement 11.4)
@@ -20519,6 +22373,22 @@ impl CacheManager {
         }
 
         let mut metadata_updated = false;
+
+        // A staged entry a PUT through the proxy wrote has no `Last-Modified` (S3's PUT answer
+        // carries none), so no read serves it without asking S3. This part answer is of the
+        // document's own version (the ETag gate above) and carries one: record it, so the next
+        // read of the part is served or revalidated, not fetched again. No range is written.
+        if metadata.object_metadata.effective_last_modified().is_none() {
+            if let Some(last_modified) = headers
+                .get("last-modified")
+                .filter(|v| !v.trim().is_empty() && v.as_str() != "unknown")
+            {
+                metadata
+                    .object_metadata
+                    .set_last_modified(last_modified.clone());
+                metadata_updated = true;
+            }
+        }
 
         // A layout no 3.0.1 gate recorded may be another version's. Drop
         // it before recording this part, so the marker set below vouches only for parts this
@@ -20790,18 +22660,45 @@ impl CacheManager {
         cache_key: &str,
         current_head_ttl: Duration,
     ) -> Result<Option<HeadCacheEntry>> {
+        self.head_cache_entry_lookup(cache_key, current_head_ttl, true)
+            .await
+    }
+
+    /// [`Self::get_head_cache_entry_unified`], recording what the lookup found as this
+    /// request's lookup of the key only when `record` is set. A caller that already recorded
+    /// the request's own lookup (`has_cached_ranges`, after `get_metadata_from_disk`) passes
+    /// `false`, so a RAM copy of a document whose `.meta` is gone never replaces it.
+    async fn head_cache_entry_lookup(
+        &self,
+        cache_key: &str,
+        current_head_ttl: Duration,
+        record: bool,
+    ) -> Result<Option<HeadCacheEntry>> {
         debug!(
             "Retrieving HEAD cache entry (unified) for key: {}",
             cache_key
         );
 
         let now = SystemTime::now();
+        // This HEAD's lookup of the key, recorded as a GET's is (`metadata_cached_unjudged`), so
+        // the header-time step compares S3's answer with the version this lookup found.
+        let looked_up_at = record.then(|| begin_request_lookup(cache_key));
 
         // First tier: Check MetadataCache (RAM) for NewCacheMetadata
         if let Some(entry) = self
             .head_entry_from_ram_at(cache_key, current_head_ttl, now)
             .await
         {
+            if let Some(looked_up_at) = looked_up_at {
+                note_request_version(
+                    cache_key,
+                    Some(LoadedVersion {
+                        etag: entry.metadata.etag.clone(),
+                        content_length: entry.metadata.content_length,
+                    }),
+                    looked_up_at,
+                );
+            }
             return Ok(Some(entry));
         }
 
@@ -20809,9 +22706,34 @@ impl CacheManager {
         // RAM miss for HEAD purposes — reached disk lookup
         self.metadata_cache.record_head_miss();
         let metadata_path = self.get_new_metadata_file_path(cache_key);
-        if metadata_path.exists() {
+        // A stat that fails is not absence: nothing is recorded, and the answer step looks the
+        // key up itself. A lookup that records nothing (`record` unset) leaves the request's
+        // own record as it is.
+        let present = metadata_path.try_exists();
+        if let Err(e) = &present {
+            debug!("Failed to stat .meta file for HEAD {}: {}", cache_key, e);
+            if let Some(looked_up_at) = looked_up_at {
+                note_request_lookup(cache_key, None, true, looked_up_at);
+            }
+        }
+        if present.as_ref().is_ok_and(|present| *present) {
             match self.read_new_cache_metadata_from_disk(&metadata_path).await {
+                // Another key's document at this key's path: a miss, as for an absent `.meta`.
+                Ok(metadata) if !metadata.is_stored_for(cache_key) => {
+                    debug!(
+                        "HEAD: the .meta at this key's path was stored for another key, \
+                         treating as a miss: cache_key={}, stored_key={}",
+                        cache_key, metadata.cache_key
+                    );
+                    if let Some(looked_up_at) = looked_up_at {
+                        let tracked = self.tracked_fill_metadata(cache_key).await;
+                        note_request_document(cache_key, tracked.as_ref(), looked_up_at);
+                    }
+                }
                 Ok(metadata) => {
+                    if let Some(looked_up_at) = looked_up_at {
+                        note_request_document(cache_key, Some(&metadata), looked_up_at);
+                    }
                     // Store in MetadataCache for future requests.
                     //
                     // Census row 5, and the FIX `ram-tier-effectiveness:R1.6` is named for:
@@ -20895,6 +22817,13 @@ impl CacheManager {
                 Err(e) => {
                     debug!("Failed to read .meta file for HEAD {}: {}", cache_key, e);
                 }
+            }
+        } else if present.is_ok() {
+            // No `.meta`: what the lookup found is this proxy's own fill no fold has published,
+            // or nothing, as `metadata_cached_unjudged` finds it.
+            if let Some(looked_up_at) = looked_up_at {
+                let tracked = self.tracked_fill_metadata(cache_key).await;
+                note_request_document(cache_key, tracked.as_ref(), looked_up_at);
             }
         }
 
@@ -21048,7 +22977,7 @@ impl CacheManager {
                     return Ok(HeadStoreOutcome::Superseded);
                 }
                 let outcome = match Self::read_new_cache_metadata_file(&metadata_path) {
-                    Ok(existing_metadata) => {
+                    Ok(existing_metadata) if existing_metadata.is_stored_for(cache_key) => {
                         // Existing metadata found — update HEAD fields, preserving ranges
                         let preserved = existing_metadata.ranges.len();
                         Self::update_metadata_head_fields_locked(
@@ -21076,13 +23005,29 @@ impl CacheManager {
                                 cache_key, e
                             );
                         })
-                        .map(|(merged, object_changed)| HeadStoreOutcome::Merged {
-                            metadata: Box::new(merged),
-                            object_changed,
-                        })
                     }
-                    Err(_) => {
-                        // No existing metadata on disk — create HEAD-only
+                    Err(e)
+                        if !matches!(
+                            std::fs::symlink_metadata(&metadata_path),
+                            Err(ref absent) if absent.kind() == std::io::ErrorKind::NotFound
+                        ) =>
+                    {
+                        // The `.meta` is there but could not be read: a HEAD-only document over
+                        // it would drop the ranges it lists. Nothing is stored; the next HEAD
+                        // refreshes the fields.
+                        debug!(
+                            "Skipping HEAD metadata store for {}: its .meta could not be read: {}",
+                            cache_key, e
+                        );
+                        Ok(HeadStoreOutcome::Unreadable)
+                    }
+                    absent => {
+                        // No existing metadata on disk, or a document stored for another key
+                        // that shares this path (`NewCacheMetadata::is_stored_for`), which is
+                        // never merged into — create HEAD-only. Replacing another key's
+                        // document leaves the count of `.meta` files unchanged, so it is not
+                        // credited as a new object.
+                        let replaces_foreign = absent.is_ok();
                         Self::create_head_only_metadata_locked(
                             cache_key,
                             &metadata_path,
@@ -21104,11 +23049,20 @@ impl CacheManager {
                                 cache_key, e
                             );
                         })
-                        .map(|()| HeadStoreOutcome::Created)
+                        .map(|()| {
+                            if replaces_foreign {
+                                HeadStoreOutcome::ReplacedForeign
+                            } else {
+                                HeadStoreOutcome::Created
+                            }
+                        })
                     }
                 };
                 // Release on this thread: the `close` is a shared-storage round trip too.
                 drop(meta_lock);
+                if let Ok(HeadStoreOutcome::Removed { was_staged }) = &outcome {
+                    handle.block_on(fill_witness.after_version_change(cache_key, *was_staged));
+                }
                 // A HEAD-only `.meta` appeared where no parseable one was read, decided under
                 // the slot lock just released: credit it (see `credit_put_cached_object`).
                 if matches!(outcome, Ok(HeadStoreOutcome::Created)) {
@@ -21311,7 +23265,8 @@ impl CacheManager {
         };
         match outcome {
             crate::disk_cache::MetadataReadOutcome::Parsed(metadata)
-                if Self::is_append_md5_entry(&metadata.object_metadata) =>
+                if metadata.is_stored_for(cache_key)
+                    && Self::is_append_md5_entry(&metadata.object_metadata) =>
             {
                 AppendMd5Probe::AppendMd5Entry
             }
@@ -21547,6 +23502,10 @@ impl CacheManager {
             }
         };
 
+        if !metadata.is_stored_for(cache_key) {
+            // Another key's document at this key's path: nothing of this key's to repair.
+            return Ok(false);
+        }
         if !Self::is_empty_object_etag_entry(&metadata.object_metadata) {
             debug!(
                 "Empty-object-ETag repair re-read key={} under the slot lock and it no longer \
@@ -21624,7 +23583,7 @@ impl CacheManager {
         legacy_metadata: &CacheMetadata,
         effective_head_ttl: std::time::Duration,
         _meta_lock: &crate::metadata_lock_manager::MetadataLock,
-    ) -> Result<(crate::cache_types::NewCacheMetadata, bool)> {
+    ) -> Result<HeadStoreOutcome> {
         // Update HEAD fields with effective TTL
         metadata.refresh_head_ttl(effective_head_ttl);
         metadata.record_head_access();
@@ -21656,6 +23615,33 @@ impl CacheManager {
                 "HEAD merge clearing the ranges of a cache entry filled from an append-md5 response by a release before 3.0.7: cache_key={}",
                 cache_key
             );
+        }
+        // Another version: the HEAD's is recorded only when its `Last-Modified` is strictly
+        // later than the cached version's. Otherwise the HEAD may be a late answer, so the cached
+        // entry is removed and nothing is recorded, and the next HEAD asks S3.
+        if etag_changed
+            && !answer_is_newer_version(
+                metadata.object_metadata.effective_last_modified(),
+                Some(legacy_metadata.last_modified.as_str()).filter(|v| !v.is_empty()),
+            )
+        {
+            info!(
+                "HEAD answer names another object version than the cached one, not known to be \
+                 newer: the cached entry was removed and nothing recorded: cache_key={}, \
+                 cached={}, head={}",
+                cache_key, metadata.object_metadata.etag, legacy_metadata.etag
+            );
+            let consolidator = handle.block_on(journal_consolidator.read()).clone();
+            let (was_staged, _stamped) = handle.block_on(Self::remove_other_version_locked(
+                cache_dir,
+                cache_key,
+                metadata_path,
+                &metadata,
+                consolidator.as_ref(),
+                _meta_lock,
+                &WriteToken::fresh(),
+            ));
+            return Ok(HeadStoreOutcome::Removed { was_staged });
         }
         let object_changed = etag_changed || size_changed || append_md5_entry;
         if object_changed {
@@ -21786,7 +23772,10 @@ impl CacheManager {
         std::fs::rename(&temp_path, metadata_path)
             .map_err(|e| ProxyError::CacheError(format!("Failed to rename metadata: {}", e)))?;
 
-        Ok((metadata, object_changed))
+        Ok(HeadStoreOutcome::Merged {
+            metadata: Box::new(metadata),
+            object_changed,
+        })
     }
 
     /// The synchronous read-and-parse of `read_new_cache_metadata_from_disk`, for the HEAD
@@ -21975,10 +23964,16 @@ impl CacheManager {
 
         // Use the comprehensive cache hierarchy invalidation (includes multipart metadata clearing).
         // An acknowledged write or delete also stamps the key's write-order marker, so a pending
-        // store of an older write cannot publish over it on any proxy. The token is not
-        // needed here: nothing this caller stores carries it.
-        let is_write = matches!(operation, "PUT" | "DELETE" | "CompleteMultipartUpload");
-        let invalidated = if is_write {
+        // store of an older write cannot publish over it on any proxy. So does the eager delete
+        // of a key whose rule turned `read_cache_enabled` off (`read_cache_disabled_eager`): a
+        // GET fill whose S3 request began before the delete then cannot publish after it, and the
+        // fold retires its journal `Add`. The token is not needed here: nothing this caller
+        // stores carries it.
+        let stamps = matches!(
+            operation,
+            "PUT" | "DELETE" | "CompleteMultipartUpload" | "read_cache_disabled_eager"
+        );
+        let invalidated = if stamps {
             self.invalidate_for_write(cache_key).await.map(|_| ())
         } else {
             self.invalidate_cache_hierarchy(cache_key).await
@@ -22122,46 +24117,15 @@ impl CacheManager {
         Ok(())
     }
 
-    /// Store PUT data directly as a single range with write cache metadata
+    /// Store an acknowledged PUT's body as a single write-cached range, publishing only while
+    /// the key's write-order marker still holds `token` (stamped by
+    /// [`Self::invalidate_for_write`] on the response path).
     ///
-    /// This method implements the write-through cache finalization design:
-    /// - Stores object data as single range (0 to content-length-1)
-    /// - Sets is_write_cached=true in metadata
-    /// - Sets write_cache_expires_at based on put_ttl
-    /// - Sets write_cache_created_at and write_cache_last_accessed
-    ///
-    /// # Requirements (write-through-cache-finalization)
-    /// - Requirement 1.1: Store object data as single range (0 to content-length-1)
-    /// - Requirement 1.2: Create metadata with ETag and Content-Type from S3 response (Last-Modified learned on first cache-miss GET or first HEAD after PUT)
-    /// - Requirement 1.3: Set write cache TTL (default: 1 day)
-    pub async fn store_put_as_write_cached_range(
-        &self,
-        cache_key: &str,
-        data: &[u8],
-        etag: String,
-        last_modified: String,
-        content_type: Option<String>,
-        response_headers: HashMap<String, String>,
-    ) -> Result<()> {
-        // Resolve per-bucket put_ttl via bucket settings cascade
-        let resolved = self.resolve_settings(cache_key).await;
-        let effective_put_ttl = resolved.put_ttl;
-
-        self.store_put_as_write_cached_range_with_ttl(
-            cache_key,
-            data,
-            etag,
-            last_modified,
-            content_type,
-            response_headers,
-            effective_put_ttl,
-        )
-        .await
-    }
-
-    /// [`Self::store_put_as_write_cached_range`] for an acknowledged PUT whose response path
-    /// stamped `token` ([`Self::invalidate_for_write`]): publishes only while the key's
-    /// write-order marker still holds it.
+    /// - Stores the object data as one range (0 to content-length-1).
+    /// - Sets `is_write_cached`, `write_cache_expires_at` from the bucket's resolved `put_ttl`,
+    ///   `write_cache_created_at` and `write_cache_last_accessed` in the metadata.
+    /// - Takes the ETag and Content-Type from the S3 response; Last-Modified is learned on the
+    ///   first cache-miss GET or first HEAD after the PUT.
     pub(crate) async fn store_put_as_write_cached_range_guarded(
         &self,
         cache_key: &str,
@@ -22181,41 +24145,14 @@ impl CacheManager {
             content_type,
             response_headers,
             effective_put_ttl,
-            Some(token),
+            token,
         )
         .await
     }
 
-    /// Store PUT data as a write-cached range with an explicit TTL.
-    /// Called by `store_put_as_write_cached_range` (which resolves TTL from bucket settings)
-    /// and directly by callers that have already resolved settings.
-    pub async fn store_put_as_write_cached_range_with_ttl(
-        &self,
-        cache_key: &str,
-        data: &[u8],
-        etag: String,
-        last_modified: String,
-        content_type: Option<String>,
-        response_headers: HashMap<String, String>,
-        effective_put_ttl: std::time::Duration,
-    ) -> Result<()> {
-        self.store_put_as_write_cached_range_inner(
-            cache_key,
-            data,
-            etag,
-            last_modified,
-            content_type,
-            response_headers,
-            effective_put_ttl,
-            None,
-        )
-        .await
-        .map(|_| ())
-    }
-
-    /// The body of both forms above. With `guard`, the write-order check runs under the slot
-    /// lock before anything is renamed or written, and a successful publish clears the marker
-    /// in the same hold.
+    /// The body of [`Self::store_put_as_write_cached_range_guarded`]. The write-order check
+    /// runs under the slot lock before anything is renamed or written, and a successful
+    /// publish clears the marker in the same hold.
     async fn store_put_as_write_cached_range_inner(
         &self,
         cache_key: &str,
@@ -22225,7 +24162,7 @@ impl CacheManager {
         content_type: Option<String>,
         response_headers: HashMap<String, String>,
         effective_put_ttl: std::time::Duration,
-        guard: Option<WriteToken>,
+        token: WriteToken,
     ) -> Result<PublishOutcome> {
         use crate::cache_types::{NewCacheMetadata, ObjectMetadata};
 
@@ -22312,13 +24249,11 @@ impl CacheManager {
             // nothing and never debited. Held from before the read to after the rename.
             let meta_lock = self.metadata_lock_manager().acquire_lock(cache_key).await?;
             // The write-order check, under the lock that publishes below.
-            if let Some(token) = &guard {
-                if !write_marker_holds(&self.get_new_metadata_file_path(cache_key), token)
-                    || self.pending_stamp_probe(cache_key).declines()
-                {
-                    crate::metadata_lock_manager::release_off_worker(meta_lock).await;
-                    return Ok(PublishOutcome::Superseded);
-                }
+            if !write_marker_holds(&self.get_new_metadata_file_path(cache_key), &token)
+                || self.pending_stamp_probe(cache_key).declines()
+            {
+                crate::metadata_lock_manager::release_off_worker(meta_lock).await;
+                return Ok(PublishOutcome::Superseded);
             }
 
             // A re-PUT to an empty body still supersedes whatever `.meta` was here, and this
@@ -22337,7 +24272,7 @@ impl CacheManager {
             // The transaction ends at the rename; the gauges below neither read nor write the
             // `.meta`, so holding the slot over them would only widen the window in which a
             // peer is refused.
-            if guard.is_some() && store_result.is_ok() {
+            if store_result.is_ok() {
                 clear_write_marker_locked(&self.get_new_metadata_file_path(cache_key), &meta_lock);
             }
             crate::metadata_lock_manager::release_off_worker(meta_lock).await;
@@ -22500,14 +24435,12 @@ impl CacheManager {
         // The write-order check comes before the `.bin` rename: the range path is
         // version-independent, so renaming first would overwrite a newer version's bytes.
         // Dropping `pending_publish` unpublished removes the `.tmp`.
-        if let Some(token) = &guard {
-            if !write_marker_holds(&self.get_new_metadata_file_path(cache_key), token)
-                || self.pending_stamp_probe(cache_key).declines()
-            {
-                drop(pending_publish);
-                crate::metadata_lock_manager::release_off_worker(meta_lock).await;
-                return Ok(PublishOutcome::Superseded);
-            }
+        if !write_marker_holds(&self.get_new_metadata_file_path(cache_key), &token)
+            || self.pending_stamp_probe(cache_key).declines()
+        {
+            drop(pending_publish);
+            crate::metadata_lock_manager::release_off_worker(meta_lock).await;
+            return Ok(PublishOutcome::Superseded);
         }
 
         // Publish the `.bin` inside this hold, not before it. The path is version-independent,
@@ -22573,7 +24506,7 @@ impl CacheManager {
         // Store metadata immediately (.meta) so an immediate post-PUT GET is a
         // cache hit — read-after-write parity with the buffered path.
         let store_result = self.store_new_metadata(&metadata, &meta_lock).await;
-        if guard.is_some() && store_result.is_ok() {
+        if store_result.is_ok() {
             clear_write_marker_locked(&metadata_file_path, &meta_lock);
         }
         crate::metadata_lock_manager::release_off_worker(meta_lock).await;
@@ -22619,7 +24552,7 @@ impl CacheManager {
     /// Returns:
     /// - `Ok(Some(sink))` — capacity reserved and the incremental range write
     ///   began; the sink holds the reservation for its lifetime (RAII), matching
-    ///   `store_put_as_write_cached_range_with_ttl`.
+    ///   `store_put_as_write_cached_range_guarded`.
     /// - `Ok(None)` — write-cache capacity is unavailable; caching is skipped and
     ///   the caller still streams the body to the upstream (Req 7.2).
     /// - `Err(..)` — an unexpected failure beginning the range write.
@@ -22741,7 +24674,7 @@ impl CacheManager {
     /// [`WriteCacheRangeSink::finalize`].
     ///
     /// This mirrors the metadata-storing tail of
-    /// [`Self::store_put_as_write_cached_range_with_ttl`]: it stamps the per-range
+    /// [`Self::store_put_as_write_cached_range_guarded`]: it stamps the per-range
     /// compression facts onto the object metadata, builds the
     /// [`crate::cache_types::NewCacheMetadata`], and writes the `.meta`
     /// **immediately** via `store_new_metadata` (then invalidates the RAM metadata
@@ -22755,7 +24688,7 @@ impl CacheManager {
     ///
     /// Both single-PUT write-cache paths — the streaming one
     /// (`signed_put_handler::run_streaming_cache_write`) and the buffered one
-    /// ([`Self::store_put_as_write_cached_range_with_ttl`]) — publish their `.bin`
+    /// ([`Self::store_put_as_write_cached_range_guarded`]) — publish their `.bin`
     /// through [`WriteCacheRangeSink::finalize`] and then write the `.meta`
     /// **directly** via `store_new_metadata`, deliberately bypassing the journal so
     /// an immediate post-PUT GET is a cache hit. That choice is correct for
@@ -23011,7 +24944,7 @@ impl CacheManager {
     ///
     /// The mirror image of [`Self::credit_staged_range`], and it was missing. Both
     /// paths that replace an object's cached content —
-    /// [`Self::store_put_as_write_cached_range_with_ttl`] on a re-PUT and
+    /// [`Self::store_put_as_write_cached_range_guarded`] on a re-PUT and
     /// [`Self::store_full_object_as_range_witnessed`] when it supersedes partial ranges —
     /// deleted the old `.bin` files and then credited the new one, with nothing in
     /// between. One overwrite therefore left `write_cache_size` holding two copies of
@@ -23081,20 +25014,945 @@ impl CacheManager {
         }
     }
 
+    /// The rule for a cached version (`published`, read under `slot`) and an origin answer that
+    /// names another non-empty ETag ([`answer_is_newer_version`]). The cached version is removed
+    /// either way ([`Self::remove_other_version_locked`]) and the capturing proxy's in-memory
+    /// copies of it are cleared. When the answer is the newer version and the fresh marker was
+    /// stamped, the answer's fill goes on with a witness of that marker
+    /// ([`FillWitness::adopting`]); otherwise it declines and neither version stays cached.
+    /// Called by the publish gate (`disk_cache::publish_range_fill_under_slot_lock_at`) and by
+    /// [`Self::act_on_origin_answer`], so the two cannot differ.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the gate's handles, the locked read and the answer, as the gate holds them"
+    )]
+    pub(crate) async fn apply_version_rule_locked(
+        cache_dir: &std::path::Path,
+        cache_key: &str,
+        meta_path: &std::path::Path,
+        published: &crate::cache_types::NewCacheMetadata,
+        answer_last_modified: Option<&str>,
+        journal_consolidator: Option<&Arc<crate::journal_consolidator::JournalConsolidator>>,
+        slot: &crate::metadata_lock_manager::MetadataLock,
+        witness: &FillWitness,
+    ) -> VersionRuleOutcome {
+        let newer = answer_is_newer_version(
+            published.object_metadata.effective_last_modified(),
+            answer_last_modified,
+        );
+        let token = WriteToken::fresh();
+        let (was_staged, stamped) = Self::remove_other_version_locked(
+            cache_dir,
+            cache_key,
+            meta_path,
+            published,
+            journal_consolidator,
+            slot,
+            &token,
+        )
+        .await;
+        if stamped {
+            // The fold supersedes every earlier fill of the key on this instance.
+            if let Some(consolidator) = journal_consolidator {
+                consolidator
+                    .journal_manager()
+                    .unpublished_fills()
+                    .forget(cache_key);
+            }
+        }
+        witness.after_version_change(cache_key, was_staged).await;
+        if newer && stamped {
+            info!(
+                "An origin answer named a newer object version than the cached one (later \
+                 Last-Modified): the cached version was removed and the answer may be cached: \
+                 key={}, cached_last_modified={:?}, answer_last_modified={:?}",
+                cache_key,
+                published.object_metadata.effective_last_modified(),
+                answer_last_modified
+            );
+            VersionRuleOutcome::AnswerCurrent(witness.adopting(&token))
+        } else {
+            info!(
+                "An origin answer named another object version than the cached one, not known \
+                 to be newer: the cached version was removed and neither is cached: key={}, \
+                 meta_etag={}, cached_last_modified={:?}, answer_last_modified={:?}",
+                cache_key,
+                published.object_metadata.etag,
+                published.object_metadata.effective_last_modified(),
+                answer_last_modified
+            );
+            VersionRuleOutcome::Removed { stamped }
+        }
+    }
+
+    /// Act on what an origin answer to a read says about the key, when its headers arrive and
+    /// before any store decision, whether or not anything is then stored: another non-empty
+    /// ETag than the cached version's ([`Self::apply_version_rule_locked`] under the key's slot
+    /// lock), a `404`, or a `416` to a range that starts inside the cached version's length (the
+    /// current object is shorter). The last two remove the entry as S3 showing it gone does
+    /// ([`Self::invalidate_after_origin_change`]).
+    ///
+    /// Compared first with the document this request's own lookup loaded
+    /// ([`request_document`]): the same version gains no cache-volume work. When the lookup
+    /// found no published document, the answer is compared with this proxy's recorded read
+    /// fills ([`Self::retire_unpublished_fills_for_answer`]), and a key with none gains no
+    /// cache-volume work. A fill that goes on is recorded from this step, before its journal
+    /// `Add`, so an answer naming another version that arrives before the append retires it;
+    /// it is checked against the record under the same lock, so a fill another read recorded
+    /// of another version makes this one remove the key and decline, and a full record makes
+    /// it decline. A GET or HEAD that has not looked the key up looks it up here first.
+    /// A removal whose marker stamp fails goes to the background stamp retry
+    /// ([`Self::spawn_origin_change_stamp_retry`]), and the key stays pending on this proxy until
+    /// a stamp lands.
+    pub(crate) async fn act_on_origin_answer(
+        self: &Arc<Self>,
+        cache_key: &str,
+        witness: &FillWitness,
+        answer: OriginAnswer<'_>,
+    ) -> AnswerStep {
+        let mut document = request_document(cache_key);
+        if matches!(document, Some(None))
+            && witness.token().is_none()
+            && in_request()
+            && self.metadata_may_be_published(cache_key).await
+        {
+            // This request's lookup found nothing and it stores nothing, so no publish will
+            // compare S3's answer with the volume: a document another proxy published since
+            // the lookup is looked up and judged now, as for a request that looked nothing up.
+            document = None;
+        }
+        if document.is_none() && in_request() {
+            // This GET or HEAD has not looked the key up: look it up now, so the answer is
+            // compared with what is cached as of this step, a published version included.
+            if self.metadata_cached_unjudged(cache_key).await.is_err() {
+                // Read once more. A `.meta` removed or replaced between the first read's
+                // `exists` and its read is found absent or whole now, and a transient error may
+                // have cleared; either way the answer is then judged as usual.
+                if self.metadata_cached_unjudged(cache_key).await.is_err() {
+                    // A document that still does not parse at a stable size names no version:
+                    // it is judged as none, so the fill goes on and its publish replaces the
+                    // file (the heal). So is one removed while the classifier retried it
+                    // (another proxy's heal, say), as the reread above judges one found absent.
+                    // Any other failure leaves the cached version unknown.
+                    let looked_up_at = begin_request_lookup(cache_key);
+                    let Some(outcome) = self.metadata_names_no_version(cache_key).await else {
+                        return self.act_on_unread_document(cache_key, answer).await;
+                    };
+                    note_unread_document(outcome);
+                    note_request_document(cache_key, None, looked_up_at);
+                } else {
+                    note_unread_document(UnreadDocumentOutcome::Reread);
+                }
+            }
+            document = request_document(cache_key);
+        }
+        let Some(Some(loaded)) = document else {
+            // Records the answer's fill itself, under the check's lock.
+            return self
+                .retire_unpublished_fills_for_answer(cache_key, witness, answer)
+                .await;
+        };
+        let fill_etag = match (&answer, witness.token()) {
+            (OriginAnswer::Version { etag, .. }, Some(_)) => Some(*etag),
+            _ => None,
+        };
+        let step = self
+            .act_on_published_document(cache_key, witness, answer, loaded)
+            .await;
+        let Some(etag) = fill_etag else {
+            return step;
+        };
+        if matches!(step, AnswerStep::Decline) {
+            return step;
+        }
+        let Some(consolidator) = self.journal_consolidator.read().await.clone() else {
+            return step;
+        };
+        // Checked and recorded under one lock, as the no-document branch does, so of this
+        // fill and another read's fill of another version, whichever is checked second finds
+        // the first.
+        use crate::journal_manager::FillCheck;
+        match consolidator
+            .journal_manager()
+            .unpublished_fills()
+            .check_and_note(cache_key, etag, request_lookup_at(cache_key), true)
+        {
+            FillCheck::Noted(hold) => {
+                witness.keep_fill_note(hold);
+                step
+            }
+            FillCheck::Clear => step,
+            FillCheck::OtherVersion => {
+                self.remove_for_origin_answer(
+                    cache_key,
+                    "a fill of another version on this proxy is not yet published",
+                )
+                .await;
+                AnswerStep::Decline
+            }
+            FillCheck::Full => {
+                note_unpublished_record_full_decline();
+                debug!(
+                    "Unpublished-fill record full: the fill declines: cache_key={}",
+                    cache_key
+                );
+                AnswerStep::Decline
+            }
+        }
+    }
+
+    /// Drop this proxy's RAM metadata copy of `cache_key` when `answer` shows it is not the
+    /// current version: another non-empty ETag than the copy's (or the copy names none), a `404`,
+    /// a `416` to a range that starts inside the copy's length, or a `412` to an `If-Match` naming
+    /// the copy's ETag. Nothing on the volume changes.
+    /// For an answer whose key has no `.meta`: other proxies' copies are R5 allowance (1), this
+    /// proxy's is not.
+    async fn drop_ram_copy_of_another_version(&self, cache_key: &str, answer: &OriginAnswer<'_>) {
+        let Some((copy_etag, copy_length)) = self.metadata_cache.peek_version(cache_key) else {
+            return;
+        };
+        let other = match answer {
+            OriginAnswer::Version { etag, .. } => {
+                !etag.is_empty()
+                    && (copy_etag.is_empty()
+                        || !crate::revalidation::etags_equal_ignoring_quotes(&copy_etag, etag))
+            }
+            OriginAnswer::Gone => true,
+            OriginAnswer::RangeNotSatisfiable { start } => *start < copy_length,
+            OriginAnswer::NotVersion { etag } => {
+                !copy_etag.is_empty()
+                    && crate::revalidation::etags_equal_ignoring_quotes(&copy_etag, etag)
+            }
+        };
+        if other {
+            debug!(
+                "An origin answer shows this proxy's RAM metadata copy is not the current \
+                 version, with no published document: copy dropped: key={}, copy_etag={}",
+                cache_key, copy_etag
+            );
+            self.metadata_cache.invalidate(cache_key).await;
+        }
+    }
+
+    /// Whether the key's `.meta` may be on the volume now: it exists, or its stat failed. One
+    /// stat, without the slot lock and past the RAM tier.
+    async fn metadata_may_be_published(&self, cache_key: &str) -> bool {
+        let path = self.get_new_metadata_file_path(cache_key);
+        tokio::task::spawn_blocking(move || path.try_exists().unwrap_or(true))
+            .await
+            .unwrap_or(true)
+    }
+
+    /// The ETag the key's `.meta` on the volume names now, read without the slot lock and past
+    /// the RAM tier with the fill path's classifier: `Ok(None)` when there is no document or it
+    /// is confidently corrupt (it names no version), `Err(())` when it cannot be read.
+    async fn published_etag_now(&self, cache_key: &str) -> std::result::Result<Option<String>, ()> {
+        let path = self.get_new_metadata_file_path(cache_key);
+        let stored_key = cache_key.to_string();
+        tokio::task::spawn_blocking(move || {
+            use crate::disk_cache::MetadataReadOutcome;
+            match crate::disk_cache::read_and_parse_metadata_blocking(&path, u64::MAX) {
+                // Another key's document at this key's path publishes no version of this key.
+                MetadataReadOutcome::Parsed(doc) => Ok(Some(doc)
+                    .filter(|doc| doc.is_stored_for(&stored_key))
+                    .map(|doc| doc.object_metadata.etag)),
+                MetadataReadOutcome::Missing | MetadataReadOutcome::Corrupt { .. } => Ok(None),
+                MetadataReadOutcome::TransientMiss => Err(()),
+            }
+        })
+        .await
+        .unwrap_or(Err(()))
+    }
+
+    /// How the fill path's classifier finds the key's `.meta` names no version, if it does:
+    /// [`UnreadDocumentOutcome::Corrupt`] when it still does not parse at a stable size
+    /// ([`crate::disk_cache::MetadataReadOutcome::Corrupt`]), and
+    /// [`UnreadDocumentOutcome::Reread`] when it is gone
+    /// ([`crate::disk_cache::MetadataReadOutcome::Missing`]), as a reread that finds no document
+    /// is counted. `None` when it cannot be read, or parses now.
+    async fn metadata_names_no_version(&self, cache_key: &str) -> Option<UnreadDocumentOutcome> {
+        let path = self.get_new_metadata_file_path(cache_key);
+        tokio::task::spawn_blocking(move || {
+            match crate::disk_cache::read_and_parse_metadata_blocking(&path, u64::MAX) {
+                crate::disk_cache::MetadataReadOutcome::Corrupt { .. } => {
+                    Some(UnreadDocumentOutcome::Corrupt)
+                }
+                crate::disk_cache::MetadataReadOutcome::Missing => {
+                    Some(UnreadDocumentOutcome::Reread)
+                }
+                _ => None,
+            }
+        })
+        .await
+        .unwrap_or(None)
+    }
+
+    /// [`Self::act_on_origin_answer`] when its own lookup could not read the key's document,
+    /// twice, and the document is not confidently corrupt. The step cannot tell which version is cached, so it removes nothing S3's answer
+    /// may name as current. A `404` names no version and removes the key, as it does with the
+    /// document read. An answer naming a version, or a `416`, hands the key to the background
+    /// retry ([`Self::spawn_unread_document_retry`]), which reads the document under the slot
+    /// lock until it can, then keeps it when it names S3's answer and removes it otherwise
+    /// ([`Self::settle_unread_document`]). Until then the key is pending on this proxy: its GET
+    /// and HEAD go to S3 and its fills decline. Another proxy can serve the cached version until
+    /// that retry lands, plus `refresh_interval` for its RAM copy: R5's allowance (3), the
+    /// volume having refused the read. When no retry can hold the key
+    /// ([`WriteStampRetry::Dropped`]) or its answer ([`UNREAD_ANSWERS_MAX_KEYS`]), the step reads
+    /// the document once more under the slot lock and settles it now; only if that read fails
+    /// too is the key removed without a comparison, R5 being kept over the cached copy. The fill
+    /// declines in every case but an answer with no ETag.
+    async fn act_on_unread_document(
+        self: &Arc<Self>,
+        cache_key: &str,
+        answer: OriginAnswer<'_>,
+    ) -> AnswerStep {
+        let unread = match answer {
+            OriginAnswer::Version { etag, .. } => {
+                let etag = crate::http_proxy::strip_etag_quotes(etag.trim());
+                if etag.is_empty() {
+                    note_unread_document(UnreadDocumentOutcome::Unjudged);
+                    return AnswerStep::Unchanged;
+                }
+                UnreadAnswer::Version(etag.to_string())
+            }
+            OriginAnswer::Gone => {
+                self.remove_for_origin_answer(
+                    cache_key,
+                    "S3 answered 404 and the key's document could not be read",
+                )
+                .await;
+                // Counted once the removal has returned: a step cut off by its budget inside the
+                // removal hands the answer to the key's retry, which counts it instead.
+                note_unread_document(UnreadDocumentOutcome::Removed);
+                return AnswerStep::Decline;
+            }
+            OriginAnswer::RangeNotSatisfiable { start } => UnreadAnswer::RangeNotSatisfiable(start),
+            OriginAnswer::NotVersion { etag } => {
+                let etag = crate::http_proxy::strip_etag_quotes(etag.trim());
+                if etag.is_empty() {
+                    note_unread_document(UnreadDocumentOutcome::Unjudged);
+                    return AnswerStep::Unchanged;
+                }
+                UnreadAnswer::NotVersion(etag.to_string())
+            }
+        };
+        let answers_full =
+            lock_write_stamp_retries().unread_answers.len() >= UNREAD_ANSWERS_MAX_KEYS;
+        if answers_full
+            && self
+                .settle_unread_document(cache_key, &unread, false)
+                .await
+                .is_ok()
+        {
+            return AnswerStep::Decline;
+        }
+        if self.spawn_unread_document_retry(cache_key, unread.clone()) == WriteStampRetry::Dropped {
+            if self
+                .settle_unread_document(cache_key, &unread, false)
+                .await
+                .is_ok()
+            {
+                return AnswerStep::Decline;
+            }
+            self.remove_for_origin_answer(
+                cache_key,
+                "the key's document could not be read and no retry could hold the key",
+            )
+            .await;
+            // Counted once the removal has returned, as for a `404` above.
+            note_unread_document(UnreadDocumentOutcome::Removed);
+            return AnswerStep::Decline;
+        }
+        note_unread_document(UnreadDocumentOutcome::Pending);
+        info!(
+            "The key's document could not be read when the origin's answer arrived: the key is \
+             pending on this proxy until a retry reads it and keeps or removes it: cache_key={}",
+            cache_key
+        );
+        AnswerStep::Decline
+    }
+
+    /// [`Self::act_on_origin_answer`] for a request whose lookup loaded the document `loaded`.
+    async fn act_on_published_document(
+        self: &Arc<Self>,
+        cache_key: &str,
+        witness: &FillWitness,
+        answer: OriginAnswer<'_>,
+        loaded: LoadedVersion,
+    ) -> AnswerStep {
+        let (etag, last_modified) = match answer {
+            OriginAnswer::NotVersion { etag } => {
+                // A `412` to an `If-Match` naming another version than the one this request
+                // loaded proves nothing about the cached version.
+                if loaded.etag.is_empty()
+                    || !crate::revalidation::etags_equal_ignoring_quotes(&loaded.etag, etag)
+                {
+                    return AnswerStep::Unchanged;
+                }
+                self.remove_for_origin_answer(
+                    cache_key,
+                    "S3 answered 412 to an If-Match naming the cached ETag",
+                )
+                .await;
+                return AnswerStep::Decline;
+            }
+            OriginAnswer::Gone => {
+                self.remove_for_origin_answer(cache_key, "S3 answered 404")
+                    .await;
+                return AnswerStep::Decline;
+            }
+            OriginAnswer::RangeNotSatisfiable { start } => {
+                if start >= loaded.content_length {
+                    return AnswerStep::Unchanged;
+                }
+                self.remove_for_origin_answer(
+                    cache_key,
+                    "S3 answered 416 to a range that starts inside the cached length",
+                )
+                .await;
+                return AnswerStep::Decline;
+            }
+            OriginAnswer::Version {
+                etag,
+                last_modified,
+            } => (etag, last_modified),
+        };
+        if etag.is_empty() {
+            // The answer names no version: an origin that sends no `ETag`, out of scope.
+            return AnswerStep::Unchanged;
+        }
+        // A cached document with no ETag names no version, so it never matches the answer's:
+        // it takes the locked read below and is removed as another version is.
+        if !loaded.etag.is_empty()
+            && crate::revalidation::etags_equal_ignoring_quotes(&loaded.etag, etag)
+        {
+            // The answer names the version this request's lookup found. Another proxy may have
+            // published another version since the lookup, so the document published now is
+            // read (one read, without the slot lock). Only when it names another version, or
+            // none, does the answer go on to the locked read; when it cannot be read, the
+            // unread-document path keeps it if it names the answer's version.
+            match self.published_etag_now(cache_key).await {
+                Ok(Some(now))
+                    if now.is_empty()
+                        || !crate::revalidation::etags_equal_ignoring_quotes(&now, etag) => {}
+                Ok(_) => return AnswerStep::Unchanged,
+                Err(()) => {
+                    return self
+                        .act_on_unread_document(
+                            cache_key,
+                            OriginAnswer::Version {
+                                etag,
+                                last_modified,
+                            },
+                        )
+                        .await
+                }
+            }
+        }
+        let meta_path = self.get_new_metadata_file_path(cache_key);
+        let slot = match crate::metadata_lock_manager::acquire_slot_lock_within_budget(
+            &self.cache_dir,
+            cache_key,
+        )
+        .await
+        {
+            Ok(slot) => slot,
+            Err(_) => {
+                self.remove_for_origin_answer(
+                    cache_key,
+                    "another version, and the key's slot lock was not taken",
+                )
+                .await;
+                return AnswerStep::Decline;
+            }
+        };
+        let holds = witness.holds(&meta_path);
+        if !holds && witness.token().is_some() {
+            // A write was acknowledged since this fill's request began, or this proxy holds a
+            // pending stamp for the key: this fill publishes nothing, and the version it saw is
+            // removed all the same.
+            drop(slot);
+            self.remove_for_origin_answer(cache_key, "another version, witness not held")
+                .await;
+            return AnswerStep::Decline;
+        }
+        // From here `holds` is false only for an answer that stores nothing (no witness was
+        // established): it is judged against the document published now, read under the lock.
+        let read = match std::fs::read_to_string(&meta_path) {
+            // Another key's document at this key's path is read as an absent `.meta`.
+            Ok(text) => serde_json::from_str::<crate::cache_types::NewCacheMetadata>(&text)
+                .map(|doc| Some(doc).filter(|doc| doc.is_stored_for(cache_key)))
+                .map_err(|_| ()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(()),
+        };
+        let Ok(published) = read else {
+            // The `.meta` is there but could not be read under the lock, so which version it
+            // names is unknown: nothing is removed until a read shows it
+            // ([`Self::act_on_unread_document`]).
+            drop(slot);
+            return self
+                .act_on_unread_document(
+                    cache_key,
+                    OriginAnswer::Version {
+                        etag,
+                        last_modified,
+                    },
+                )
+                .await;
+        };
+        let Some(published) = published else {
+            if !holds {
+                // Stores nothing, and the version this request loaded is not on the volume:
+                // this proxy's copies of it are removed.
+                drop(slot);
+                self.remove_for_origin_answer(cache_key, "another version, witness not held")
+                    .await;
+                return AnswerStep::Decline;
+            }
+            // No `.meta`. The version this request loaded may be a copy only this proxy holds:
+            // its fill-visibility record of a fill no fold has published yet. When that record
+            // names another version it is removed as S3 showing it replaced removes it: the
+            // record is cleared, the stamp retires the fill's pending journal `Add` as
+            // superseded, and this fill declines. With no such record (a revalidation of this
+            // request already removed the entry, say) the answer goes on.
+            // A tracked copy with no ETag names no version, so it is another version.
+            let tracked_other =
+                self.fill_visibility_tracker
+                    .lookup(cache_key)
+                    .is_some_and(|tracked| {
+                        tracked.object_metadata.etag.is_empty()
+                            || !crate::revalidation::etags_equal_ignoring_quotes(
+                                &tracked.object_metadata.etag,
+                                etag,
+                            )
+                    });
+            if !tracked_other {
+                // The version this request loaded came from this proxy's RAM metadata copy, which
+                // outlived its `.meta` (another proxy removed it). A HEAD here is answered from
+                // that copy, so it is dropped; nothing on the volume names it.
+                drop(slot);
+                self.drop_ram_copy_of_another_version(
+                    cache_key,
+                    &OriginAnswer::Version {
+                        etag,
+                        last_modified,
+                    },
+                )
+                .await;
+                return AnswerStep::Unchanged;
+            }
+            drop(slot);
+            self.remove_for_origin_answer(
+                cache_key,
+                "another version than this proxy's copy not yet published",
+            )
+            .await;
+            return AnswerStep::Decline;
+        };
+        // A published document with no ETag names no version: it is removed as another
+        // version is.
+        let names_answer = !published.object_metadata.etag.is_empty()
+            && crate::revalidation::etags_equal_ignoring_quotes(
+                &published.object_metadata.etag,
+                etag,
+            );
+        if names_answer && holds {
+            return AnswerStep::Unchanged;
+        }
+        if names_answer {
+            // Stores nothing, and the document published now names the answer's version:
+            // another proxy published it after this request's lookup found another one. It is
+            // current, so it stays. This proxy's copies of another version (its RAM metadata
+            // copy, its fill-visibility record) are dropped, so it serves the published one; a
+            // fold of its own unpublished fill of another version meets the publish gate's
+            // version rule. With a pending stamp for the key on this proxy, the key is removed
+            // as before: the stamp's write may postdate the answer.
+            drop(slot);
+            if self.pending_stamp_probe(cache_key).pending() {
+                self.remove_for_origin_answer(cache_key, "another version, witness not held")
+                    .await;
+                return AnswerStep::Decline;
+            }
+            let tracked_other =
+                self.fill_visibility_tracker
+                    .lookup(cache_key)
+                    .is_some_and(|tracked| {
+                        tracked.object_metadata.etag.is_empty()
+                            || !crate::revalidation::etags_equal_ignoring_quotes(
+                                &tracked.object_metadata.etag,
+                                etag,
+                            )
+                    });
+            if tracked_other {
+                self.fill_visibility_tracker.invalidate(cache_key);
+            }
+            self.metadata_cache.invalidate(cache_key).await;
+            return AnswerStep::Unchanged;
+        }
+        if !holds {
+            drop(slot);
+            self.remove_for_origin_answer(cache_key, "another version, witness not held")
+                .await;
+            return AnswerStep::Decline;
+        }
+        let consolidator = self.journal_consolidator.read().await.clone();
+        let outcome = Self::apply_version_rule_locked(
+            &self.cache_dir,
+            cache_key,
+            &meta_path,
+            &published,
+            last_modified,
+            consolidator.as_ref(),
+            &slot,
+            witness,
+        )
+        .await;
+        drop(slot);
+        note_request_document(cache_key, None, std::time::Instant::now());
+        match outcome {
+            VersionRuleOutcome::AnswerCurrent(adopted) => AnswerStep::Adopt(adopted),
+            VersionRuleOutcome::Removed { stamped } => {
+                if !stamped {
+                    self.spawn_origin_change_stamp_retry(cache_key);
+                }
+                AnswerStep::Decline
+            }
+        }
+    }
+
+    /// [`Self::act_on_origin_answer`] for a request that found no published document. When
+    /// the answer names another version than one of this proxy's read fills that is not yet
+    /// published, or that a fold here published after this request's lookup began
+    /// ([`crate::journal_manager::UnpublishedFills`]), or is a `404` while such a fill exists,
+    /// or a `412` to an `If-Match` naming such a fill's version,
+    /// those fills are removed as S3 showing a cached version replaced removes it
+    /// ([`Self::remove_for_origin_answer`]): the stamp makes the fold retire each `Add` as
+    /// superseded, the fill-visibility record is dropped, and this fill declines. A key with no
+    /// such fill gains no cache-volume work. A fill (`witness` established) that goes on is
+    /// recorded under the same lock as the check, and declines when the record is full.
+    async fn retire_unpublished_fills_for_answer(
+        self: &Arc<Self>,
+        cache_key: &str,
+        witness: &FillWitness,
+        answer: OriginAnswer<'_>,
+    ) -> AnswerStep {
+        let Some(consolidator) = self.journal_consolidator.read().await.clone() else {
+            return AnswerStep::Unchanged;
+        };
+        let fills = consolidator.journal_manager().unpublished_fills();
+        let lookup_at = request_lookup_at(cache_key);
+        let retire = match answer {
+            OriginAnswer::Version { etag, .. } if !etag.is_empty() => {
+                use crate::journal_manager::FillCheck;
+                match fills.check_and_note(cache_key, etag, lookup_at, witness.token().is_some()) {
+                    FillCheck::OtherVersion => true,
+                    FillCheck::Clear => false,
+                    FillCheck::Noted(hold) => {
+                        witness.keep_fill_note(hold);
+                        false
+                    }
+                    FillCheck::Full => {
+                        note_unpublished_record_full_decline();
+                        debug!(
+                            "Unpublished-fill record full: the fill declines: cache_key={}",
+                            cache_key
+                        );
+                        return AnswerStep::Decline;
+                    }
+                }
+            }
+            OriginAnswer::Version { .. } => false,
+            OriginAnswer::Gone => fills.any_pending(cache_key, lookup_at),
+            OriginAnswer::RangeNotSatisfiable { .. } => false,
+            OriginAnswer::NotVersion { etag } => fills.pending_of_version(
+                cache_key,
+                crate::http_proxy::strip_etag_quotes(etag.trim()),
+                lookup_at,
+            ),
+        };
+        if !retire {
+            return AnswerStep::Unchanged;
+        }
+        self.remove_for_origin_answer(
+            cache_key,
+            "another version than this proxy's fills no fold has published",
+        )
+        .await;
+        AnswerStep::Decline
+    }
+
+    /// [`Self::act_on_origin_answer`] for a key pending on this proxy, in memory: no volume read
+    /// and no lock. A removal pending for the key removes whatever it finds when it lands, so S3's
+    /// answer adds nothing to it. A retry comparing an unread document with an earlier answer
+    /// ([`Self::spawn_unread_document_retry`]) keeps that document only when this answer names the
+    /// same; another answer, or a `404`, makes it a removal, and a comparison under way runs again
+    /// as one. A key pending only in the node-local log or an overflowed scope, or held by an
+    /// answer step judging an answer's origin, or whose retry landed since the check, is handed
+    /// to a retry with this answer
+    /// ([`Self::hand_origin_answer_to_retry`]). This proxy's in-memory copies of the key are
+    /// dropped. Returns `false`, having done nothing, when the key is not pending on this proxy.
+    pub(crate) async fn note_origin_answer_while_pending(
+        self: &Arc<Self>,
+        cache_key: &str,
+        answer: &OriginAnswer<'_>,
+    ) -> bool {
+        if !self.pending_stamp_probe(cache_key).pending() {
+            return false;
+        }
+        let Some(unread) = retry_answer(answer) else {
+            // An answer naming no version tells the retry nothing.
+            return true;
+        };
+        let slot = Self::stamp_retry_slot(&self.stamp_retry_scope(), cache_key);
+        let tracked = {
+            let mut state = lock_write_stamp_retries();
+            let st = &mut *state;
+            let tracked = st.keys.contains_key(&*slot)
+                || st.untracked.contains_key(&*slot)
+                || st.removing.contains_key(&*slot);
+            if tracked
+                && st
+                    .unread_answers
+                    .get(&*slot)
+                    .is_some_and(|recorded| unread.as_ref() != Some(recorded))
+            {
+                forget_unread_answer(st, &slot);
+                if let Some(joined) = st.keys.get_mut(&*slot) {
+                    *joined += 1;
+                }
+            }
+            tracked
+        };
+        if tracked {
+            self.clear_in_memory_tiers(cache_key).await;
+        } else {
+            self.hand_answer_to_retry(cache_key, answer, DeferredAnswerOutcome::StampPending)
+                .await;
+        }
+        true
+    }
+
+    /// Hand S3's answer, which the answer step did not finish acting on within
+    /// [`ORIGIN_ANSWER_STEP_BUDGET`], to the key's background retry, without waiting on the volume
+    /// or a lock. This proxy's in-memory copies of the key are dropped. An answer naming a version,
+    /// or a `416`, goes to the retry that reads the document under the slot lock and keeps it only
+    /// when it names the answer's version ([`Self::spawn_unread_document_retry`]); a `404` goes to
+    /// the origin-change stamp retry, which removes the key
+    /// ([`Self::spawn_origin_change_stamp_retry`]). The key is pending on this proxy until that
+    /// retry lands: its GET and HEAD go to S3 and its fills decline, and another proxy can serve
+    /// the cached version until then plus `refresh_interval`, R5's allowance (3). When no retry
+    /// can hold the key ([`WriteStampRetry::Dropped`], counted and logged there), the removal is
+    /// started in the background instead, and the key is pending on this proxy until it has
+    /// landed or handed the key to a stamp retry. A key pending only while an answer step judges
+    /// another request's origin is compared in the background instead
+    /// ([`Self::settle_unread_document`]), and is pending until that lands. Counted in
+    /// `origin_answer_deferred_total` (`step_timeout`, or `dropped`), and the comparison's
+    /// outcome there when it lands.
+    pub(crate) async fn hand_origin_answer_to_retry(
+        self: &Arc<Self>,
+        cache_key: &str,
+        answer: &OriginAnswer<'_>,
+    ) {
+        self.hand_answer_to_retry(cache_key, answer, DeferredAnswerOutcome::StepTimeout)
+            .await;
+    }
+
+    /// [`Self::hand_origin_answer_to_retry`] for `cause`: [`DeferredAnswerOutcome::StepTimeout`]
+    /// for an answer step past its budget, [`DeferredAnswerOutcome::StampPending`] for a key
+    /// pending on this proxy that no retry holds in memory
+    /// ([`Self::note_origin_answer_while_pending`]).
+    async fn hand_answer_to_retry(
+        self: &Arc<Self>,
+        cache_key: &str,
+        answer: &OriginAnswer<'_>,
+        cause: DeferredAnswerOutcome,
+    ) {
+        let Some(unread) = retry_answer(answer) else {
+            return;
+        };
+        self.clear_in_memory_tiers(cache_key).await;
+        let compared = unread.clone();
+        let outcome = match unread {
+            Some(unread) => self.spawn_origin_retry(cache_key, Some(unread), true),
+            None => self.spawn_origin_change_stamp_retry(cache_key),
+        };
+        if outcome == WriteStampRetry::Dropped {
+            let slot = Self::stamp_retry_slot(&self.stamp_retry_scope(), cache_key);
+            // A key pending on this proxy only while an answer step judges another request's
+            // origin has no write, removal or retry of its own pending, so nothing requires its
+            // copy to go uncompared: the answer is compared with the key's document in the
+            // background, as its retry would have compared it, and the key is pending until
+            // that lands. Otherwise a request from another origin, judged meanwhile, would
+            // lead to this origin's copy being removed although S3 named it.
+            let beyond = self.pending_stamp_probe(cache_key).pending_beyond_judging();
+            // The answer is recorded as the key's retry records its own
+            // ([`WriteStampRetries::unread_answers`]), so an answer for the key that differs from
+            // it while the comparison runs forgets it ([`Self::note_origin_answer_while_pending`])
+            // and the comparison ends as a removal ([`Self::settle_judged_only`]). With no room
+            // to record it, the key is removed uncompared below.
+            let judged_only = compared.filter(|_| !beyond).and_then(|answer| {
+                let mut st = lock_write_stamp_retries();
+                let st = &mut *st;
+                (st.judging.contains_key(&*slot)
+                    && !st.unread_answers.contains_key(&*slot)
+                    && st.unread_answers.len() < UNREAD_ANSWERS_MAX_KEYS)
+                    .then(|| {
+                        st.unread_answers.insert(Arc::clone(&slot), answer.clone());
+                        (answer, hold_removal_pending(st, &slot))
+                    })
+            });
+            if let Some((answer, pending)) = judged_only {
+                note_deferred_answer(cause);
+                let manager = Arc::clone(self);
+                let key = cache_key.to_string();
+                let cache_work = crate::shutdown::CacheWorkGuard::begin();
+                tokio::spawn(async move {
+                    let _cache_work = cache_work;
+                    manager
+                        .settle_judged_only(&key, slot, answer, pending)
+                        .await;
+                });
+                return;
+            }
+            note_deferred_answer(DeferredAnswerOutcome::Dropped);
+            // Pending on this proxy until the removal has landed or handed the key to a stamp
+            // retry, so its cached version is not served from the volume meanwhile.
+            let pending = hold_removal_pending(&mut lock_write_stamp_retries(), &slot);
+            let manager = Arc::clone(self);
+            let key = cache_key.to_string();
+            let cache_work = crate::shutdown::CacheWorkGuard::begin();
+            tokio::spawn(async move {
+                let _cache_work = cache_work;
+                let _ = manager.invalidate_after_origin_change(&key).await;
+                drop(pending);
+            });
+            return;
+        }
+        note_deferred_answer(cause);
+        if matches!(cause, DeferredAnswerOutcome::StepTimeout) {
+            info!(
+                "The origin's answer was not acted on within {:?}: the key is pending on this \
+                 proxy until a retry acts on the answer: cache_key={}",
+                ORIGIN_ANSWER_STEP_BUDGET, cache_key
+            );
+        } else {
+            info!(
+                "The origin's answer arrived for a key pending on this proxy that no retry held: \
+                 the key stays pending until a retry acts on the answer: cache_key={}",
+                cache_key
+            );
+        }
+    }
+
+    /// The judged-only arm's comparison ([`Self::hand_answer_to_retry`]): compare `answer` with
+    /// the key's document ([`Self::settle_unread_document`]), trying a read the slot lock's whole
+    /// schedule could not make up to [`JUDGED_ONLY_SETTLE_ATTEMPTS`] times. `answer` is recorded
+    /// under `slot` in [`WriteStampRetries::unread_answers`], and an answer for the key that
+    /// differs from it forgets it ([`Self::note_origin_answer_while_pending`]): a comparison that
+    /// kept the document then removes the key, as two answers that disagree leave neither cached.
+    /// That check, forgetting the record and releasing `pending` share one hold of the retry
+    /// state, so no answer arrives between the check and the key leaving pending. Only when every
+    /// attempt fails is the key removed without a comparison, counted `dropped`.
+    async fn settle_judged_only(
+        self: &Arc<Self>,
+        cache_key: &str,
+        slot: Arc<str>,
+        answer: UnreadAnswer,
+        pending: RemovalPending,
+    ) {
+        let mut settled = None;
+        for attempt in 0..JUDGED_ONLY_SETTLE_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(JUDGED_ONLY_SETTLE_PAUSE).await;
+            }
+            if let Ok(removed) = self.settle_unread_document(cache_key, &answer, true).await {
+                settled = Some(removed);
+                break;
+            }
+        }
+        let mut pending = Some(pending);
+        if settled == Some(false) {
+            let kept = {
+                let mut state = lock_write_stamp_retries();
+                let st = &mut *state;
+                let kept = st.unread_answers.get(&*slot) == Some(&answer);
+                if kept {
+                    // No answer that differs arrived: the copy S3 named stays. A retry that took
+                    // the key meanwhile owns the record from here.
+                    if !st.keys.contains_key(&*slot) && !st.untracked.contains_key(&*slot) {
+                        forget_unread_answer(st, &slot);
+                    }
+                    if let Some(pending) = pending.take() {
+                        pending.release_locked(st);
+                    }
+                }
+                kept
+            };
+            if kept {
+                return;
+            }
+            info!(
+                "An answer that differs from the one the key's document was kept for arrived \
+                 during the comparison: removing the key: cache_key={}",
+                cache_key
+            );
+            if self.invalidate_for_write_retry(cache_key).await.is_ok() {
+                note_deferred_answer(DeferredAnswerOutcome::RetryRemoved);
+            } else {
+                let _ = self.invalidate_after_origin_change(cache_key).await;
+            }
+        } else if settled.is_none() {
+            // The document could not be read under the lock's whole schedule, every attempt.
+            note_deferred_answer(DeferredAnswerOutcome::Dropped);
+            let _ = self.invalidate_after_origin_change(cache_key).await;
+        }
+        let mut state = lock_write_stamp_retries();
+        let st = &mut *state;
+        if st.unread_answers.get(&*slot) == Some(&answer)
+            && !st.keys.contains_key(&*slot)
+            && !st.untracked.contains_key(&*slot)
+        {
+            forget_unread_answer(st, &slot);
+        }
+        if let Some(pending) = pending.take() {
+            pending.release_locked(st);
+        }
+    }
+
+    /// [`Self::invalidate_after_origin_change`] for [`Self::act_on_origin_answer`].
+    async fn remove_for_origin_answer(self: &Arc<Self>, cache_key: &str, why: &str) {
+        note_request_document(cache_key, None, std::time::Instant::now());
+        match self.invalidate_after_origin_change(cache_key).await {
+            Ok(()) => {
+                info!(
+                    "Cached entry removed when the origin's answer arrived ({}): cache_key={}",
+                    why, cache_key
+                )
+            }
+            Err(e) => warn!(
+                "Cached entry removal failed when the origin's answer arrived ({}); the key \
+                 stays pending on this proxy until its retry lands: cache_key={}, error={}",
+                why, cache_key, e
+            ),
+        }
+    }
+
     /// Remove the version a `.meta` names after a fill, inside the same slot-lock hold, read
     /// another version from S3 (`disk_cache::publish_range_fill_under_slot_lock_at`).
     /// `published` is the caller's locked read
     /// of the `.meta` at `meta_path`, and `_slot` is the hold.
     ///
-    /// ETags carry no order, so the fill may hold the older version: the caller publishes
-    /// neither. The removal set is the one a HEAD-detected change removes, every listed range
+    /// Which version stays is [`Self::apply_version_rule_locked`]'s decision. The removal set is
+    /// the one a HEAD-detected change removes, every listed range
     /// plus every unfolded journal `Add` for the key, each debited from both size channels with
     /// a `Remove` journal entry and, when staged, the staged removal debit. The `.meta` is
-    /// unlinked and `cached_objects` debited. A fresh write-order marker is stamped in the same
-    /// hold, so a fill of either version whose S3 request began before this removal cannot
-    /// publish afterwards, and the fold retires its pending `Add` as superseded.
+    /// unlinked and `cached_objects` debited. `token` is stamped as the write-order marker in
+    /// the same hold, so a fill of either version whose S3 request began before this removal
+    /// cannot publish afterwards, and the fold retires its pending `Add` as superseded.
     ///
-    /// Returns whether a write-cached `.meta` was removed, for the staged-entry gauge.
+    /// Returns whether a write-cached `.meta` was removed, for the staged-entry gauge, and
+    /// whether `token` was stamped.
     pub(crate) async fn remove_other_version_locked(
         cache_dir: &std::path::Path,
         cache_key: &str,
@@ -23102,7 +25960,8 @@ impl CacheManager {
         published: &crate::cache_types::NewCacheMetadata,
         journal_consolidator: Option<&Arc<crate::journal_consolidator::JournalConsolidator>>,
         slot: &crate::metadata_lock_manager::MetadataLock,
-    ) -> bool {
+        token: &WriteToken,
+    ) -> (bool, bool) {
         let was_staged = published.object_metadata.is_write_cached;
         let mut dereferenced = published.ranges.clone();
         for pending in crate::disk_cache::unfolded_journal_add_ranges(cache_dir, cache_key).await {
@@ -23161,15 +26020,18 @@ impl CacheManager {
                 consolidator.size_accumulator().add_cached_objects(-1);
             }
         }
-        if let Err(e) = stamp_write_marker_locked(meta_path, cache_key, &WriteToken::fresh(), slot)
-        {
-            warn!(
-                "Version change: the write-order marker could not be stamped, so a fill that \
-                 began before the removal may still publish: cache_key={}, error={}",
-                cache_key, e
-            );
-        }
-        was_staged && meta_removed
+        let stamped = match stamp_write_marker_locked(meta_path, cache_key, token, slot) {
+            Ok(()) => true,
+            Err(e) => {
+                warn!(
+                    "Version change: the write-order marker could not be stamped, so a fill that \
+                     began before the removal may still publish: cache_key={}, error={}",
+                    cache_key, e
+                );
+                false
+            }
+        };
+        (was_staged && meta_removed, stamped)
     }
 
     pub(crate) async fn debit_removed_ranges(&self, cache_key: &str, removed: &[RemovedRange]) {
@@ -23318,7 +26180,7 @@ impl CacheManager {
         mut object_metadata: crate::cache_types::ObjectMetadata,
         effective_put_ttl: std::time::Duration,
         pending_publish: crate::disk_cache::PendingRangePublish,
-        guard: Option<WriteToken>,
+        guard: WriteToken,
     ) -> Result<PublishOutcome> {
         use crate::cache_types::NewCacheMetadata;
 
@@ -23345,7 +26207,7 @@ impl CacheManager {
         // range, so anything the previous entry referenced is about to become
         // unreachable. Without this the streaming path credited the new copy while
         // leaving the old `.bin` on disk and still counted — the same inflation the
-        // buffered path (`store_put_as_write_cached_range_with_ttl`) was fixed for. The
+        // buffered path (`store_put_as_write_cached_range_guarded`) was fixed for. The
         // add side of both paths had "the identical hole" and both were fixed; the remove
         // side was done on the buffered path only.
         //
@@ -23404,13 +26266,10 @@ impl CacheManager {
                 // version-independent, so renaming first would overwrite a newer version's bytes
                 // even if the `.meta` publish were then skipped. Dropping `pending_publish`
                 // unpublished removes the `.tmp`.
-                if let Some(token) = &guard {
-                    if !write_marker_holds(&metadata_file_path, token) || pending_probe.declines()
-                    {
-                        drop(pending_publish);
-                        drop(meta_lock);
-                        return Ok(Err(PublishOutcome::Superseded));
-                    }
+                if !write_marker_holds(&metadata_file_path, &guard) || pending_probe.declines() {
+                    drop(pending_publish);
+                    drop(meta_lock);
+                    return Ok(Err(PublishOutcome::Superseded));
                 }
                 // The `.bin` rename runs inside this hold: before it, an eviction holding
                 // the lock could read the previous `.meta`, pass its identity re-check and
@@ -23507,7 +26366,7 @@ impl CacheManager {
                         ProxyError::CacheError(format!("Failed to serialize metadata: {}", e))
                     })
                     .and_then(|json| write_new_metadata_file(&metadata_file_path, json, cache_key));
-                if guard.is_some() && store_result.is_ok() {
+                if store_result.is_ok() {
                     clear_write_marker_locked(&metadata_file_path, &meta_lock);
                 }
                 // Release on this thread: the `close` is a shared-storage round trip too.
@@ -23532,7 +26391,7 @@ impl CacheManager {
             }
         };
         // Invalidate RAM metadata cache so subsequent requests see the new PUT data,
-        // mirroring `store_put_as_write_cached_range_with_ttl`.
+        // mirroring `store_put_as_write_cached_range_guarded`.
         self.invalidate_metadata_cache(cache_key).await;
         if store_result.is_ok() {
             // Credit both size channels. Both only on success: a failed `.meta` write
@@ -23678,7 +26537,9 @@ impl CacheManager {
         Ok(())
     }
     /// A full-object GET fill guarded by its version witness, checked under the key's slot lock before the `.bin` rename. Returns
-    /// whether the `.meta` was published (`false` for every decline).
+    /// whether the `.meta` was published (`false` for every decline). A `.meta` of another
+    /// version found under that lock is removed and nothing is published
+    /// ([`Self::remove_other_cached_version_locked`]), as a streamed fill does.
     async fn store_full_object_as_range_witnessed(
         &self,
         cache_key: &str,
@@ -23739,6 +26600,20 @@ impl CacheManager {
             let meta_lock = self.metadata_lock_manager().acquire_lock(cache_key).await?;
             if !fill_witness.holds(&self.get_new_metadata_file_path(cache_key)) {
                 crate::metadata_lock_manager::release_off_worker(meta_lock).await;
+                return Ok(false);
+            }
+            if let Some(was_staged) = self
+                .remove_other_cached_version_locked(
+                    cache_key,
+                    &metadata.object_metadata.etag,
+                    &meta_lock,
+                )
+                .await
+            {
+                crate::metadata_lock_manager::release_off_worker(meta_lock).await;
+                fill_witness
+                    .after_version_change(cache_key, was_staged)
+                    .await;
                 return Ok(false);
             }
             let prior = self
@@ -23981,6 +26856,19 @@ impl CacheManager {
             crate::metadata_lock_manager::release_off_worker(meta_lock).await;
             return Ok(false);
         }
+        // A `.meta` of another version: neither is kept. Before the rename, so dropping
+        // `pending_publish` removes only this fill's `.tmp`.
+        if let Some(was_staged) = self
+            .remove_other_cached_version_locked(cache_key, &new_etag, &meta_lock)
+            .await
+        {
+            drop(pending_publish);
+            crate::metadata_lock_manager::release_off_worker(meta_lock).await;
+            fill_witness
+                .after_version_change(cache_key, was_staged)
+                .await;
+            return Ok(false);
+        }
         // Publish the `.bin` inside this hold. The path does not depend on the version, so a
         // rename before the lock let an eviction holding it read the previous `.meta`, pass
         // its identity re-check, and unlink this version's `.bin`. R10.2: only the file this fill
@@ -24045,6 +26933,59 @@ impl CacheManager {
             cache_key
         );
         Ok(true)
+    }
+
+    /// A buffered full-object fill's version check, inside the caller's hold of the key's slot
+    /// lock, as `disk_cache::publish_range_fill_under_slot_lock_at` makes it for a streamed or
+    /// range fill. When the published `.meta` names another ETag than `fill_etag`
+    /// (quote-insensitive), the object changed in S3 between the two fetches, possibly without
+    /// passing through a proxy, which the fill's witness cannot see. ETags carry no order, so
+    /// either version may be current: the cached one is removed in this hold
+    /// ([`Self::remove_other_version_locked`], which also stamps a fresh write-order marker) and
+    /// `Some(was_staged)` is returned for the caller to publish nothing and pass to
+    /// [`FillWitness::after_version_change`] once the lock is released. The next read of the key
+    /// goes to S3. `None` when there is no parseable `.meta`, it names the same version, or
+    /// either ETag is empty (nothing to compare; the publish proceeds as before).
+    async fn remove_other_cached_version_locked(
+        &self,
+        cache_key: &str,
+        fill_etag: &str,
+        meta_lock: &crate::metadata_lock_manager::MetadataLock,
+    ) -> Option<bool> {
+        if fill_etag.is_empty() {
+            return None;
+        }
+        let meta_path = self.get_new_metadata_file_path(cache_key);
+        // Another key's document at this key's path is no other version of this key.
+        let published = std::fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|text| {
+                serde_json::from_str::<crate::cache_types::NewCacheMetadata>(&text).ok()
+            })
+            .filter(|doc| doc.is_stored_for(cache_key))?;
+        let cached_etag = published.object_metadata.etag.as_str();
+        if cached_etag.is_empty()
+            || crate::revalidation::etags_equal_ignoring_quotes(cached_etag, fill_etag)
+        {
+            return None;
+        }
+        let consolidator = self.journal_consolidator.read().await.clone();
+        let (was_staged, _stamped) = Self::remove_other_version_locked(
+            &self.cache_dir,
+            cache_key,
+            &meta_path,
+            &published,
+            consolidator.as_ref(),
+            meta_lock,
+            &WriteToken::fresh(),
+        )
+        .await;
+        info!(
+            "Full-object fill read another object version than the cached one; the cached \
+             version was removed and neither is cached: key={}, meta_etag={}, fill_etag={}",
+            cache_key, cached_etag, fill_etag
+        );
+        Some(was_staged)
     }
 
     /// Read the key's existing `.meta` and unlink the range files this full-object
@@ -24503,6 +27444,11 @@ impl CacheManager {
         let mut metadata =
             serde_json::from_str::<crate::cache_types::NewCacheMetadata>(&metadata_content)
                 .map_err(|e| ProxyError::CacheError(format!("Failed to parse metadata: {}", e)))?;
+        if !metadata.is_stored_for(cache_key) {
+            // Another key's document at this key's path: nothing of this key's to backfill,
+            // so the caller forwards.
+            return Ok(false);
+        }
 
         // R8.4: the in-lock ETag re-check, complementary to (not a replacement
         // for) the response-side `revalidation::classify` pre-check. If the
@@ -24651,6 +27597,13 @@ impl CacheManager {
         let mut metadata =
             serde_json::from_str::<crate::cache_types::NewCacheMetadata>(&metadata_content)
                 .map_err(|e| ProxyError::CacheError(format!("Failed to parse metadata: {}", e)))?;
+        if !metadata.is_stored_for(cache_key) {
+            // Another key's document at this key's path is not refreshed by this key's `304`.
+            return Err(ProxyError::CacheError(format!(
+                "Metadata file holds a document stored for another key ({}) for key: {}",
+                metadata.cache_key, cache_key
+            )));
+        }
 
         // Update both GET and HEAD expiration times. Every caller is a coalescing waiter's
         // origin `304`, so both freshness anchors move with them: `last_validated_at` for the
@@ -24907,6 +27860,17 @@ impl CacheManager {
             );
             return Ok(false);
         }
+        // Past `put_ttl` with no origin `304` since: deferred, so the verdict that follows reads
+        // the entry as expired and revalidates it (`is_put_ttl_expired_unvalidated`). The `304`
+        // arms call this function again after recording the `304`, which lifts the deferral.
+        if metadata.is_put_ttl_expired_unvalidated(SystemTime::now()) {
+            debug!(
+                "Object is write-cached and past put_ttl with no origin 304 since, deferring \
+                 graduation until it revalidates: {}",
+                cache_key
+            );
+            return Ok(false);
+        }
 
         // The bytes leaving the write tier, summed per range through the single shared
         // staged-range predicate — the same figure the add sites credited, so the debit
@@ -25120,7 +28084,8 @@ impl CacheManager {
         let parsed =
             serde_json::from_str::<crate::cache_types::NewCacheMetadata>(&metadata_content);
         match parsed {
-            Ok(metadata) => Ok(Some(metadata)),
+            // Another key's document at this key's path is read as absent.
+            Ok(metadata) => Ok(Some(metadata).filter(|m| m.is_stored_for(cache_key))),
             Err(e) => Err(ProxyError::CacheError(format!(
                 "Failed to parse metadata for write cache TTL refresh: key={}, error={}",
                 cache_key, e
@@ -25592,35 +28557,73 @@ impl CacheManager {
         &self,
         cache_key: &str,
     ) -> Result<Option<crate::cache_types::NewCacheMetadata>> {
+        let looked_up_at = begin_request_lookup(cache_key);
+        let (found, unreadable) = self.get_metadata_from_disk_unnoted(cache_key).await;
+        note_request_lookup(cache_key, found.as_ref(), unreadable, looked_up_at);
+        Ok(found)
+    }
+    /// The document, and whether the `.meta` was there but could not be stat'ed, read or parsed.
+    async fn get_metadata_from_disk_unnoted(
+        &self,
+        cache_key: &str,
+    ) -> (Option<crate::cache_types::NewCacheMetadata>, bool) {
         let metadata_file_path = self.get_new_metadata_file_path(cache_key);
-        if !metadata_file_path.exists() {
+        let present = match metadata_file_path.try_exists() {
+            Ok(present) => present,
+            Err(e) => {
+                warn!("Failed to stat metadata file for key {}: {}", cache_key, e);
+                return (None, true);
+            }
+        };
+        if !present {
+            #[cfg(test)]
+            crate::fill_visibility_tracker::fold_straddle_seam::run(
+                crate::fill_visibility_tracker::fold_straddle_seam::Site::MetadataFromDisk,
+                cache_key,
+            )
+            .await;
             // No `.meta` yet: fall back to this instance's fill-visibility entry, which is what
             // the full-object serve's response headers (`http_proxy.rs`,
             // `serve_full_object_from_cache`) and the range path's header fallbacks read. Every
             // caller in this file that writes a `.meta` from what it reads, or serves a part,
             // uses `read_metadata_file` instead, so tracker content never reaches shared storage.
-            return Ok(self.tracked_fill_metadata(cache_key).await);
+            if let Some(tracked) = self.tracked_fill_metadata(cache_key).await {
+                return (Some(tracked), false);
+            }
+            // A fold renames the `.meta` into place before it drops the entry it folded, so a
+            // read that found neither straddled a fold: stat once more, and read the `.meta` if
+            // it is there now (disk wins).
+            match metadata_file_path.try_exists() {
+                Ok(true) => {}
+                Ok(false) => return (None, false),
+                Err(e) => {
+                    warn!("Failed to stat metadata file for key {}: {}", cache_key, e);
+                    return (None, true);
+                }
+            }
         }
-        match self.read_metadata_file(cache_key).await? {
+        let (disk, unreadable) = self.read_metadata_file_unnoted(cache_key).await;
+        let found = match disk {
             // An append-md5 entry of a release before 3.0.7 is never served: absent here, as in
             // `get_metadata_cached`. Disk wins over the tracker.
             Some(disk) if Self::is_append_md5_entry(&disk.object_metadata) => {
                 self.fill_visibility_tracker.note_disk_meta(cache_key);
-                Ok(None)
+                None
             }
             // Disk wins, except over a HEAD-only `.meta` of the tracked fill's version.
-            Some(disk) => Ok(Some(
+            Some(disk) => Some(
                 match self.tracked_fill_over_disk_meta(cache_key, &disk).await {
                     Some(tracked) => tracked,
                     None => disk,
                 },
-            )),
+            ),
             // Present a moment ago, now unreadable, unparseable or gone. Disk wins.
             None => {
                 self.fill_visibility_tracker.note_disk_meta(cache_key);
-                Ok(None)
+                None
             }
-        }
+        };
+        (found, unreadable)
     }
 
     /// The shared `.meta` for `cache_key` and nothing else: `Ok(None)` when it does not exist or
@@ -25630,17 +28633,33 @@ impl CacheManager {
         &self,
         cache_key: &str,
     ) -> Result<Option<crate::cache_types::NewCacheMetadata>> {
+        let looked_up_at = begin_request_lookup(cache_key);
+        let (found, unreadable) = self.read_metadata_file_unnoted(cache_key).await;
+        note_request_lookup(cache_key, found.as_ref(), unreadable, looked_up_at);
+        Ok(found)
+    }
+    /// The document, and whether the `.meta` was there but could not be stat'ed, read or parsed
+    /// (a `.meta` removed between the stat and the read is absent).
+    async fn read_metadata_file_unnoted(
+        &self,
+        cache_key: &str,
+    ) -> (Option<crate::cache_types::NewCacheMetadata>, bool) {
         let metadata_file_path = self.get_new_metadata_file_path(cache_key);
-
-        if !metadata_file_path.exists() {
-            return Ok(None);
+        match metadata_file_path.try_exists() {
+            Ok(true) => {}
+            Ok(false) => return (None, false),
+            Err(e) => {
+                warn!("Failed to stat metadata file for key {}: {}", cache_key, e);
+                return (None, true);
+            }
         }
 
         let metadata_content = match std::fs::read_to_string(&metadata_file_path) {
             Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, false),
             Err(e) => {
                 warn!("Failed to read metadata file for key {}: {}", cache_key, e);
-                return Ok(None);
+                return (None, true);
             }
         };
 
@@ -25651,11 +28670,21 @@ impl CacheManager {
                     // This can happen during concurrent access - another thread may be writing
                     // the file. The caller will retry or handle the missing metadata gracefully.
                     debug!("Failed to parse metadata for key {}: {}", cache_key, e);
-                    return Ok(None);
+                    return (None, true);
                 }
             };
 
-        Ok(Some(metadata))
+        if !metadata.is_stored_for(cache_key) {
+            // Another key's document at this key's path (`NewCacheMetadata::is_stored_for`):
+            // a miss, and it is left in place.
+            debug!(
+                "The .meta at this key's path was stored for another key, treating as a miss: \
+                 cache_key={}, stored_key={}",
+                cache_key, metadata.cache_key
+            );
+            return (None, false);
+        }
+        (Some(metadata), false)
     }
 
     /// Check if any ranges are cached for an object - Requirement 2.2
@@ -25756,8 +28785,11 @@ impl CacheManager {
                     cache_key
                 );
 
+                // Recording nothing: `get_metadata_from_disk` above recorded this request's
+                // lookup of the key, and a RAM copy of a document whose `.meta` is gone must
+                // not replace it as what the request found.
                 match self
-                    .get_head_cache_entry_unified(cache_key, Duration::MAX)
+                    .head_cache_entry_lookup(cache_key, Duration::MAX, false)
                     .await
                 {
                     Ok(Some(head_entry)) => {
@@ -25801,7 +28833,7 @@ impl CacheManager {
 /// `discard()` finalize (`finalize_incremental_range_unpublished`) or abandon
 /// (`abort_incremental_range`) the range. This replaces the whole-object
 /// compress-then-single-`std::fs::write` of
-/// `store_put_as_write_cached_range_with_ttl` with a bounded-memory incremental
+/// `store_put_as_write_cached_range_guarded` with a bounded-memory incremental
 /// write whose peak memory is one `compression_batch_size` batch rather than the
 /// whole object.
 ///
@@ -25817,7 +28849,7 @@ impl CacheManager {
 /// `CacheConfig::compression_batch_size` in `create_configured_disk_cache_manager`),
 /// so the sink batches identically to the GET path without a duplicate knob.
 //
-// NOTE: The whole-buffer caller `store_put_as_write_cached_range_with_ttl` is
+// NOTE: The whole-buffer caller `store_put_as_write_cached_range_guarded` is
 // reimplemented on top of this type (task 2.2) via `open` → `write` → `finalize`.
 // The streaming write-cache task (`SignedPutHandler::run_streaming_cache_write`)
 // also uses `finalize` + an immediate `store_new_metadata` (via
@@ -26558,8 +29590,8 @@ mod canonical_cache_key_tests {
     fn canonical_keys_stay_inside_their_shard() {
         // A path-style bucket segment that decodes to `..` is refused as a shard.
         assert!(!CacheManager::is_shardable_cache_key(&key("/%2E%2E/x")));
-        // A `%2F` in the path-style bucket segment stays in that segment.
-        assert_eq!(key("/bkt%2Fx/y"), "bkt%2Fx/y");
+        // A `%2F` in the path-style bucket segment ends the bucket, as S3 reads it.
+        assert_eq!(key("/bkt%2Fx/y"), "bkt/x/y");
         // A NUL byte stays escaped; the filename encoding escapes `%` and `/`.
         assert_eq!(key("/bkt/a%00b"), "bkt/a%00b");
         let path = crate::disk_cache::get_sharded_path(
@@ -26592,6 +29624,541 @@ mod canonical_cache_key_tests {
         }
     }
 
+    /// Path-style spellings S3 reads as one object give its one key, and the spellings S3
+    /// refuses give keys that cannot be sharded. Each row is a path-style request (an S3
+    /// host with no bucket in it), so the branch under test is the path-style one.
+    #[test]
+    fn path_style_paths_are_split_after_decoding_as_s3_reads_them() {
+        assert_eq!(
+            host_cache_namespace(S3_HOST),
+            None,
+            "fixture: path-style host"
+        );
+        assert!(
+            crate::origin_identity::is_aws_s3_endpoint(S3_HOST),
+            "fixture: an AWS S3 endpoint"
+        );
+        for (path, want) in [
+            ("/bkt/k", "bkt/k"),
+            ("//bkt/k", "bkt/k"),
+            ("/%2Fbkt/k", "bkt/k"),
+            ("/%2fbkt/k", "bkt/k"),
+            ("//bkt/%6B", "bkt/k"),
+            ("//bkt%2Fk", "bkt/k"),
+            ("/bkt%2Fk", "bkt/k"),
+            ("/b%6Bt/k", "bkt/k"),
+            ("/bk%2Ft/k", "bk/t/k"),
+            ("/bkt//k", "bkt//k"),
+            ("/bkt/k%2F", "bkt/k/"),
+        ] {
+            assert_eq!(key(path), want, "{}", path);
+            assert!(CacheManager::is_shardable_cache_key(&key(path)), "{}", path);
+        }
+        assert_eq!(key("/bkt//k"), key("/bkt/%2Fk"));
+        assert_ne!(key("/bkt//k"), key("/bkt/k"));
+        for path in [
+            "///bkt/k",
+            "/%2F%2Fbkt/k",
+            "//%2Fbkt/k",
+            "/./bkt/k",
+            "/%2E/bkt/k",
+            "/",
+            "//",
+            "/bkt",
+            "//bkt",
+            "///bad%zz/k",
+        ] {
+            assert!(
+                !CacheManager::is_shardable_cache_key(&key(path)),
+                "{} gave {}",
+                path,
+                key(path)
+            );
+        }
+        // A malformed escape keeps its literal spelling, with the one empty leading
+        // segment dropped as for a well-formed path.
+        assert_eq!(key("//bkt/bad%zz"), "bkt/bad%zz");
+        assert_eq!(key("/bkt/bad%zz"), "bkt/bad%zz");
+    }
+    /// A host that is not an Amazon S3 endpoint keeps the per-segment key byte for byte.
+    /// Every expected value is what `generate_cache_key` gave before paths to S3 were read
+    /// as S3 reads them, so this test passes on both trees.
+    #[test]
+    fn hosts_other_than_aws_s3_endpoints_keep_the_per_segment_key() {
+        const VH: &str = "bkt.minio.example.com";
+        const PS: &str = "minio.example.com:9000";
+        const NOT_S3: &str = "abc.execute-api.us-east-1.amazonaws.com";
+        for host in [VH, PS, NOT_S3] {
+            assert!(
+                !crate::origin_identity::is_aws_s3_endpoint(host),
+                "fixture: {} is not an AWS S3 endpoint",
+                host
+            );
+        }
+        for (host, path, want) in [
+            (Some(VH), "/%2Fdir/k", "%2Fdir/k"),
+            (Some(VH), "/dir/k", "dir/k"),
+            (Some(VH), "//dir/k", "/dir/k"),
+            (Some(PS), "//bkt/k", "/bkt/k"),
+            (Some(PS), "/%2Fbkt/k", "%2Fbkt/k"),
+            (Some(PS), "/bkt%2Fk", "bkt%2Fk"),
+            (Some(PS), "/bk%2Ft/k", "bk%2Ft/k"),
+            (Some(PS), "/bkt/a+b", "bkt/a%20b"),
+            (Some(NOT_S3), "//bkt/k", "/bkt/k"),
+            (None, "//bkt/k", "/bkt/k"),
+            (None, "/%2Fbkt/k", "%2Fbkt/k"),
+        ] {
+            assert_eq!(
+                CacheManager::generate_cache_key(path, host),
+                want,
+                "{:?} {}",
+                host,
+                path
+            );
+        }
+        assert_ne!(
+            CacheManager::generate_cache_key("/%2Fdir/k", Some(VH)),
+            CacheManager::generate_cache_key("/dir/k", Some(VH))
+        );
+    }
+    /// `//bkt/k` and `/bkt/k` take the same slot lock and the same `MetadataCache` entry,
+    /// because they give the same key. A read through these spellings is sent to S3 uncached,
+    /// so the shared slot and entry are what a write through one settles. The assertions are
+    /// on the slot the lock takes and on a `MetadataCache` lookup, not on the key strings alone.
+    #[tokio::test]
+    async fn every_spelling_takes_the_canonical_slot_and_metadata_cache_entry() {
+        let canonical = key("/bkt/k");
+        let cache = crate::metadata_cache::MetadataCache::new(
+            crate::metadata_cache::MetadataCacheConfig::default(),
+        );
+        let meta = crate::cache_types::NewCacheMetadata {
+            cache_key: canonical.clone(),
+            ..Default::default()
+        };
+        cache
+            .put(
+                &canonical,
+                meta,
+                crate::metadata_cache::MetadataTtls {
+                    get_ttl: std::time::Duration::from_secs(3600),
+                    head_ttl: std::time::Duration::from_secs(3600),
+                },
+            )
+            .await;
+        for spelling in ["//bkt/k", "/%2Fbkt/k", "/bkt%2Fk", "//bkt/%6B"] {
+            assert!(
+                CacheManager::is_uncacheable_request_spelling(spelling, Some(S3_HOST)),
+                "a read through {} is sent to S3 uncached",
+                spelling
+            );
+            let alias = key(spelling);
+            assert_eq!(
+                crate::metadata_lock_manager::slot_for_cache_key(&alias),
+                crate::metadata_lock_manager::slot_for_cache_key(&canonical),
+                "{} takes another slot lock",
+                spelling
+            );
+            assert!(
+                cache.get(&alias).await.is_some(),
+                "{} misses the canonical MetadataCache entry",
+                spelling
+            );
+        }
+    }
+    const NOT_AWS_PS: &str = "minio.example.com:9000";
+    const NOT_AWS_VH: &str = "bkt.minio.example.com";
+    /// RFC 3986 sections 2.1 to 2.3: hex digits in either case, an encoded unreserved
+    /// character and the character, and a reserved character inside the key and its `%XX`
+    /// are one spelling of one object. Each row gives one key and is cached, on every host.
+    #[test]
+    fn spellings_rfc_3986_makes_equivalent_share_one_cached_key_on_every_host() {
+        for host in [Some(S3_HOST), Some(NOT_AWS_PS), None] {
+            for row in [
+                &["/bkt/a%2Fb", "/bkt/a%2fb", "/bkt/a/b"][..],
+                &["/bkt/%C3%BC", "/bkt/%c3%bc"],
+                &["/bkt/key", "/bkt/%6Bey", "/bkt/%6bey", "/b%6Bt/key"],
+                &["/bkt/a;b", "/bkt/a%3Bb", "/bkt/a%3bb"],
+                &["/bkt/a%2Bb", "/bkt/a%2bb"],
+                &["/bkt/y//z", "/bkt/y/%2Fz"],
+            ] {
+                let first = CacheManager::generate_cache_key(row[0], host);
+                for spelling in row {
+                    assert!(
+                        !CacheManager::is_uncacheable_request_spelling(spelling, host),
+                        "{:?} {} is cached",
+                        host,
+                        spelling
+                    );
+                    assert_eq!(
+                        CacheManager::generate_cache_key(spelling, host),
+                        first,
+                        "{:?} {} vs {}",
+                        host,
+                        spelling,
+                        row[0]
+                    );
+                }
+            }
+        }
+        // A key beginning with `/` through a virtual-hosted Amazon S3 host is a valid key.
+        assert!(!CacheManager::is_uncacheable_request_spelling(
+            "//k",
+            Some(VH_HOST)
+        ));
+        assert!(!CacheManager::is_uncacheable_request_spelling(
+            "/%2Fk",
+            Some(VH_HOST)
+        ));
+    }
+    /// A raw byte above `0x7F` or `\`, a malformed `%`, and a path-style empty or `%2F`-bearing
+    /// bucket segment are sent to S3 uncached on every host, Amazon S3 included.
+    #[test]
+    fn invalid_spellings_are_sent_uncached_on_every_host() {
+        for host in [Some(S3_HOST), Some(NOT_AWS_PS), None] {
+            for path in [
+                "/bkt/r\u{fc}",
+                "/bkt/a\\b",
+                "/bkt/bad%zz",
+                "/bkt/bad%2",
+                "/bkt/bad%",
+                "//bkt/k",
+                "///bkt/k",
+                "/bkt%2Fk",
+                "/bkt%2fk",
+                "/%2Fbkt/k",
+                "/bkt%2F",
+            ] {
+                assert!(
+                    CacheManager::is_uncacheable_request_spelling(path, host),
+                    "{:?} {} is sent uncached",
+                    host,
+                    path
+                );
+            }
+        }
+        for host in [VH_HOST, NOT_AWS_VH] {
+            for path in ["/r\u{fc}", "/a\\b", "/bad%zz"] {
+                assert!(
+                    CacheManager::is_uncacheable_request_spelling(path, Some(host)),
+                    "{} {} is sent uncached",
+                    host,
+                    path
+                );
+            }
+        }
+    }
+    /// A literal `+` is cached as Amazon S3 reads it on an Amazon S3 endpoint and sent
+    /// uncached through every other host.
+    #[test]
+    fn a_literal_plus_is_cached_on_amazon_s3_only() {
+        for host in [S3_HOST, VH_HOST] {
+            assert!(crate::origin_identity::is_aws_s3_endpoint(host), "fixture");
+            assert!(!CacheManager::is_uncacheable_request_spelling(
+                "/bkt/a+b",
+                Some(host)
+            ));
+        }
+        for host in [Some(NOT_AWS_PS), Some(NOT_AWS_VH), None] {
+            assert!(
+                CacheManager::is_uncacheable_request_spelling("/bkt/a+b", host),
+                "{:?}",
+                host
+            );
+        }
+        assert_eq!(key("/bkt/a+b"), "bkt/a%20b");
+    }
+    /// A `.` or `..` segment, in any spelling Amazon S3 decodes to one (`%2E`, and
+    /// `%2F` joining it), is cached as Amazon S3 reads it, as part of the key, on an Amazon S3
+    /// endpoint, and sent uncached through every other host, where `/bkt/x/../a` and
+    /// `/bkt/x%2F..%2Fa` share one key but a front end that resolves dot segments reads two
+    /// objects.
+    #[test]
+    fn dot_segments_are_cached_on_amazon_s3_only() {
+        let dotted = [
+            "/bkt/x/../a",
+            "/bkt/x/%2E%2E/a",
+            "/bkt/x/%2e%2e/a",
+            "/bkt/x/.%2E/a",
+            "/bkt/x%2F..%2Fa",
+            "/bkt/x%2F%2E%2E%2Fa",
+            "/bkt/x/./a",
+            "/bkt/x/%2E/a",
+            "/bkt/x%2F.%2Fa",
+            "/bkt/../other/k",
+            "/bkt/./a",
+            "/bkt/x/..",
+        ];
+        for host in [S3_HOST, VH_HOST] {
+            assert!(crate::origin_identity::is_aws_s3_endpoint(host), "fixture");
+            for path in dotted {
+                assert!(
+                    !CacheManager::is_uncacheable_request_spelling(path, Some(host)),
+                    "{} {} is cached on Amazon S3",
+                    host,
+                    path
+                );
+            }
+        }
+        assert_eq!(key("/bkt/x/../a"), "bkt/x/../a");
+        assert_eq!(key("/bkt/x%2F..%2Fa"), "bkt/x/../a");
+        for host in [Some(NOT_AWS_PS), Some(NOT_AWS_VH), None] {
+            assert!(
+                !host.is_some_and(crate::origin_identity::is_aws_s3_endpoint),
+                "fixture"
+            );
+            assert_eq!(
+                CacheManager::generate_cache_key("/bkt/x/../a", host),
+                CacheManager::generate_cache_key("/bkt/x%2F..%2Fa", host),
+                "fixture: C1's two spellings share one key"
+            );
+            for path in dotted {
+                assert!(
+                    CacheManager::is_uncacheable_request_spelling(path, host),
+                    "{:?} {} is sent uncached",
+                    host,
+                    path
+                );
+            }
+            // A dot inside a segment, or `%252E` (which decodes to `%2E`), is no dot segment.
+            for path in [
+                "/bkt/x/.a",
+                "/bkt/x/a.",
+                "/bkt/x/.../a",
+                "/bkt/x..y/a",
+                "/bkt/x/%252E%252E/a",
+                "/b.k.t/a",
+            ] {
+                assert!(
+                    !CacheManager::is_uncacheable_request_spelling(path, host),
+                    "{:?} {} is cached",
+                    host,
+                    path
+                );
+            }
+        }
+    }
+    /// A `\` spelled `%5C` is cached as Amazon S3 reads it, as part of the key, on an
+    /// Amazon S3 endpoint, and sent uncached through every other host, where a store that reads
+    /// `\` as `/` holds one object under `x%5Ca` and `x/a`. A write through it settles both keys.
+    #[test]
+    fn an_encoded_backslash_is_cached_on_amazon_s3_only() {
+        for host in [S3_HOST, VH_HOST] {
+            for path in ["/bkt/x%5Ca", "/bkt/x%5ca"] {
+                assert!(
+                    !CacheManager::is_uncacheable_request_spelling(path, Some(host)),
+                    "{} {} is cached on Amazon S3",
+                    host,
+                    path
+                );
+            }
+        }
+        assert_eq!(key("/bkt/x%5ca"), "bkt/x%5Ca");
+        assert!(
+            CacheManager::uncacheable_spelling_write_keys("/bkt/x%5Ca", Some(S3_HOST)).is_empty()
+        );
+        for host in [Some(NOT_AWS_PS), Some(NOT_AWS_VH), None] {
+            for path in ["/bkt/x%5Ca", "/bkt/x%5ca", "/%5Cbkt/a"] {
+                assert!(
+                    CacheManager::is_uncacheable_request_spelling(path, host),
+                    "{:?} {} is sent uncached",
+                    host,
+                    path
+                );
+            }
+            // `%255C` decodes to `%5C`, not to a `\`.
+            assert!(!CacheManager::is_uncacheable_request_spelling(
+                "/bkt/x%255Ca",
+                host
+            ));
+        }
+        let cases: &[(Option<&str>, &str, &[&str])] = &[
+            (Some(NOT_AWS_PS), "/bkt/x%5Ca", &["bkt/x%5Ca", "bkt/x/a"]),
+            (Some(NOT_AWS_PS), "/bkt/x%5ca", &["bkt/x%5Ca", "bkt/x/a"]),
+            (None, "/bkt/x%5Ca", &["bkt/x%5Ca", "bkt/x/a"]),
+            (
+                Some(NOT_AWS_PS),
+                "/bkt/a\\b%5Cc",
+                &["bkt/a%5Cb%5Cc", "bkt/a/b%5Cc", "bkt/a%5Cb/c", "bkt/a/b/c"],
+            ),
+        ];
+        for (host, path, want) in cases {
+            let keys = CacheManager::uncacheable_spelling_write_keys(path, *host);
+            for k in *want {
+                assert!(
+                    keys.iter().any(|got| got == k),
+                    "{:?} {}: {} missing from {:?}",
+                    host,
+                    path,
+                    k,
+                    keys
+                );
+            }
+            for k in &keys {
+                assert!(
+                    CacheManager::is_shardable_cache_key(k),
+                    "{:?} {}: {}",
+                    host,
+                    path,
+                    k
+                );
+            }
+        }
+    }
+    /// A write through a dot-segment spelling sent uncached settles the key with the dot
+    /// segments kept (which an earlier version may have filled), and with them removed before
+    /// and after decoding (the write-key rule for dot segments).
+    #[test]
+    fn writes_through_dot_segments_settle_every_readings_key() {
+        let cases: &[(Option<&str>, &str, &[&str])] = &[
+            (Some(NOT_AWS_PS), "/bkt/x/../a", &["bkt/x/../a", "bkt/a"]),
+            (
+                Some(NOT_AWS_PS),
+                "/bkt/x/%2E%2E/a",
+                &["bkt/x/../a", "bkt/a"],
+            ),
+            (
+                Some(NOT_AWS_PS),
+                "/bkt/x%2F..%2Fa",
+                &["bkt/x/../a", "bkt/a"],
+            ),
+            (Some(NOT_AWS_PS), "/bkt/x/./a", &["bkt/x/./a", "bkt/x/a"]),
+            (
+                Some(NOT_AWS_PS),
+                "/bkt/x%2F.%2Fa",
+                &["bkt/x/./a", "bkt/x/a"],
+            ),
+            (
+                Some(NOT_AWS_PS),
+                "/bkt/../other/k",
+                &["bkt/../other/k", "other/k"],
+            ),
+            (Some(NOT_AWS_PS), "/../bkt/a", &["bkt/a"]),
+            (Some(NOT_AWS_VH), "/bkt/x/../a", &["bkt/x/../a", "bkt/a"]),
+            (None, "/bkt/x/../a", &["bkt/x/../a", "bkt/a"]),
+            (
+                Some(NOT_AWS_PS),
+                "/bkt/x/../a+b",
+                &["bkt/x/../a%20b", "bkt/x/../a%2Bb", "bkt/a%20b", "bkt/a%2Bb"],
+            ),
+            (
+                Some(S3_HOST),
+                "/bkt/x\\..\\a",
+                &["bkt/x%5C..%5Ca", "bkt/x/../a", "bkt/a"],
+            ),
+        ];
+        for (host, path, want) in cases {
+            assert!(
+                CacheManager::is_uncacheable_request_spelling(path, *host),
+                "fixture: {:?} {} is sent uncached",
+                host,
+                path
+            );
+            let keys = CacheManager::uncacheable_spelling_write_keys(path, *host);
+            for k in *want {
+                assert!(
+                    keys.iter().any(|got| got == k),
+                    "{:?} {}: {} missing from {:?}",
+                    host,
+                    path,
+                    k,
+                    keys
+                );
+            }
+            for k in &keys {
+                assert!(
+                    CacheManager::is_shardable_cache_key(k),
+                    "{:?} {}: {}",
+                    host,
+                    path,
+                    k
+                );
+            }
+        }
+        assert_eq!(
+            CacheManager::uncacheable_spelling_settle_key("/bkt/x/../a", Some(NOT_AWS_PS)),
+            "bkt/x/../a"
+        );
+        assert_eq!(
+            CacheManager::uncacheable_spelling_settle_key("/../bkt/a", Some(NOT_AWS_PS)),
+            "bkt/a"
+        );
+        // Cached on Amazon S3, so a write there settles only its own key, as before.
+        assert!(
+            CacheManager::uncacheable_spelling_write_keys("/bkt/x/../a", Some(S3_HOST)).is_empty()
+        );
+    }
+    /// A write through a spelling sent uncached settles the key of every reading: Amazon
+    /// S3's (decoded before the bucket split), RFC 3986's (split first), `+` both as a
+    /// space and as itself, and `\` both as itself and as `/`. Every key it returns can be
+    /// sharded.
+    #[test]
+    fn writes_through_uncached_spellings_settle_every_readings_key() {
+        let cases: &[(Option<&str>, &str, &[&str])] = &[
+            (Some(NOT_AWS_PS), "/bkt/a+b", &["bkt/a%20b", "bkt/a%2Bb"]),
+            (Some(NOT_AWS_VH), "/dir/a+b", &["dir/a%20b", "dir/a%2Bb"]),
+            (
+                Some(NOT_AWS_PS),
+                "/bkt/r\u{fc}",
+                &["bkt/r%3F%3F", "bkt/r%C3%BC"],
+            ),
+            (
+                Some(S3_HOST),
+                "/bkt/r\u{fc}",
+                &["bkt/r%3F%3F", "bkt/r%C3%BC"],
+            ),
+            (
+                Some(VH_HOST),
+                "/r\u{fc}+",
+                &["bkt/r%3F%3F%20", "bkt/r%C3%BC%2B"],
+            ),
+            (Some(S3_HOST), "//bkt/k", &["bkt/k"]),
+            (Some(NOT_AWS_PS), "//bkt/k", &["bkt/k"]),
+            (None, "//bkt/k", &["bkt/k"]),
+            (Some(S3_HOST), "/bkt%2Fk", &["bkt/k"]),
+            (Some(NOT_AWS_PS), "/bkt%2Fk", &["bkt/k"]),
+            (Some(NOT_AWS_PS), "/bkt%2fk", &["bkt/k"]),
+            (Some(S3_HOST), "/bkt/a\\b", &["bkt/a%5Cb", "bkt/a/b"]),
+            (Some(NOT_AWS_PS), "/bkt\\k", &["bkt/k"]),
+            (
+                Some(S3_HOST),
+                "/bkt/bad%zz",
+                &["bkt/bad%zz", "bkt/bad%25zz"],
+            ),
+        ];
+        for (host, path, want) in cases {
+            let keys = CacheManager::uncacheable_spelling_write_keys(path, *host);
+            for k in *want {
+                assert!(
+                    keys.iter().any(|got| got == k),
+                    "{:?} {}: {} missing from {:?}",
+                    host,
+                    path,
+                    k,
+                    keys
+                );
+            }
+            for k in &keys {
+                assert!(
+                    CacheManager::is_shardable_cache_key(k),
+                    "{:?} {}: {}",
+                    host,
+                    path,
+                    k
+                );
+            }
+            assert!(CacheManager::is_shardable_cache_key(
+                &CacheManager::uncacheable_spelling_settle_key(path, *host)
+            ));
+        }
+        // A spelling that is cached settles only its own key, as before.
+        assert!(
+            CacheManager::uncacheable_spelling_write_keys("/bkt/a%2Fb", Some(NOT_AWS_PS))
+                .is_empty()
+        );
+        assert!(
+            CacheManager::uncacheable_spelling_write_keys("/bkt/a+b", Some(S3_HOST)).is_empty()
+        );
+    }
     /// The canonical key encodes the `+`; the request-spelling key keeps it.
     #[test]
     fn the_canonical_key_encodes_a_plus_and_the_request_spelling_keeps_it() {
@@ -28242,7 +31809,7 @@ mod cache_key_sanitization_tests {
 
             // Store PUT as write-cached range (Requirements 1.1, 1.2)
             match cache_manager
-                .store_put_as_write_cached_range(
+                .put_guarded_for_test(
                     &cache_key,
                     &test_data,
                     etag.clone(),
@@ -28389,7 +31956,7 @@ mod cache_key_sanitization_tests {
 
             // Store the data
             match cache_manager
-                .store_put_as_write_cached_range(
+                .put_guarded_for_test(
                     &cache_key,
                     &test_data,
                     etag.clone(),
@@ -28537,7 +32104,7 @@ mod cache_key_sanitization_tests {
 
             // Store first version (Requirements 1.1, 1.2)
             match cache_manager
-                .store_put_as_write_cached_range(
+                .put_guarded_for_test(
                     &cache_key,
                     &test_data_v1,
                     etag_v1.clone(),
@@ -28598,7 +32165,7 @@ mod cache_key_sanitization_tests {
 
             // Store second version (should overwrite first) - Requirements 5.6, 9.4
             match cache_manager
-                .store_put_as_write_cached_range(
+                .put_guarded_for_test(
                     &cache_key,
                     &test_data_v2,
                     etag_v2.clone(),
@@ -28683,7 +32250,7 @@ mod cache_key_sanitization_tests {
     /// 3. The cache manager correctly reports no entry for the key
     ///
     /// The actual S3 error handling is in SignedPutHandler which checks the S3
-    /// response status before calling store_put_as_write_cached_range.
+    /// response status before calling store_put_as_write_cached_range_guarded.
     #[quickcheck]
     fn prop_no_caching_on_s3_failure(data_size: u16, seed: u8, error_code: u8) -> TestResult {
         // Filter invalid inputs
@@ -28717,7 +32284,7 @@ mod cache_key_sanitization_tests {
                 .map(|i| (i as u8).wrapping_add(seed))
                 .collect();
 
-            // Simulate S3 error scenarios by NOT calling store_put_as_write_cached_range
+            // Simulate S3 error scenarios by NOT calling store_put_as_write_cached_range_guarded
             // This is what happens in SignedPutHandler when S3 returns an error:
             // - The background task receives the error via the oneshot channel
             // - It logs the error and returns without storing anything
@@ -28745,7 +32312,7 @@ mod cache_key_sanitization_tests {
             let success_key = format!("test-bucket/s3-success-test-{}", seed);
 
             match cache_manager
-                .store_put_as_write_cached_range(
+                .put_guarded_for_test(
                     &success_key,
                     &success_data,
                     "\"success-etag\"".to_string(),
@@ -29691,7 +33258,7 @@ mod write_cache_range_sink_property_tests {
             .await;
 
             // Whole-buffer path: the same input as a single `write(all)`, which is
-            // exactly how `store_put_as_write_cached_range_with_ttl` feeds the sink.
+            // exactly how `store_put_as_write_cached_range_guarded` feeds the sink.
             let whole = store_via_sink_and_read_back(
                 &temp_dir,
                 "prop-bucket/whole-object",
@@ -29882,6 +33449,76 @@ mod head_anchor_integration_tests {
         }
     }
 
+    /// A HEAD answer naming another version than the cached one is recorded only when its
+    /// `Last-Modified` is strictly later. An earlier or equal one removes the cached entry and
+    /// records nothing, so the next HEAD asks S3. Red on the merge that recorded any version.
+    #[tokio::test]
+    async fn a_head_naming_another_version_is_recorded_only_when_later() {
+        let cases = [
+            ("earlier", "\"v1\"", "Tue, 20 Oct 2015 07:28:00 GMT", None),
+            ("equal", "\"v1\"", "Wed, 21 Oct 2015 07:28:00 GMT", None),
+            (
+                "later",
+                "\"v3\"",
+                "Thu, 22 Oct 2015 07:28:00 GMT",
+                Some("\"v3\"".to_string()),
+            ),
+        ];
+        for (case, answer_etag, answer_lm, want) in cases {
+            let temp = TempDir::new().unwrap();
+            let manager = CacheManager::new(temp.path().to_path_buf(), 1024, false);
+            let key = "bucket/head-version-order";
+            let v2 = CacheMetadata {
+                etag: "\"v2\"".to_string(),
+                last_modified: "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
+                content_length: 2048,
+                ..head_response_metadata()
+            };
+            manager
+                .store_head_cache_entry_unified_witnessed(
+                    key,
+                    HashMap::new(),
+                    v2,
+                    manager.capture_fill_witness(key).await,
+                )
+                .await
+                .unwrap();
+            let cached = manager
+                .get_head_cache_entry_unified(key, Duration::from_secs(60))
+                .await
+                .unwrap()
+                .map(|e| e.metadata.etag);
+            assert_eq!(
+                cached.as_deref(),
+                Some("\"v2\""),
+                "fixture ({case}): v2 cached"
+            );
+            let answer = CacheMetadata {
+                etag: answer_etag.to_string(),
+                last_modified: answer_lm.to_string(),
+                content_length: 1024,
+                ..head_response_metadata()
+            };
+            manager
+                .store_head_cache_entry_unified_witnessed(
+                    key,
+                    HashMap::new(),
+                    answer,
+                    manager.capture_fill_witness(key).await,
+                )
+                .await
+                .unwrap();
+            let next_head = manager
+                .get_head_cache_entry_unified(key, Duration::from_secs(60))
+                .await
+                .unwrap()
+                .map(|e| e.metadata.etag);
+            assert_eq!(
+                next_head, want,
+                "{case} Last-Modified: the next HEAD's cached answer (None asks S3)"
+            );
+        }
+    }
     #[tokio::test]
     async fn head_refresh_reanchors_stale_metadata_and_preserves_ranges() {
         let temp = TempDir::new().unwrap();
@@ -30478,7 +34115,7 @@ mod head_last_modified_guard_tests {
 ///
 /// These exist because the two production callers both hardcode
 /// `is_write_cached: true` when they build their `ObjectMetadata`, so the
-/// integration tests in `tests/write_cache_add_accounting_test.rs` cannot reach the
+/// tests in `moved_fill_tests/write_cache_add_accounting_test.rs` cannot reach the
 /// `false` case at all. A credit site that ignored the staging flag entirely and
 /// always debited would pass every one of those tests. Driving this function
 /// directly is the only way to show the predicate is actually consulted — which is
@@ -30730,7 +34367,7 @@ mod credit_staged_range_tests {
 /// `create_configured_disk_cache_manager` used to construct a fresh
 /// `JournalConsolidator`, `HybridMetadataWriter` and `CacheHitUpdateBuffer` on
 /// **every** call and install them over the `CacheManager` slots — and it is called
-/// once per request from four sites (`store_put_as_write_cached_range_with_ttl`,
+/// once per request from four sites (`store_put_as_write_cached_range_guarded`,
 /// `open_write_cache_sink`, `open_multipart_part_sink`, and the part-scoped-GET store
 /// path). The background tasks in `main.rs` capture their `Arc`s once at startup and
 /// never re-read the slots, so from the first request onward the request path was
@@ -31305,11 +34942,12 @@ mod full_object_supersedes_partial_ranges_tests {
             .expect("full-object store should succeed");
     }
 
-    /// The case that was broken: a changed ETag. Pre-fix this arm logged
-    /// "invalidating" and removed nothing, leaving both `.bin` files orphaned on disk
-    /// with no metadata referencing them and no debit for their bytes.
+    /// A changed ETag: the fill read another version than the cached one, so neither is kept.
+    /// The cached version's range files are removed and debited, its `.meta` is removed, and
+    /// the fill publishes nothing. (Before 3.1.1 the fill replaced the cached version; before
+    /// that, this arm removed nothing and orphaned both `.bin` files.)
     #[tokio::test]
-    async fn changed_etag_removes_and_debits_the_superseded_ranges() {
+    async fn changed_etag_removes_the_cached_version_and_publishes_neither() {
         let temp = tempfile::TempDir::new().unwrap();
         let manager = setup(temp.path());
         let bins = seed_partial_entry(&manager, temp.path(), "\"old-etag\"");
@@ -31317,20 +34955,87 @@ mod full_object_supersedes_partial_ranges_tests {
         let consolidator = manager.get_journal_consolidator().await.unwrap();
         let before = consolidator.size_accumulator().current_delta();
 
-        store_full_object(&manager, "\"new-etag\"").await;
+        let object_metadata = crate::cache_types::ObjectMetadata {
+            etag: "\"new-etag\"".to_string(),
+            content_length: OBJECT_BYTES,
+            cumulative_size: OBJECT_BYTES,
+            ..Default::default()
+        };
+        let published = manager
+            .try_seed_full_object_fill(KEY, &vec![3u8; OBJECT_BYTES as usize], object_metadata)
+            .await
+            .expect("the full-object store returns Ok");
 
+        assert!(!published, "a fill of another version must publish nothing");
         for bin in &bins {
             assert!(
                 !bin.exists(),
-                "a superseded partial range must not be left on disk: {:?}",
+                "the cached version's range must not be left on disk: {:?}",
                 bin
             );
         }
+        assert!(
+            !manager.get_new_metadata_file_path(KEY).exists(),
+            "the cached version's .meta must be removed, so the next read goes to S3"
+        );
         let after = consolidator.size_accumulator().current_delta();
         assert_eq!(
             after - before,
-            expected_net_delta(&manager),
-            "the superseded ranges must be debited and the new range credited, exactly"
+            -((2 * PART_BYTES) as i64),
+            "the cached version's ranges must be debited and nothing credited, exactly"
+        );
+    }
+
+    /// A buffered full-object fill of version 1 whose S3 request began before version 2 was
+    /// cached, and which finishes after it. S3 changed the object without the change passing
+    /// through a proxy, so the fill's witness still holds.
+    ///
+    /// # RED SIDE
+    ///
+    /// Before 3.1.1 the store replaced version 2 with version 1, which was then served until
+    /// `get_ttl`. Vacuity: the assertion reads which version's bytes the cache would serve, not
+    /// whether an entry exists, and the fill's witness is captured before version 2 is cached,
+    /// so the fill is in flight across the change and reaches the version check.
+    #[tokio::test]
+    async fn an_older_buffered_fill_finishing_after_a_newer_version_publishes_neither() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let manager = setup(temp.path());
+        let om = |etag: &str| crate::cache_types::ObjectMetadata {
+            etag: etag.to_string(),
+            content_length: OBJECT_BYTES,
+            cumulative_size: OBJECT_BYTES,
+            ..Default::default()
+        };
+        let v1 = vec![0xaau8; OBJECT_BYTES as usize];
+        let v2 = vec![0xbbu8; OBJECT_BYTES as usize];
+        let v1_witness = manager.capture_fill_witness(KEY).await;
+        manager
+            .seed_full_object_fill(KEY, &v2, om("\"v2\""))
+            .await
+            .expect("fixture: version 2 is cached");
+        let published = manager
+            .store_full_object_as_range_witnessed(KEY, &v1, om("\"v1\""), &v1_witness)
+            .await
+            .expect("the full-object store returns Ok");
+        let served = match std::fs::read_to_string(manager.get_new_metadata_file_path(KEY)) {
+            Ok(text) => {
+                let meta: crate::cache_types::NewCacheMetadata =
+                    serde_json::from_str(&text).unwrap();
+                let bytes = manager
+                    .create_configured_disk_cache_manager()
+                    .load_range_data(&meta.ranges[0])
+                    .await
+                    .expect("a listed range loads");
+                Some((meta.object_metadata.etag, bytes[0]))
+            }
+            Err(_) => None,
+        };
+        assert!(
+            !published && served.is_none(),
+            "A FILL OF VERSION 1 FINISHING AFTER VERSION 2 WAS CACHED LEFT A VERSION SERVED: \
+             published={}, served (etag, first byte)={:?}",
+            published,
+            served
         );
     }
 
@@ -31675,6 +35380,9 @@ mod head_change_cancellation_tests {
             cache_key: KEY.to_string(),
             object_metadata: ObjectMetadata {
                 etag: OLD_ETAG.to_string(),
+                // Older than `changed_head`'s, so the HEAD is the newer version and takes the
+                // change arm this test cancels.
+                last_modified: "Wed, 07 Oct 2026 00:00:00 GMT".to_string(),
                 is_write_cached: true,
                 content_length: RANGE_BYTES * RANGES,
                 write_cache_expires_at: Some(now + Duration::from_secs(3600)),
@@ -31892,14 +35600,13 @@ mod graduation_clears_staged_membership_tests {
 
     async fn put_write_cached(manager: &CacheManager, cache_key: &str, body: &[u8]) {
         manager
-            .store_put_as_write_cached_range_with_ttl(
+            .put_guarded_for_test(
                 cache_key,
                 body,
                 "\"graduation-staged-test\"".to_string(),
                 "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
                 Some("application/octet-stream".to_string()),
                 HashMap::new(),
-                Duration::from_secs(86_400),
             )
             .await
             .expect("write-cache store should succeed");
@@ -31914,14 +35621,13 @@ mod graduation_clears_staged_membership_tests {
         body: &[u8],
     ) {
         manager
-            .store_put_as_write_cached_range_with_ttl(
+            .put_guarded_for_test(
                 cache_key,
                 body,
                 "\"graduation-deferral-test\"".to_string(),
                 String::new(),
                 Some("application/octet-stream".to_string()),
                 HashMap::new(),
-                Duration::from_secs(86_400),
             )
             .await
             .expect("write-cache store should succeed");
@@ -32403,14 +36109,13 @@ mod staged_entries_lifecycle_tests {
 
     async fn put_write_cached(manager: &CacheManager, cache_key: &str, body: &[u8]) {
         manager
-            .store_put_as_write_cached_range_with_ttl(
+            .put_guarded_for_test(
                 cache_key,
                 body,
                 "\"staged-entries-test\"".to_string(),
                 "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
                 Some("application/octet-stream".to_string()),
                 HashMap::new(),
-                Duration::from_secs(86_400),
             )
             .await
             .expect("write-cache store should succeed");
@@ -35173,7 +38878,7 @@ mod eviction_executor_tests {
         ));
     }
 
-    /// review issue 1. A consolidator flush swaps this batch's debit and then fails while
+    /// A consolidator flush swaps this batch's debit and then fails while
     /// the executor flushes. The executor's flush must not read success until the debit is in a
     /// delta file, so the done-marker publishes only over a written debit.
     ///
@@ -35237,7 +38942,7 @@ mod eviction_executor_tests {
         );
     }
 
-    /// review issue 2. The real flush fails (`size_tracking/` is a file, so no delta file
+    /// The real flush fails (`size_tracking/` is a file, so no delta file
     /// can be written): the executor's flush gate reads that failure, so no progress record and
     /// no done-marker publish, and the debit stays in memory.
     ///
@@ -35275,7 +38980,7 @@ mod eviction_executor_tests {
         );
     }
 
-    /// review issue 7. The done-marker reads absent before the claim and unreadable under
+    /// The done-marker reads absent before the claim and unreadable under
     /// the lease: nothing executes, the outcome is counted, and the lease is released, so a later
     /// executor can claim and finish the chunk.
     #[tokio::test]
@@ -35424,7 +39129,7 @@ mod eviction_executor_tests {
         );
     }
 
-    /// review issue 3. A done-marker that stays unreadable defers the author, is counted and
+    /// A done-marker that stays unreadable defers the author, is counted and
     /// logged, and aborts its generation once it has stayed unreadable for the bound.
     #[tokio::test]
     async fn a_done_marker_unreadable_past_the_bound_aborts_its_generation() {
@@ -36903,7 +40608,7 @@ mod eviction_byte_target_red_tests {
         let _ = manager.release_global_eviction_lock().await;
     }
 
-    /// residual (a), review issue 1. Executor `host-e:1` has unlinked and accounted
+    /// residual (a). Executor `host-e:1` has unlinked and accounted
     /// batch 1 of a generation-1 chunk and not yet flushed it when a peer's lock-free abort tick
     /// aborts the generation. The author's guard must not read the generation as drained while
     /// that executor's lease is live: the projected size it would size from is missing the
@@ -37438,7 +41143,7 @@ mod eviction_byte_target_red_tests {
         let _ = manager.release_global_eviction_lock().await;
     }
 
-    /// residual (b), review issue 2. Executor `host-e1:1` has run batch 1 of a
+    /// residual (b). Executor `host-e1:1` has run batch 1 of a
     /// multi-object chunk when, in case `taken-over`, a peer has claimed the chunk's lease, and in
     /// case `margin`, its own lease has less than half left (the peer would take it over during
     /// the next batch). The peer then publishes the chunk's done-marker. If E1 started batch 2
@@ -39658,14 +43363,13 @@ mod graduation_is_a_locked_transaction_tests {
 
     async fn put_write_cached(manager: &CacheManager, cache_key: &str, body: &[u8]) {
         manager
-            .store_put_as_write_cached_range_with_ttl(
+            .put_guarded_for_test(
                 cache_key,
                 body,
                 "\"graduation-lock-test\"".to_string(),
                 "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
                 Some("application/octet-stream".to_string()),
                 HashMap::new(),
-                Duration::from_secs(86_400),
             )
             .await
             .expect("write-cache store should succeed");
@@ -39978,6 +43682,104 @@ mod graduation_is_a_locked_transaction_tests {
         );
     }
 
+    /// A staged entry with a `Last-Modified` (an origin that returns one on PUT) past `put_ttl`
+    /// is not graduated by the GET's own call: graduation defers until an origin `304` is
+    /// recorded, then graduates once, with one debit of the staged bytes, one decrement of the
+    /// staged-entry gauge and one graduation counted.
+    ///
+    /// # RED SIDE
+    ///
+    /// Before 3.1.1 the first call graduated the entry past `put_ttl` with no `304`, so the
+    /// GET's verdict read it as fresh and served it without asking S3. Vacuity: the fixture's
+    /// `write_cache_expires_at` is in the past and its `Last-Modified` is set, so the existing
+    /// no-`Last-Modified` deferral cannot be what defers it.
+    #[tokio::test]
+    async fn a_staged_entry_past_put_ttl_graduates_once_after_an_origin_304() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let manager = setup(temp.path()).await;
+        let cache_key = "test-bucket/graduation-past-put-ttl.bin";
+        put_write_cached(&manager, cache_key, &vec![5u8; BODY_LEN]).await;
+        let mut staged = read_meta(&manager, cache_key);
+        let now = SystemTime::now();
+        staged.object_metadata.write_cache_expires_at = Some(now - Duration::from_secs(1));
+        commit_meta(&manager, &staged);
+        assert!(
+            staged.object_metadata.is_write_cached
+                && staged.object_metadata.effective_last_modified().is_some(),
+            "fixture: a staged entry with a Last-Modified"
+        );
+        let staged_bytes = staged.staged_compressed_size();
+        assert!(staged_bytes > 0, "fixture: the entry holds staged bytes");
+        let consolidator = manager.get_journal_consolidator().await.unwrap();
+        async fn figures(
+            m: &CacheManager,
+            c: &crate::journal_consolidator::JournalConsolidator,
+        ) -> (i64, u64, u64) {
+            let (_, staged_entries) = m.get_write_cache_manager_gauges().await;
+            (
+                c.size_accumulator().current_write_cache_delta(),
+                staged_entries,
+                m.get_write_cache_graduations_total().await,
+            )
+        }
+        let before = figures(&manager, &consolidator).await;
+        assert!(
+            before.1 >= 1,
+            "fixture: the staged-entry gauge counts the entry"
+        );
+
+        let early = manager
+            .refresh_write_cache_ttl(cache_key, None)
+            .await
+            .expect("graduation must not error");
+        assert!(
+            !early
+                && read_meta(&manager, cache_key)
+                    .object_metadata
+                    .is_write_cached,
+            "A STAGED ENTRY PAST PUT_TTL GRADUATED WITH NO ORIGIN 304: graduated={}",
+            early
+        );
+        assert_eq!(
+            figures(&manager, &consolidator).await,
+            before,
+            "a deferral changes no figure"
+        );
+
+        manager
+            .create_configured_disk_cache_manager()
+            .record_origin_validation(cache_key, Duration::from_secs(3600), SystemTime::now())
+            .await
+            .expect("fixture: the 304 is recorded");
+        let graduated = manager
+            .refresh_write_cache_ttl(cache_key, None)
+            .await
+            .expect("graduation must not error");
+        assert!(graduated, "after an origin 304 the entry graduates");
+        let after = read_meta(&manager, cache_key);
+        assert!(
+            !after.object_metadata.is_write_cached
+                && after.ranges.iter().all(|r| r.staged == Some(false)),
+            "the graduated entry and every range are recorded unstaged"
+        );
+        let graduated_figures = figures(&manager, &consolidator).await;
+        assert_eq!(
+            graduated_figures,
+            (before.0 - staged_bytes as i64, before.1 - 1, before.2 + 1),
+            "one debit of the staged bytes, one staged entry fewer, one graduation"
+        );
+        let again = manager
+            .refresh_write_cache_ttl(cache_key, None)
+            .await
+            .expect("graduation must not error");
+        assert!(!again, "a graduated entry does not graduate again");
+        assert_eq!(
+            figures(&manager, &consolidator).await,
+            graduated_figures,
+            "and changes no figure"
+        );
+    }
+
     /// The re-read under the lock, from the other side: once the object is no longer
     /// staged, a graduation attempt must transition nothing and report nothing.
     ///
@@ -40186,14 +43988,13 @@ mod metadata_lock_discipline_tests {
         std::path::PathBuf,
     ) {
         manager
-            .store_put_as_write_cached_range_with_ttl(
+            .put_guarded_for_test(
                 cache_key,
                 &vec![7u8; BODY_LEN],
                 "\"metalock-fix\"".to_string(),
                 "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
                 Some("application/octet-stream".to_string()),
                 HashMap::new(),
-                Duration::from_secs(86_400),
             )
             .await
             .expect("fixture: the write-cache store must succeed");
@@ -40709,7 +44510,8 @@ mod metadata_lock_discipline_tests {
                     .seed_full_object_fill(
                         &key,
                         &body,
-                        b2_object_metadata(B2_BODY_LEN as u64, "\"b2-publication\""),
+                        // The peer's version: a fill of another version publishes neither.
+                        b2_object_metadata(B2_BODY_LEN as u64, "\"b2-peer\""),
                     )
                     .await
             })
@@ -40806,7 +44608,7 @@ mod metadata_lock_discipline_tests {
             contended_single_range_fixture(&manager, cache_key).await;
 
         let contended = manager
-            .seed_full_object_fill(cache_key, &[], b2_object_metadata(0, "\"b2-empty\""))
+            .seed_full_object_fill(cache_key, &[], b2_object_metadata(0, "\"metalock-fix\""))
             .await;
         // The outcome first, deliberately: the surviving document is the predicate, and
         // `contended.is_err()` below only says a lock was wanted.
@@ -40825,7 +44627,7 @@ mod metadata_lock_discipline_tests {
 
         drop(peer_lock);
         manager
-            .seed_full_object_fill(cache_key, &[], b2_object_metadata(0, "\"b2-empty\""))
+            .seed_full_object_fill(cache_key, &[], b2_object_metadata(0, "\"metalock-fix\""))
             .await
             .expect("positive control: once the slot is free the arm must publish");
         assert!(
@@ -41450,7 +45252,7 @@ mod staged_range_budget_admission_tests {
             "and the reservation must be granted"
         );
         manager
-            .store_put_as_write_cached_range(
+            .put_guarded_for_test(
                 key,
                 &vec![7u8; 4096],
                 "\"e\"".to_string(),
@@ -41494,7 +45296,7 @@ mod staged_range_budget_admission_tests {
 
         let fresh_key = "bucket/budget-declined.bin";
         let result = manager
-            .store_put_as_write_cached_range(
+            .put_guarded_for_test(
                 fresh_key,
                 &vec![7u8; 4096],
                 "\"e2\"".to_string(),
@@ -41613,7 +45415,7 @@ mod write_cache_count_eviction_tests {
         let key = "bucket/count-evict-probe.bin";
         const BODY: usize = 4096;
 
-        m.store_put_as_write_cached_range(
+        m.put_guarded_for_test(
             key,
             &vec![9u8; BODY],
             "\"etag\"".to_string(),
@@ -41742,7 +45544,7 @@ mod write_cache_count_eviction_tests {
         const BODY: usize = 4096;
 
         // The OLD staged object, still on disk because its invalidation failed.
-        m.store_put_as_write_cached_range(
+        m.put_guarded_for_test(
             key,
             &vec![7u8; BODY],
             "\"old\"".to_string(),
@@ -41924,7 +45726,7 @@ mod write_cache_count_eviction_tests {
         let base = apply().await;
 
         // ---- B: a normal staged credit.
-        m.store_put_as_write_cached_range(
+        m.put_guarded_for_test(
             key_b,
             &body(16 * 1024, 0x9e37_79b9_7f4a_7c15),
             "\"b\"".to_string(),
@@ -41942,7 +45744,7 @@ mod write_cache_count_eviction_tests {
         let blocker = crate::write_ledger::WriteLedger::shard_dir(dir, &bucket, &l1);
         std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
         std::fs::write(&blocker, b"not a directory").unwrap();
-        m.store_put_as_write_cached_range(
+        m.put_guarded_for_test(
             key_a,
             &body(4 * 1024, 0x2545_f491_4f6c_dd1d),
             "\"a\"".to_string(),
@@ -42243,7 +46045,7 @@ mod p4_full_object_publication_guard_tests {
 // range files on disk, or its predecessor's bytes servable.
 //
 // Both zero-length publish arms — `store_full_object_as_range_witnessed`'s and
-// `store_put_as_write_cached_range_with_ttl`'s — publish a ranges-empty document over an
+// `store_put_as_write_cached_range_guarded`'s — publish a ranges-empty document over an
 // existing entry, and must remove and debit the `.bin` files they dereference. A file they
 // left behind is an orphan: no `.meta` lists it. Earlier releases ran a sweep that re-adopted
 // such files and healed `content_length` from the range, which made the previous object's
@@ -42412,7 +46214,7 @@ pub(crate) mod zero_length_arm_orphan_tests {
         );
 
         manager
-            .seed_full_object_fill(cache_key, &[], object_metadata(0, "\"v2-empty\""))
+            .seed_full_object_fill(cache_key, &[], object_metadata(0, "\"v1-nonempty\""))
             .await
             .expect("fixture: the zero-length publish must succeed");
 
@@ -42537,7 +46339,7 @@ pub(crate) mod zero_length_arm_orphan_tests {
         assert!(v1_bin.exists(), "PRECONDITION: seeded .bin at {:?}", v1_bin);
 
         manager
-            .seed_full_object_fill(cache_key, &[], object_metadata(0, "\"v2-empty\""))
+            .seed_full_object_fill(cache_key, &[], object_metadata(0, "\"v1-nonempty\""))
             .await
             .expect("the zero-length publish must succeed");
 
@@ -42555,7 +46357,7 @@ pub(crate) mod zero_length_arm_orphan_tests {
     }
 
     /// THE STOP, write-cache arm. Same predicate, different function:
-    /// `store_put_as_write_cached_range_with_ttl`'s `content_length == 0` branch.
+    /// `store_put_as_write_cached_range_guarded`'s `content_length == 0` branch.
     #[tokio::test]
     async fn the_zero_length_write_cache_arm_removes_the_ranges_it_dereferences() {
         let temp = tempfile::TempDir::new().unwrap();
@@ -42564,14 +46366,13 @@ pub(crate) mod zero_length_arm_orphan_tests {
         let body = incompressible_body(3);
 
         manager
-            .store_put_as_write_cached_range_with_ttl(
+            .put_guarded_for_test(
                 cache_key,
                 &body,
                 "\"v1-nonempty\"".to_string(),
                 "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
                 Some("application/octet-stream".to_string()),
                 HashMap::new(),
-                Duration::from_secs(86_400),
             )
             .await
             .expect("fixture: the non-empty write-cache seed must publish");
@@ -42595,14 +46396,13 @@ pub(crate) mod zero_length_arm_orphan_tests {
         assert!(v1_bin.exists(), "PRECONDITION: seeded .bin at {:?}", v1_bin);
 
         manager
-            .store_put_as_write_cached_range_with_ttl(
+            .put_guarded_for_test(
                 cache_key,
                 &[],
                 "\"v2-empty\"".to_string(),
                 "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
                 Some("application/octet-stream".to_string()),
                 HashMap::new(),
-                Duration::from_secs(86_400),
             )
             .await
             .expect("the zero-length write-cache publish must succeed");
@@ -42680,7 +46480,10 @@ mod head_change_range_orphan_tests {
             .store_head_cache_entry_unified_witnessed(
                 cache_key,
                 HashMap::new(),
-                changed_head_response("\"v2-head-change\""),
+                CacheMetadata {
+                    last_modified: "Fri, 23 Oct 2015 07:28:00 GMT".to_string(),
+                    ..changed_head_response("\"v2-head-change\"")
+                },
                 manager.capture_fill_witness(cache_key).await,
             )
             .await
@@ -42828,7 +46631,10 @@ mod head_change_range_orphan_tests {
             .store_head_cache_entry_unified_witnessed(
                 cache_key,
                 HashMap::new(),
-                changed_head_response("\"v2-head-change\""),
+                CacheMetadata {
+                    last_modified: "Fri, 23 Oct 2015 07:28:00 GMT".to_string(),
+                    ..changed_head_response("\"v2-head-change\"")
+                },
                 manager.capture_fill_witness(cache_key).await,
             )
             .await
@@ -42950,7 +46756,10 @@ mod head_change_range_orphan_tests {
             .store_head_cache_entry_unified_witnessed(
                 cache_key,
                 HashMap::new(),
-                changed_head_response("\"v2-head-change\""),
+                CacheMetadata {
+                    last_modified: "Fri, 23 Oct 2015 07:28:00 GMT".to_string(),
+                    ..changed_head_response("\"v2-head-change\"")
+                },
                 manager.capture_fill_witness(cache_key).await,
             )
             .await
@@ -43165,6 +46974,9 @@ pub(crate) mod empty_object_etag_guard_tests {
         let bin_bytes =
             std::fs::read(&bin_path).expect("fixture: the seeded .bin must be readable");
 
+        // The empty object is another version, and a fill of another version over a cached
+        // one publishes neither, so the zero-length publish below is onto an uncached key.
+        std::fs::remove_file(manager.get_new_metadata_file_path(cache_key)).unwrap();
         // 2. Production zero-length publish, under the real empty-object ETag.
         manager
             .seed_full_object_fill(cache_key, &[], object_metadata(0, EMPTY_OBJECT_ETAG))
@@ -43903,14 +47715,13 @@ mod range_key_grammar_retirement_tests {
     /// deleted the whole `.meta`, not just one `.bin`.
     async fn seed(manager: &CacheManager, cache_key: &str) {
         manager
-            .store_put_as_write_cached_range_with_ttl(
+            .put_guarded_for_test(
                 cache_key,
                 &vec![9u8; BODY_LEN],
                 "\"rkgr\"".to_string(),
                 "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
                 Some("application/octet-stream".to_string()),
                 HashMap::new(),
-                Duration::from_secs(86_400),
             )
             .await
             .expect("fixture: the write-cache store must succeed");
@@ -44731,17 +48542,13 @@ mod general_eviction_dirty_shard_tests {
 
     /// The production single-part write-through PUT.
     async fn put(m: &CacheManager, cache_key: &str, data: &[u8]) {
-        m.invalidate_cache_unified_for_operation(cache_key, "PUT")
-            .await
-            .unwrap();
-        m.store_put_as_write_cached_range_with_ttl(
+        m.put_after_invalidate_for_test(
             cache_key,
             data,
             "\"scn6-etag\"".to_string(),
             "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
             Some("application/octet-stream".to_string()),
             HashMap::new(),
-            Duration::from_secs(3600),
         )
         .await
         .expect("write-cache store succeeds");
@@ -45451,7 +49258,7 @@ mod eviction_delete_identity_tests {
         );
     }
 
-    /// Buffered write-through PUT (`store_put_as_write_cached_range_with_ttl`).
+    /// Buffered write-through PUT (`store_put_as_write_cached_range_guarded`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn buffered_put_rename_is_inside_the_slot_lock_hold() {
         let temp = tempfile::TempDir::new().unwrap();
@@ -45463,14 +49270,13 @@ mod eviction_delete_identity_tests {
         let out = race_eviction_against(
             &manager,
             &candidates,
-            manager.store_put_as_write_cached_range_with_ttl(
+            manager.put_guarded_for_test(
                 KEY,
                 &body,
                 "\"v2\"".to_string(),
                 "Thu, 22 Oct 2015 07:28:00 GMT".to_string(),
                 None,
                 HashMap::new(),
-                Duration::from_secs(3600),
             ),
         )
         .await;
@@ -45501,7 +49307,7 @@ mod eviction_delete_identity_tests {
                     v2_object_metadata(true),
                     Duration::from_secs(3600),
                     pending,
-                    None,
+                    manager.stamp_token_for_test(KEY),
                 )
                 .await
                 .map(|_| ())
@@ -45556,17 +49362,15 @@ mod eviction_delete_identity_tests {
             tokio::spawn(async move {
                 let body = vec![0x44u8; RANGE_BYTES as usize];
                 manager
-                    .store_put_as_write_cached_range_with_ttl(
+                    .put_guarded_outcome_for_test(
                         key,
                         &body,
                         "\"v2\"".to_string(),
                         "Thu, 22 Oct 2015 07:28:00 GMT".to_string(),
                         None,
                         HashMap::new(),
-                        Duration::from_secs(3600),
                     )
                     .await
-                    .map(|_| ())
             })
         };
         tokio::time::timeout(Duration::from_secs(30), pause.reached.notified())
@@ -45574,10 +49378,17 @@ mod eviction_delete_identity_tests {
             .expect("the PUT must reach the publish seam");
         replace_the_one_temp(temp.path());
         pause.resume.notify_one();
-        let _ = tokio::time::timeout(Duration::from_secs(30), store)
+        let outcome = tokio::time::timeout(Duration::from_secs(30), store)
             .await
             .expect("the PUT must finish")
-            .unwrap();
+            .unwrap()
+            .expect("the store returns Ok whether or not it publishes");
+        assert_eq!(
+            outcome,
+            PublishOutcome::TemporaryReplaced,
+            "R10.2: THE PUT WAS DROPPED FOR A REASON OTHER THAN ITS REPLACED TEMPORARY, so an \
+             empty `ranges/` proves nothing about the replaced-temp check"
+        );
         let bins = range_bins(temp.path());
         assert!(
             bins.is_empty(),
@@ -45612,7 +49423,7 @@ mod eviction_delete_identity_tests {
                 object_metadata,
                 Duration::from_secs(3600),
                 pending,
-                None,
+                manager.stamp_token_for_test(key),
             )
             .await;
         drop(sink);
@@ -45655,7 +49466,7 @@ mod eviction_delete_identity_tests {
                 v2_object_metadata(true),
                 Duration::from_secs(3600),
                 pending,
-                None,
+                manager.stamp_token_for_test(key),
             )
             .await;
         drop(sink);
@@ -45679,15 +49490,13 @@ mod eviction_delete_identity_tests {
             tokio::spawn(async move {
                 let body = vec![0x45u8; RANGE_BYTES as usize];
                 manager
-                    .store_put_as_write_cached_range_inner(
+                    .put_guarded_outcome_for_test(
                         key,
                         &body,
                         "\"v2\"".to_string(),
                         "Thu, 22 Oct 2015 07:28:00 GMT".to_string(),
                         None,
                         HashMap::new(),
-                        Duration::from_secs(3600),
-                        None,
                     )
                     .await
             })
@@ -45726,7 +49535,7 @@ mod eviction_delete_identity_tests {
                 v2_object_metadata(true),
                 Duration::from_secs(3600),
                 pending,
-                None,
+                manager.stamp_token_for_test(key),
             )
             .await
             .expect("the store returns Ok whether or not it publishes");
@@ -45739,7 +49548,8 @@ mod eviction_delete_identity_tests {
         let temp = tempfile::TempDir::new().unwrap();
         let manager = setup(temp.path()).await;
         let t1 = SystemTime::now() - Duration::from_secs(300);
-        let selected = publish(temp.path(), "\"v1\"", t1, false, 0x11);
+        // The fill's own version: a fill of another version publishes neither.
+        let selected = publish(temp.path(), "\"v2\"", t1, false, 0x11);
         let candidates = candidates_from(temp.path(), &selected);
         let body = vec![0x66u8; RANGE_BYTES as usize];
         let out = race_eviction_against(
@@ -45767,7 +49577,7 @@ mod eviction_delete_identity_tests {
                 v2_object_metadata(true),
                 Duration::from_secs(3600),
                 pending,
-                None,
+                manager.stamp_token_for_test(key),
             )
             .await
             .map(|_| ());
@@ -45867,7 +49677,7 @@ mod eviction_delete_identity_tests {
                         v2_object_metadata(true),
                         Duration::from_secs(3600),
                         pending,
-                        None,
+                        manager.stamp_token_for_test(KEY),
                     )
                     .await
             })
@@ -46097,8 +49907,9 @@ mod projected_size_reread_tests {
 /// # RED SIDE
 ///
 /// On the earlier tree the live figure is one below the census: the HEAD-only invalidation
-/// and `remove_invalidated_range` leave it high (+2), and the zero-length PUT, the
-/// full-object store and the zero-length full-object store are never credited (-3).
+/// and `remove_invalidated_range` (since deleted, with the step that called it) leave it
+/// high (+2), and the zero-length PUT, the full-object store and the zero-length
+/// full-object store are never credited (-3).
 #[cfg(test)]
 mod cached_objects_one_per_meta_tests {
     use super::zero_length_arm_orphan_tests::{
@@ -46179,14 +49990,13 @@ mod cached_objects_one_per_meta_tests {
 
     async fn put(manager: &super::CacheManager, key: &str, body: &[u8], etag: &str) {
         manager
-            .store_put_as_write_cached_range_with_ttl(
+            .put_guarded_for_test(
                 key,
                 body,
                 etag.to_string(),
                 "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
                 Some("application/octet-stream".to_string()),
                 std::collections::HashMap::new(),
-                std::time::Duration::from_secs(86_400),
             )
             .await
             .expect("fixture: the PUT must publish");
@@ -46297,19 +50107,6 @@ mod cached_objects_one_per_meta_tests {
                 r1_range.file_path.clone(),
             )])
             .await;
-        consolidate(&manager).await;
-
-        // 6. `remove_invalidated_range` of a document's last range unlinks the `.meta`.
-        let r3 = "case15-bucket/ranged-3.bin";
-        manager
-            .create_configured_disk_cache_manager()
-            .remove_invalidated_range(r3, 0, BODY_LEN as u64 - 1)
-            .await
-            .expect("remove_invalidated_range must not error");
-        assert!(
-            !manager.get_new_metadata_file_path(r3).exists(),
-            "PRECONDITION: the last range's removal must unlink the .meta"
-        );
         consolidate(&manager).await;
 
         let on_disk = meta_files_on_disk(dir);
@@ -46450,14 +50247,13 @@ mod invalidation_cached_objects_count_tests {
                 let mut body = incompressible_body(seed);
                 body.truncate(len);
                 manager
-                    .store_put_as_write_cached_range_with_ttl(
+                    .put_guarded_for_test(
                         PUT_KEY,
                         &body,
                         etag.to_string(),
                         "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
                         Some("application/octet-stream".to_string()),
                         std::collections::HashMap::new(),
-                        std::time::Duration::from_secs(86_400),
                     )
                     .await
                     .expect("fixture: the PUT must publish");
@@ -47798,6 +51594,18 @@ mod stamp_overflow_tests {
     use super::*;
 
     const LONG_TTL: Duration = Duration::from_secs(315_360_000);
+    /// Every test in this module and in `stamp_backlog_tests` takes this lock first. They read
+    /// and fill the process-wide write-order stamp-retry state (its retry tasks, overflow queue
+    /// and counters), which a plain `cargo test` run shares between them in one process;
+    /// nextest runs each in its own process. The state an earlier test's removed directory left is dropped
+    /// ([`forget_write_stamp_retries_of_removed_dirs`]), so a test starts with only the state of
+    /// directories still in use.
+    pub(super) async fn serial_module_tests() -> tokio::sync::MutexGuard<'static, ()> {
+        static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let guard = SERIAL.lock().await;
+        forget_write_stamp_retries_of_removed_dirs();
+        guard
+    }
 
     /// The buffered GET-miss range fill (`prepare_range_store` + `finish`), witnessed.
     async fn fill_v1(manager: &CacheManager, key: &str, v1: &[u8], witness: FillWitness) {
@@ -47852,11 +51660,513 @@ mod stamp_overflow_tests {
         Some(bytes)
     }
 
+    /// [`fill_v1`] for a version named `etag`.
+    async fn fill_version(
+        manager: &CacheManager,
+        key: &str,
+        body: &[u8],
+        etag: &str,
+        witness: FillWitness,
+    ) {
+        let mut disk_cache = manager.create_configured_disk_cache_manager();
+        let prepared = disk_cache
+            .prepare_range_store(
+                key,
+                0,
+                BODY_LEN as u64 - 1,
+                body,
+                object_metadata(BODY_LEN as u64, etag),
+                LONG_TTL,
+                true,
+                witness,
+            )
+            .await
+            .expect("fixture: the fill's .tmp write must succeed");
+        if let Some(fill) = prepared {
+            let _ = fill.finish().await;
+        }
+    }
+
+    async fn unpublished_record_holds(manager: &CacheManager, key: &str) -> bool {
+        manager
+            .get_journal_consolidator()
+            .await
+            .expect("fixture: the consolidator must be wired")
+            .journal_manager()
+            .unpublished_fills()
+            .holds_key(key)
+    }
+
+    async fn unpublished_record_len(manager: &CacheManager) -> usize {
+        manager
+            .get_journal_consolidator()
+            .await
+            .expect("fixture: the consolidator must be wired")
+            .journal_manager()
+            .unpublished_fills()
+            .len()
+    }
+
+    /// A read's lookup finds nothing; this proxy then fills and folds v1 of that
+    /// key and of a key no request looked up, and two more cycles run their sweeps; S3's answer
+    /// to the read names v2. The sweep prunes the key nobody looked up and keeps the one this
+    /// read's lookup can still count, so the answer removes v1 and a later read is not served
+    /// it. Red on a prune that ignores the lookups of requests in flight. Vacuity traps: the
+    /// assertion reads which bytes a later read is served, not the record's length; the
+    /// fixture shows the lookup ran before the fold and that the sweep did prune (the other
+    /// key is gone), so the answer arrives after a prune that had the entry to drop.
+    #[tokio::test]
+    async fn a_prune_keeps_an_entry_a_request_in_flight_can_still_count() {
+        let _serial = serial_module_tests().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(setup(dir.path()).await);
+        let key = "test-bucket/fx3-in-flight";
+        let other = "test-bucket/fx3-not-looked-up";
+        let v1 = incompressible_body(47);
+        let (looked_up_nothing, published_v1, other_pruned) = with_request_documents(async {
+            let looked_up_nothing = manager
+                .get_metadata_from_disk(key)
+                .await
+                .ok()
+                .flatten()
+                .is_none();
+            // Other requests' fills and this proxy's cycles, outside this request's record.
+            let filler = manager.clone();
+            let v1_fill = v1.clone();
+            let (published_v1, other_pruned) = tokio::spawn(async move {
+                for k in [key, other] {
+                    let witness = filler.capture_fill_witness(k).await;
+                    fill_v1(&filler, k, &v1_fill, witness).await;
+                }
+                for _ in 0..3 {
+                    consolidate(&filler).await;
+                }
+                (
+                    served(&filler, key).await == Some(v1_fill),
+                    !unpublished_record_holds(&filler, other).await,
+                )
+            })
+            .await
+            .unwrap();
+            let _ = manager
+                .act_on_origin_answer(
+                    key,
+                    &FillWitness::unestablished(),
+                    OriginAnswer::Version {
+                        etag: "\"v2\"",
+                        last_modified: Some("Thu, 22 Oct 2015 07:28:00 GMT"),
+                    },
+                )
+                .await;
+            (looked_up_nothing, published_v1, other_pruned)
+        })
+        .await;
+        let served_v1_after = served(&manager, key).await == Some(v1.clone());
+        assert_eq!(
+            (looked_up_nothing, published_v1, other_pruned),
+            (true, true, true),
+            "fixture: (the read's lookup found no document, this proxy's fold published v1 \
+             before S3's answer, the sweep pruned the key no request looked up)"
+        );
+        assert!(
+            !served_v1_after,
+            "this proxy served v1 after its read saw v2 from S3"
+        );
+    }
+
+    /// Twenty fills that journal their `Add` and are folded, and twenty whose
+    /// header-time step let them go on but which ended without storing: after one cycle, with
+    /// no request in flight, the record holds none of them. Red on a record that kept
+    /// every published entry and every fill that never appended until its 262,144-key cap.
+    /// Vacuity traps: the record's length is the quantity under test here (its memory), and the
+    /// fixture shows the forty entries were held before the cycle and that the folded fills
+    /// were published, so the cycle had published and ended fills to drop.
+    #[tokio::test]
+    async fn the_record_returns_to_zero_after_its_fills_are_published_or_ended() {
+        let _serial = serial_module_tests().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(setup(dir.path()).await);
+        let v1 = incompressible_body(48);
+        let mut published = Vec::new();
+        for i in 0..20 {
+            let key = format!("test-bucket/fx3-folded-{i}");
+            let witness = manager.capture_fill_witness(&key).await;
+            fill_v1(&manager, &key, &v1, witness).await;
+            published.push(key);
+        }
+        for i in 0..20 {
+            let key = format!("test-bucket/fx3-ended-{i}");
+            with_request_documents(async {
+                let _ = manager.get_metadata_from_disk(&key).await;
+                let witness = manager.capture_fill_witness(&key).await;
+                let step = manager
+                    .act_on_origin_answer(
+                        &key,
+                        &witness,
+                        OriginAnswer::Version {
+                            etag: "\"v1\"",
+                            last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+                        },
+                    )
+                    .await;
+                assert!(
+                    matches!(step, AnswerStep::Unchanged),
+                    "fixture: the ended fill's step lets it go on"
+                );
+                // The fill ends here: its client went away before anything was stored.
+                drop(witness);
+            })
+            .await;
+        }
+        let held_before = unpublished_record_len(&manager).await;
+        consolidate(&manager).await;
+        let mut all_published = true;
+        for key in &published {
+            all_published &= served(&manager, key).await == Some(v1.clone());
+        }
+        let held_after = unpublished_record_len(&manager).await;
+        assert_eq!(
+            (held_before, all_published),
+            (40, true),
+            "fixture: (entries held before the cycle, the folded fills published)"
+        );
+        assert_eq!(
+            held_after, 0,
+            "entries held after one cycle with every fill published or ended"
+        );
+    }
+
+    /// This proxy's fill of v1 has journalled its `Add`, not yet folded, when the
+    /// record reaches its cap. A new key's fill then declines at its step, and the v1 entry is
+    /// kept, so S3's answer naming v2 to a read that found nothing retires it and the fold does
+    /// not publish v1. The decline is counted once in
+    /// `cache.read_fills_declined_unpublished_record_full_total`. Red on a record that dropped
+    /// its oldest key at the cap, and on a decline that is not counted.
+    /// Vacuity traps: the assertion reads which bytes a later read is served, not the record's
+    /// length; the fixture shows the record was at its cap with v1 still unfolded when the
+    /// answer arrived, so the answer reaches the no-document branch with the cap reached.
+    #[tokio::test]
+    async fn a_full_record_declines_a_new_fill_and_keeps_every_held_key() {
+        let _serial = serial_module_tests().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(setup(dir.path()).await);
+        let key = "test-bucket/fx3-cap";
+        let v1 = incompressible_body(49);
+        let witness = manager.capture_fill_witness(key).await;
+        fill_v1(&manager, key, &v1, witness).await;
+        let consolidator = manager.get_journal_consolidator().await.unwrap();
+        let fills = consolidator.journal_manager().unpublished_fills();
+        for i in 0..crate::journal_manager::UNPUBLISHED_FILLS_MAX_KEYS {
+            fills.note(&format!("test-bucket/fx3-flood-{i}"), "\"flood\"");
+        }
+        let at_cap = fills.len() >= crate::journal_manager::UNPUBLISHED_FILLS_MAX_KEYS;
+        let new_key = "test-bucket/fx3-cap-new";
+        let declines_before = read_fills_declined_unpublished_record_full_total();
+        let new_key_declined = with_request_documents(async {
+            let _ = manager.get_metadata_from_disk(new_key).await;
+            let witness = manager.capture_fill_witness(new_key).await;
+            matches!(
+                manager
+                    .act_on_origin_answer(
+                        new_key,
+                        &witness,
+                        OriginAnswer::Version {
+                            etag: "\"n1\"",
+                            last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+                        },
+                    )
+                    .await,
+                AnswerStep::Decline
+            )
+        })
+        .await;
+        let declines_counted =
+            read_fills_declined_unpublished_record_full_total() - declines_before;
+        let v1_unfolded = !manager.get_new_metadata_file_path(key).exists();
+        with_request_documents(async {
+            let _ = manager.get_metadata_from_disk(key).await;
+            let _ = manager
+                .act_on_origin_answer(
+                    key,
+                    &FillWitness::unestablished(),
+                    OriginAnswer::Version {
+                        etag: "\"v2\"",
+                        last_modified: Some("Thu, 22 Oct 2015 07:28:00 GMT"),
+                    },
+                )
+                .await;
+        })
+        .await;
+        consolidate(&manager).await;
+        let served_v1 = served(&manager, key).await == Some(v1.clone());
+        assert_eq!(
+            (at_cap, v1_unfolded),
+            (true, true),
+            "fixture: (the record at its cap, v1's Add unfolded when S3's answer arrived)"
+        );
+        assert_eq!(
+            (new_key_declined, declines_counted, served_v1),
+            (true, 1, false),
+            "(a new key's fill declined at the cap, declines counted in \
+             cache.read_fills_declined_unpublished_record_full_total, this proxy served v1 \
+             after its read saw v2)"
+        );
+    }
+
+    /// This proxy's fill of v1 is dropped (its client went away) while its journal `Add`
+    /// waits in the grouped-append queue behind a batch still being written, and a sweep runs
+    /// then. The next batch writes the queued line, and a read that finds nothing then gets
+    /// S3's answer naming v2. The fill's entry is held until its line is written, so the answer
+    /// retires v1 and the fold does not publish it. Red on an append whose hold drops with its
+    /// call, not with its queued line. Vacuity traps: the assertion reads which bytes a later
+    /// read is served, not the record; the fixture shows the fill's call was dropped with its
+    /// line queued, the sweep ran while the first batch was still being written, and the line
+    /// was journalled before the read's lookup, which began after the sweep.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_fill_dropped_with_its_append_queued_keeps_its_entry_until_the_line_is_written() {
+        use crate::journal_manager::group_commit_seam;
+        let _serial = serial_module_tests().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(setup(dir.path()).await);
+        let key = "test-bucket/fx3-dropped-append";
+        let v1 = incompressible_body(53);
+        let other_body = incompressible_body(54);
+        let jm = Arc::clone(
+            manager
+                .get_journal_consolidator()
+                .await
+                .expect("fixture: the consolidator must be wired")
+                .journal_manager(),
+        );
+        let journals = dir.path().join("metadata").join("_journals");
+        let _seam = group_commit_seam::watch(&journals, Some(Duration::from_secs(3)), None);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        // Another fill's batch takes the append mutex and pauses at the journal lock.
+        let first = {
+            let (m, body) = (manager.clone(), other_body.clone());
+            tokio::spawn(async move {
+                let k = "test-bucket/fx3-dropped-append-first";
+                let witness = m.capture_fill_witness(k).await;
+                fill_v1(&m, k, &body, witness).await;
+            })
+        };
+        while group_commit_seam::counts(&journals).lock_acquisitions == 0
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let fill = {
+            let (m, body) = (manager.clone(), v1.clone());
+            tokio::spawn(async move {
+                let witness = m.capture_fill_witness(key).await;
+                fill_v1(&m, key, &body, witness).await;
+            })
+        };
+        while group_commit_seam::counts(&journals).in_flight < 2
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let queued = group_commit_seam::counts(&journals).in_flight == 2 && !first.is_finished();
+        fill.abort();
+        let dropped = fill.await.is_err_and(|e| e.is_cancelled());
+        jm.sweep_unpublished_fills().await;
+        let swept_during_first_batch = !first.is_finished();
+        first.await.unwrap();
+        // The next fill's batch writes the dropped fill's queued line with its own.
+        let next = "test-bucket/fx3-dropped-append-next";
+        let witness = manager.capture_fill_witness(next).await;
+        fill_v1(&manager, next, &other_body, witness).await;
+        let needle = format!("\"cache_key\":\"{key}\"");
+        let journalled = std::fs::read_dir(&journals).is_ok_and(|d| {
+            d.flatten()
+                .any(|e| std::fs::read_to_string(e.path()).is_ok_and(|t| t.contains(&needle)))
+        });
+        let looked_up_nothing = with_request_documents(async {
+            let found_nothing = manager
+                .get_metadata_from_disk(key)
+                .await
+                .ok()
+                .flatten()
+                .is_none();
+            let _ = manager
+                .act_on_origin_answer(
+                    key,
+                    &FillWitness::unestablished(),
+                    OriginAnswer::Version {
+                        etag: "\"v2\"",
+                        last_modified: Some("Thu, 22 Oct 2015 07:28:00 GMT"),
+                    },
+                )
+                .await;
+            found_nothing
+        })
+        .await;
+        consolidate(&manager).await;
+        let served_v1 = served(&manager, key).await == Some(v1.clone());
+        assert_eq!(
+            (queued, dropped, swept_during_first_batch, journalled, looked_up_nothing),
+            (true, true, true, true, true),
+            "fixture: (the fill's line queued behind the paused batch, its call dropped, the sweep \
+             ran during that batch, the line journalled afterwards, the read's lookup found nothing)"
+        );
+        assert!(
+            !served_v1,
+            "this proxy served v1 after its read saw v2 from S3"
+        );
+    }
+
+    /// Read A finds v1 published; v1's document is then evicted (no stamp); read B
+    /// on this proxy finds nothing, S3 names v2, and B's fill goes on; S3's answer to A then
+    /// names v1. The two answers disagree, so neither version stays cached. Red on a document
+    /// branch that recorded A's fill without checking the record under the same lock. Vacuity
+    /// traps: the assertion reads what a later read is served, not a step's return; the fixture
+    /// shows A's lookup found v1, B's found nothing and B's fill went on, so A's answer reaches
+    /// the document branch with B's fill recorded.
+    #[tokio::test]
+    async fn an_answer_to_a_cached_read_finds_another_reads_fill_of_another_version() {
+        let _serial = serial_module_tests().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(setup(dir.path()).await);
+        let key = "test-bucket/fx3-document-branch";
+        let v1 = incompressible_body(50);
+        let v2 = incompressible_body(51);
+        let witness = manager.capture_fill_witness(key).await;
+        fill_v1(&manager, key, &v1, witness).await;
+        consolidate(&manager).await;
+        let published_v1 = served(&manager, key).await == Some(v1.clone());
+        let (a_found_v1, b_found_nothing, b_goes_on, a_declined, a_witness, b_witness) =
+            with_request_documents(async {
+                let a_found_v1 = manager
+                    .get_metadata_from_disk(key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|m| m.object_metadata.etag == "\"v1\"");
+                let a_witness = manager.capture_fill_witness(key).await;
+                manager
+                    .invalidate_cache_hierarchy(key)
+                    .await
+                    .expect("fixture: the eviction-like removal succeeds");
+                let reader = manager.clone();
+                let (b_found_nothing, b_goes_on, b_witness) = tokio::spawn(async move {
+                    with_request_documents(async move {
+                        let found_nothing = reader
+                            .get_metadata_from_disk(key)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_none();
+                        let witness = reader.capture_fill_witness(key).await;
+                        let step = reader
+                            .act_on_origin_answer(
+                                key,
+                                &witness,
+                                OriginAnswer::Version {
+                                    etag: "\"v2\"",
+                                    last_modified: Some("Thu, 22 Oct 2015 07:28:00 GMT"),
+                                },
+                            )
+                            .await;
+                        (
+                            found_nothing,
+                            matches!(step, AnswerStep::Unchanged),
+                            witness,
+                        )
+                    })
+                    .await
+                })
+                .await
+                .unwrap();
+                let a_step = manager
+                    .act_on_origin_answer(
+                        key,
+                        &a_witness,
+                        OriginAnswer::Version {
+                            etag: "\"v1\"",
+                            last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+                        },
+                    )
+                    .await;
+                (
+                    a_found_v1,
+                    b_found_nothing,
+                    b_goes_on,
+                    matches!(a_step, AnswerStep::Decline),
+                    a_witness,
+                    b_witness,
+                )
+            })
+            .await;
+        fill_version(&manager, key, &v2, "\"v2\"", b_witness).await;
+        if !a_declined {
+            fill_v1(&manager, key, &v1, a_witness).await;
+        }
+        consolidate(&manager).await;
+        let served_after = served(&manager, key).await;
+        assert_eq!(
+            (published_v1, a_found_v1, b_found_nothing, b_goes_on),
+            (true, true, true, true),
+            "fixture: (v1 published, A's lookup found v1, B's found nothing, B's fill went on)"
+        );
+        assert_eq!(
+            served_after.as_deref().map(|b| b == v1.as_slice()),
+            None,
+            "a version stayed cached after two reads on this proxy saw S3 name different \
+             versions (Some(true) is v1)"
+        );
+    }
+
+    /// This proxy published v1; a GET or HEAD that has not looked the key up then
+    /// gets S3's answer naming v2. The step looks the key up itself and removes v1, so a later
+    /// read is not served it. Red on a step that treated a request with no recorded lookup as
+    /// having found nothing. Vacuity traps: the assertion reads which bytes a later read is
+    /// served; the fixture shows v1 was published and the request had no recorded lookup of
+    /// the key when the answer arrived.
+    #[tokio::test]
+    async fn an_answer_to_a_read_with_no_lookup_of_the_key_removes_the_published_older_version() {
+        let _serial = serial_module_tests().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(setup(dir.path()).await);
+        let key = "test-bucket/fx3-no-lookup";
+        let v1 = incompressible_body(52);
+        let witness = manager.capture_fill_witness(key).await;
+        fill_v1(&manager, key, &v1, witness).await;
+        consolidate(&manager).await;
+        let published_v1 = served(&manager, key).await == Some(v1.clone());
+        let no_lookup_recorded = with_request_documents(async {
+            let none = request_document(key).is_none();
+            let _ = manager
+                .act_on_origin_answer(
+                    key,
+                    &FillWitness::unestablished(),
+                    OriginAnswer::Version {
+                        etag: "\"v2\"",
+                        last_modified: Some("Thu, 22 Oct 2015 07:28:00 GMT"),
+                    },
+                )
+                .await;
+            none
+        })
+        .await;
+        let served_v1_after = served(&manager, key).await == Some(v1.clone());
+        assert_eq!(
+            (published_v1, no_lookup_recorded),
+            (true, true),
+            "fixture: (v1 published, no lookup of the key recorded when S3's answer arrived)"
+        );
+        assert!(
+            !served_v1_after,
+            "this proxy served v1 after its read saw v2 from S3"
+        );
+    }
+
     /// Origin-change stamps (a GET or HEAD that S3 showed a `404` or another version) take at
     /// most half the stamp-retry tasks and no place in the overflow queue, so a burst of them
     /// leaves acknowledged writes' retries the other half of the tasks and the whole queue.
     #[tokio::test]
     async fn origin_change_stamps_take_at_most_half_the_retry_tasks_and_no_queue_place() {
+        let _serial = serial_module_tests().await;
         let dir = tempfile::TempDir::new().unwrap();
         let manager = Arc::new(setup(dir.path()).await);
         let origin_keys = [
@@ -47899,9 +52209,19 @@ mod stamp_overflow_tests {
                     .collect()
             })
             .unwrap_or_default();
+        // A fill of the shed key's old version, begun after the shed, publishes nothing.
+        let shed_key = origin_keys[2];
+        let shed_witness = manager.capture_fill_witness(shed_key).await;
+        fill_v1(&manager, shed_key, &incompressible_body(45), shed_witness).await;
+        consolidate(&manager).await;
+        let shed_served = served(&manager, shed_key).await.is_some();
         for gate in &gates {
             gate.resume.notify_one();
         }
+        assert!(
+            !shed_served,
+            "a fill of the shed key's old version must decline while the key is pending"
+        );
         assert_eq!(
             (
                 origin.as_slice(),
@@ -47919,10 +52239,10 @@ mod stamp_overflow_tests {
                     WriteStampRetry::Started,
                     WriteStampRetry::Queued
                 ][..],
-                &[true, true, false][..]
+                &[true, true, true][..]
             ),
-            "with 4 retry tasks, origin-change stamps must start at most 2 and shed the rest, and \
-             writes must still start 2 and queue the next"
+            "with 4 retry tasks, origin-change stamps must start at most 2 and shed the rest, \
+             each shed key staying pending, and writes must still start 2 and queue the next"
         );
         assert_eq!(
             queued,
@@ -47930,8 +52250,501 @@ mod stamp_overflow_tests {
             "the overflow queue must hold only the write"
         );
     }
+    /// An origin-change stamp given up after failed attempts while a write waits stays
+    /// pending on this proxy, so a fill of the old version declines and the key's reads go to
+    /// S3 until a stamp lands. Red on the retry that dropped the key when it gave way.
+    #[tokio::test]
+    async fn an_origin_change_stamp_given_up_for_a_waiting_write_stays_pending() {
+        let _serial = serial_module_tests().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(setup(dir.path()).await);
+        let origin_key = "test-bucket/fx-given-up-origin";
+        let write_a = "test-bucket/fx-given-up-write-a";
+        let write_b = "test-bucket/fx-given-up-write-b";
+        // Every stamp attempt on the origin key fails at its slot lock.
+        crate::metadata_lock_manager::forced_retry_exhaustion::arm(origin_key, 1_000_000);
+        // Write a's task is held before its first attempt, so it stays busy.
+        let gate_a = write_stamp_retry_gate::arm(write_a);
+        WRITE_STAMP_RETRY_MAX_TASKS_OVERRIDE.with(|c| c.set(Some(2)));
+        let origin = manager.spawn_origin_change_stamp_retry(origin_key);
+        let a = manager.spawn_write_stamp_retry(write_a);
+        let b = manager.spawn_write_stamp_retry(write_b);
+        WRITE_STAMP_RETRY_MAX_TASKS_OVERRIDE.with(|c| c.set(None));
+        let deferred_before = origin_change_stamp_deferred_total();
+        // The origin key's task fails four attempts, gives way to write b, and b's stamp lands.
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while manager.write_stamp_pending(write_b) {
+            assert!(
+                std::time::Instant::now() < until,
+                "fixture: write b's stamp lands after the origin key's task gives way to it"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pending = manager.write_stamp_pending(origin_key);
+        let fill_declines = manager.pending_stamp_probe(origin_key).declines();
+        let deferred = origin_change_stamp_deferred_total() > deferred_before;
+        // A fill of the old version, its witness taken while the stamp still fails, publishes
+        // nothing whether the retry's stamp lands before its publish or after.
+        let witness = manager.capture_fill_witness(origin_key).await;
+        gate_a.resume.notify_one();
+        crate::metadata_lock_manager::forced_retry_exhaustion::arm(origin_key, 0);
+        fill_v1(&manager, origin_key, &incompressible_body(46), witness).await;
+        consolidate(&manager).await;
+        assert!(
+            served(&manager, origin_key).await.is_none(),
+            "a fill of the given-up key's old version must not publish"
+        );
+        assert_eq!(
+            (origin, a, b, pending, fill_declines, deferred),
+            (
+                WriteStampRetry::Started,
+                WriteStampRetry::Started,
+                WriteStampRetry::Queued,
+                true,
+                true,
+                true
+            ),
+            "(origin stamp, write a, write b, origin key pending after giving way, a fill of it \
+             declines, the give-up counted)"
+        );
+    }
+    /// An origin-change stamp shed to the untracked set and later taken by a retry task stays
+    /// an origin-change stamp: when its attempts fail while a write waits it gives way and is
+    /// counted as deferred, not re-queued as a write's key. Red on an untracked set that
+    /// dropped the origin flag.
+    #[tokio::test]
+    async fn an_untracked_origin_change_stamp_taken_by_a_task_still_gives_way_to_a_write() {
+        let _serial = serial_module_tests().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(setup(dir.path()).await);
+        let origin_key = "test-bucket/fx-untracked-origin";
+        let write_a = "test-bucket/fx-untracked-write-a";
+        let write_held = "test-bucket/fx-untracked-write-held";
+        let write_b = "test-bucket/fx-untracked-write-b";
+        let gate_a = write_stamp_retry_gate::arm(write_a);
+        let gate_held = write_stamp_retry_gate::arm(write_held);
+        let gate_origin = write_stamp_retry_gate::arm(origin_key);
+        WRITE_STAMP_RETRY_MAX_TASKS_OVERRIDE.with(|c| c.set(Some(2)));
+        let a = manager.spawn_write_stamp_retry(write_a);
+        // One of two tasks busy: the origin key is shed to the untracked set.
+        let origin = manager.spawn_origin_change_stamp_retry(origin_key);
+        let held = manager.spawn_write_stamp_retry(write_held);
+        WRITE_STAMP_RETRY_MAX_TASKS_OVERRIDE.with(|c| c.set(None));
+        // Every stamp attempt on the origin key fails at its slot lock.
+        crate::metadata_lock_manager::forced_retry_exhaustion::arm(origin_key, 1_000_000);
+        // Write a's stamp lands; with nothing queued its task takes the untracked origin key.
+        gate_a.resume.notify_one();
+        let taken = tokio::time::timeout(Duration::from_secs(30), gate_origin.reached.notified())
+            .await
+            .is_ok();
+        // A write waits while the origin key's attempts fail.
+        WRITE_STAMP_RETRY_MAX_TASKS_OVERRIDE.with(|c| c.set(Some(2)));
+        let b = manager.spawn_write_stamp_retry(write_b);
+        WRITE_STAMP_RETRY_MAX_TASKS_OVERRIDE.with(|c| c.set(None));
+        let deferred_before = origin_change_stamp_deferred_total();
+        let abandoned_before = write_stamp_retry_abandoned_total();
+        gate_origin.resume.notify_one();
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while manager.write_stamp_pending(write_b) {
+            assert!(
+                std::time::Instant::now() < until,
+                "fixture: write b's stamp lands after the origin key's task moves to it"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let gave_way_counted = origin_change_stamp_deferred_total() > deferred_before;
+        let abandoned = write_stamp_retry_abandoned_total() - abandoned_before;
+        let pending = manager.write_stamp_pending(origin_key);
+        gate_held.resume.notify_one();
+        gate_origin.resume.notify_one();
+        crate::metadata_lock_manager::forced_retry_exhaustion::arm(origin_key, 0);
+        assert_eq!(
+            (a, origin, held, taken, b),
+            (
+                WriteStampRetry::Started,
+                WriteStampRetry::Shed,
+                WriteStampRetry::Started,
+                true,
+                WriteStampRetry::Queued
+            ),
+            "fixture: (write a, origin stamp shed, held write, task took the untracked origin \
+             key, write b queued)"
+        );
+        assert_eq!(
+            (gave_way_counted, abandoned, pending),
+            (true, 0, true),
+            "(the origin key's give-way counted as deferred, writes counted abandoned, origin key \
+             still pending)"
+        );
+    }
+    /// A key whose only copy is this proxy's fill-visibility record (its fill's journal `Add`
+    /// not yet folded, no `.meta`): an origin answer naming another version removes that copy
+    /// when its headers arrive, so a later lookup does not find the older version and the fold
+    /// does not publish it. Red on a header step that kept the copy when it found no `.meta`.
+    #[tokio::test]
+    async fn an_answer_naming_another_version_removes_a_copy_only_the_tracker_holds() {
+        let _serial = serial_module_tests().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(setup(dir.path()).await);
+        let key = "test-bucket/fx-tracker-only";
+        let witness = manager.capture_fill_witness(key).await;
+        let token = witness
+            .token()
+            .expect("fixture: the fill's witness is established")
+            .to_string();
+        let v1 = incompressible_body(41);
+        fill_v1(&manager, key, &v1, witness).await;
+        // What a streamed fill records inside its publish hold: this proxy's fill-visibility
+        // entry for v1, under the marker its journal `Add` carries.
+        let ranges = dir.path().join("ranges");
+        std::fs::create_dir_all(&ranges).unwrap();
+        let bin = ranges.join("fx-tracker-only.bin");
+        std::fs::write(&bin, &v1).unwrap();
+        let now = SystemTime::now();
+        manager.fill_visibility_tracker.record(
+            crate::cache_types::NewCacheMetadata {
+                cache_key: key.to_string(),
+                object_metadata: object_metadata(BODY_LEN as u64, "\"v1\""),
+                created_at: now,
+                expires_at: now + LONG_TTL,
+                ..Default::default()
+            },
+            vec![crate::fill_visibility_tracker::RangeFileStamp::of(&bin).unwrap()],
+            crate::fill_visibility_tracker::MarkerStamp::witnessed(
+                &manager.get_new_metadata_file_path(key),
+                &token,
+            ),
+        );
+        let etag_of =
+            |doc: Option<crate::cache_types::NewCacheMetadata>| doc.map(|m| m.object_metadata.etag);
+        let fixture = (
+            manager.get_new_metadata_file_path(key).exists(),
+            etag_of(manager.get_metadata_from_disk(key).await.ok().flatten()),
+        );
+        let declined = with_request_documents(async {
+            let _ = manager.get_metadata_from_disk(key).await;
+            let witness = manager.capture_fill_witness(key).await;
+            let step = manager
+                .act_on_origin_answer(
+                    key,
+                    &witness,
+                    OriginAnswer::Version {
+                        etag: "\"v2\"",
+                        last_modified: Some("Thu, 22 Oct 2015 07:28:00 GMT"),
+                    },
+                )
+                .await;
+            matches!(step, AnswerStep::Decline)
+        })
+        .await;
+        let found_after = etag_of(manager.get_metadata_from_disk(key).await.ok().flatten());
+        consolidate(&manager).await;
+        let served_after = served(&manager, key).await.is_some();
+        assert_eq!(
+            fixture,
+            (false, Some("\"v1\"".to_string())),
+            "fixture: v1 is held only by the fill-visibility record"
+        );
+        assert_eq!(
+            (declined, found_after, served_after),
+            (true, None, false),
+            "(the answer's fill declines, the version a later lookup finds, v1 served after the \
+             fold)"
+        );
+    }
+    /// The fold window. A read's lookup finds nothing; a fold on
+    /// this proxy then publishes this proxy's earlier fill of v1; S3's answer to the read names
+    /// v2 and the read stores nothing. The answer removes v1, so a later read is not served it.
+    /// Red on a registry that dropped the fill's record when this proxy's fold published it.
+    /// Vacuity traps: the assertion reads which bytes a later read is served, not the step's
+    /// return; the fixture shows the lookup found no document and v1 was published before the
+    /// answer arrived, so the answer reaches the no-document branch after the fold.
+    #[tokio::test]
+    async fn an_answer_after_this_proxys_fold_published_the_older_fill_removes_it() {
+        let _serial = serial_module_tests().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(setup(dir.path()).await);
+        let key = "test-bucket/fx2-local-fold";
+        let v1 = incompressible_body(45);
+        let (looked_up_nothing, published_v1) = with_request_documents(async {
+            let looked_up_nothing = manager
+                .get_metadata_from_disk(key)
+                .await
+                .ok()
+                .flatten()
+                .is_none();
+            // Another request's fill and this proxy's fold, outside this request's record.
+            let filler = manager.clone();
+            let v1_fill = v1.clone();
+            let published_v1 = tokio::spawn(async move {
+                let witness = filler.capture_fill_witness(key).await;
+                fill_v1(&filler, key, &v1_fill, witness).await;
+                consolidate(&filler).await;
+                served(&filler, key).await == Some(v1_fill)
+            })
+            .await
+            .unwrap();
+            let _ = manager
+                .act_on_origin_answer(
+                    key,
+                    &FillWitness::unestablished(),
+                    OriginAnswer::Version {
+                        etag: "\"v2\"",
+                        last_modified: Some("Thu, 22 Oct 2015 07:28:00 GMT"),
+                    },
+                )
+                .await;
+            (looked_up_nothing, published_v1)
+        })
+        .await;
+        let served_v1_after = served(&manager, key).await == Some(v1.clone());
+        assert_eq!(
+            (looked_up_nothing, published_v1),
+            (true, true),
+            "fixture: (the read's lookup found no document, this proxy's fold published v1 \
+             before S3's answer)"
+        );
+        assert!(
+            !served_v1_after,
+            "this proxy served v1 after its read saw v2 from S3"
+        );
+    }
+    /// The capture window. This proxy's fill of v1 has run its
+    /// header-time step but not yet journalled its `Add`; another read on this proxy, whose
+    /// lookup found nothing, then gets S3's answer naming v2 and stores nothing; the v1 fill
+    /// then finishes and a fold runs. The v2 answer retires the v1 fill, so a later read is not
+    /// served v1. Red on a registry that records a fill only at its journal append. Vacuity
+    /// traps: the assertion reads which bytes a later read is served, not a step's return; the
+    /// fixture shows both lookups found no document and the v1 fill's step left it going on, so
+    /// the v2 answer arrives between the fill's capture and its append.
+    #[tokio::test]
+    async fn a_newer_answer_between_an_older_fills_capture_and_its_append_retires_it() {
+        let _serial = serial_module_tests().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(setup(dir.path()).await);
+        let key = "test-bucket/fx2-capture-window";
+        let v1 = incompressible_body(46);
+        let (fill_found_nothing, fill_goes_on, witness) = with_request_documents(async {
+            let found_nothing = manager
+                .get_metadata_from_disk(key)
+                .await
+                .ok()
+                .flatten()
+                .is_none();
+            let witness = manager.capture_fill_witness(key).await;
+            let step = manager
+                .act_on_origin_answer(
+                    key,
+                    &witness,
+                    OriginAnswer::Version {
+                        etag: "\"v1\"",
+                        last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+                    },
+                )
+                .await;
+            (
+                found_nothing,
+                matches!(step, AnswerStep::Unchanged),
+                witness,
+            )
+        })
+        .await;
+        let read_found_nothing = with_request_documents(async {
+            let found_nothing = manager
+                .get_metadata_from_disk(key)
+                .await
+                .ok()
+                .flatten()
+                .is_none();
+            let _ = manager
+                .act_on_origin_answer(
+                    key,
+                    &FillWitness::unestablished(),
+                    OriginAnswer::Version {
+                        etag: "\"v2\"",
+                        last_modified: Some("Thu, 22 Oct 2015 07:28:00 GMT"),
+                    },
+                )
+                .await;
+            found_nothing
+        })
+        .await;
+        // The v1 fill's store, as `fill_v1` runs it, tolerating a store its witness refuses.
+        let mut disk_cache = manager.create_configured_disk_cache_manager();
+        if let Ok(Some(fill)) = disk_cache
+            .prepare_range_store(
+                key,
+                0,
+                BODY_LEN as u64 - 1,
+                &v1,
+                object_metadata(BODY_LEN as u64, "\"v1\""),
+                LONG_TTL,
+                true,
+                witness,
+            )
+            .await
+        {
+            let _ = fill.finish().await;
+        }
+        consolidate(&manager).await;
+        let served_v1_after = served(&manager, key).await == Some(v1.clone());
+        assert_eq!(
+            (fill_found_nothing, fill_goes_on, read_found_nothing),
+            (true, true, true),
+            "fixture: (the v1 fill's lookup found no document, its header-time step left it \
+             going on, the v2 read's lookup found no document)"
+        );
+        assert!(
+            !served_v1_after,
+            "this proxy served v1 after its read saw v2 from S3"
+        );
+    }
+    /// A fill whose `Last-Modified` is later than a published `.meta`'s other version, reaching
+    /// the publish gate with no header-time step before it: the gate removes the cached version
+    /// and publishes the fill under the marker its removal stamped, and the fold keeps the
+    /// fill's journal `Add`, so a later read is served the newer version's bytes. Red on a
+    /// gate that keeps neither.
+    #[tokio::test]
+    async fn a_later_version_reaching_the_gate_over_a_published_version_is_served() {
+        let _serial = serial_module_tests().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(setup(dir.path()).await);
+        let key = "test-bucket/fx-gate-adopts";
+        let v1 = incompressible_body(43);
+        let v2 = incompressible_body(44);
+        let witness = manager.capture_fill_witness(key).await;
+        fill_v1(&manager, key, &v1, witness).await;
+        consolidate(&manager).await;
+        let fixture = served(&manager, key).await == Some(v1.clone());
+        let witness = manager.capture_fill_witness(key).await;
+        let mut disk_cache = manager.create_configured_disk_cache_manager();
+        let prepared = disk_cache
+            .prepare_range_store(
+                key,
+                0,
+                BODY_LEN as u64 - 1,
+                &v2,
+                crate::cache_types::ObjectMetadata {
+                    last_modified: "Thu, 22 Oct 2015 07:28:00 GMT".to_string(),
+                    ..object_metadata(BODY_LEN as u64, "\"v2\"")
+                },
+                LONG_TTL,
+                true,
+                witness,
+            )
+            .await
+            .expect("fixture: the fill's .tmp write must succeed");
+        if let Some(fill) = prepared {
+            let _ = fill.finish().await;
+        }
+        consolidate(&manager).await;
+        let etag_after = std::fs::read_to_string(manager.get_new_metadata_file_path(key))
+            .ok()
+            .and_then(|t| serde_json::from_str::<crate::cache_types::NewCacheMetadata>(&t).ok())
+            .map(|m| m.object_metadata.etag);
+        let served_v2 = served(&manager, key).await == Some(v2.clone());
+        assert!(fixture, "fixture: v1 is published and served");
+        assert_eq!(
+            (etag_after, served_v2),
+            (Some("\"v2\"".to_string()), true),
+            "(the published version after the later fill and the fold, its bytes are v2's)"
+        );
+    }
+    /// Room for four keys of this length in the untracked set, so two origin-change keys.
+    fn untracked_room_for_four(manager: &CacheManager, key: &str) -> usize {
+        4 * write_stamp_overflow_cost(&CacheManager::stamp_retry_slot(
+            &manager.stamp_retry_scope(),
+            key,
+        ))
+    }
+    /// Origin-change stamps shed past their share of the untracked set never make the whole
+    /// scope pending, so a fill of another key is still published and served from cache. Red on
+    /// a set with no origin share, where the sixth such key set the scope-wide overflow.
+    #[tokio::test]
+    async fn origin_change_stamps_past_their_share_leave_other_keys_cached() {
+        let _serial = serial_module_tests().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(setup(dir.path()).await);
+        let keys: Vec<String> = (0..8)
+            .map(|i| format!("test-bucket/fx-share-burst-{i:02}"))
+            .collect();
+        let room = untracked_room_for_four(&manager, &keys[0]);
+        WRITE_STAMP_UNTRACKED_MAX_BYTES_OVERRIDE.with(|c| c.set(Some(room)));
+        WRITE_STAMP_RETRY_MAX_TASKS_OVERRIDE.with(|c| c.set(Some(0)));
+        let outcomes: Vec<_> = keys
+            .iter()
+            .map(|k| manager.spawn_origin_change_stamp_retry(k))
+            .collect();
+        WRITE_STAMP_RETRY_MAX_TASKS_OVERRIDE.with(|c| c.set(None));
+        WRITE_STAMP_UNTRACKED_MAX_BYTES_OVERRIDE.with(|c| c.set(None));
+        let overflow = lock_write_stamp_retries()
+            .dirs
+            .get(&manager.stamp_retry_scope())
+            .is_some_and(|d| d.untracked_overflow);
+        let other = "test-bucket/fx-share-other";
+        let other_pending = manager.write_stamp_pending(other);
+        let v = incompressible_body(47);
+        let witness = manager.capture_fill_witness(other).await;
+        fill_v1(&manager, other, &v, witness).await;
+        consolidate(&manager).await;
+        let other_served = served(&manager, other).await == Some(v);
+        assert_eq!(
+            (overflow, other_pending, other_served),
+            (false, false, true),
+            "(scope-wide untracked overflow set, another key pending, another key's fill served \
+             from cache)"
+        );
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|o| **o == WriteStampRetry::Shed)
+                .count(),
+            2,
+            "two origin keys fit their share of a set with room for four: {outcomes:?}"
+        );
+    }
+    /// An origin-change stamp past its share of the untracked set is dropped: counted with the
+    /// deferred ones, and its key is not pending. Red on a set with no origin share.
+    #[tokio::test]
+    async fn an_origin_change_stamp_past_its_share_is_counted_and_not_pending() {
+        let _serial = serial_module_tests().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(setup(dir.path()).await);
+        let keys = [
+            "test-bucket/fx-share-one-00",
+            "test-bucket/fx-share-one-01",
+            "test-bucket/fx-share-one-02",
+        ];
+        let room = untracked_room_for_four(&manager, keys[0]);
+        WRITE_STAMP_UNTRACKED_MAX_BYTES_OVERRIDE.with(|c| c.set(Some(room)));
+        WRITE_STAMP_RETRY_MAX_TASKS_OVERRIDE.with(|c| c.set(Some(0)));
+        let first: Vec<_> = keys[..2]
+            .iter()
+            .map(|k| manager.spawn_origin_change_stamp_retry(k))
+            .collect();
+        let deferred_before = origin_change_stamp_deferred_total();
+        let third = manager.spawn_origin_change_stamp_retry(keys[2]);
+        let counted = origin_change_stamp_deferred_total() - deferred_before;
+        WRITE_STAMP_RETRY_MAX_TASKS_OVERRIDE.with(|c| c.set(None));
+        WRITE_STAMP_UNTRACKED_MAX_BYTES_OVERRIDE.with(|c| c.set(None));
+        let pending: Vec<bool> = keys
+            .iter()
+            .map(|k| manager.write_stamp_pending(k))
+            .collect();
+        assert_eq!(
+            first,
+            vec![WriteStampRetry::Shed, WriteStampRetry::Shed],
+            "fixture: the first two origin keys fill their share"
+        );
+        assert_eq!(
+            (third, counted, pending),
+            (WriteStampRetry::Dropped, 1, vec![true, true, false]),
+            "(the third origin key's outcome, counted, which keys stay pending)"
+        );
+    }
     #[tokio::test]
     async fn a_write_past_the_retry_task_cap_is_queued_and_its_stamp_lands() {
+        let _serial = serial_module_tests().await;
         let dir = tempfile::TempDir::new().unwrap();
         let manager = Arc::new(setup(dir.path()).await);
         let busy = "test-bucket/case23-busy";
@@ -48005,6 +52818,612 @@ mod stamp_overflow_tests {
         assert!(
             pending && key_stamped,
             "the queued key's stamp must land (pending: {pending}, landed: {key_stamped})"
+        );
+    }
+    /// What [`unread_document_case`] observed.
+    #[derive(Debug, PartialEq, Eq)]
+    struct UnreadDocumentSeen {
+        /// The bytes a GET is served from the disk tier once the document reads whole again and
+        /// no retry is pending: `Some(v1)` when version one's `.meta` and range files are kept.
+        served_v1: Option<bool>,
+        /// Whether the key was still pending on this proxy at the end of the bounded wait.
+        still_pending: bool,
+        /// Whether the key's write-order marker moved: a stamp landed, so every proxy's
+        /// fill-visibility copy stops serving and the fold retires the key's pending `Add`s.
+        marker_moved: bool,
+    }
+    /// Version one of a key is filled and published by a fold, and its RAM copy dropped. Its
+    /// `.meta` then reads as a torn document (the transient read error), and S3's answer to a
+    /// read that recorded no lookup names `etag`. The error then clears: the document is put
+    /// back whole unless the step removed it, or, when `clears` is false, stays empty. The retry
+    /// is held at its gate until then, so its first read is of what the volume then holds.
+    /// Returns (the fixture: v1 published and the step's own read failing), and what the volume
+    /// holds once no retry is pending.
+    async fn unread_document_case(
+        etag: &'static str,
+        tag: &str,
+        clears: bool,
+    ) -> ((bool, bool), UnreadDocumentSeen) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(setup(dir.path()).await);
+        let key = format!("test-bucket/ap-unread-{tag}");
+        let v1 = incompressible_body(61);
+        let witness = manager.capture_fill_witness(&key).await;
+        fill_v1(&manager, &key, &v1, witness).await;
+        consolidate(&manager).await;
+        let published = served(&manager, &key).await == Some(v1.clone());
+        manager.invalidate_metadata_cache(&key).await;
+        let meta_path = manager.get_new_metadata_file_path(&key);
+        let original = std::fs::read(&meta_path).expect("fixture: the published .meta");
+        let marker_before = read_write_marker(&meta_path).map(|m| m.token);
+        // An empty read: the transient error the classifier retries (`TransientMiss`); a
+        // stable parse failure would be `Corrupt`, which names no version.
+        const TORN: &[u8] = b"";
+        std::fs::write(&meta_path, TORN).expect("fixture: tear the .meta");
+        let read_fails = manager.metadata_cached_unjudged(&key).await.is_err();
+        let gate = write_stamp_retry_gate::arm(&key);
+        with_request_documents(async {
+            let _ = manager
+                .act_on_origin_answer(
+                    &key,
+                    &FillWitness::unestablished(),
+                    OriginAnswer::Version {
+                        etag,
+                        last_modified: Some("Thu, 22 Oct 2015 07:28:00 GMT"),
+                    },
+                )
+                .await;
+        })
+        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(10), gate.reached.notified()).await;
+        if clears && std::fs::read(&meta_path).ok().as_deref() == Some(TORN) {
+            std::fs::write(&meta_path, &original).expect("the error clears");
+        }
+        gate.resume.notify_one();
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(if clears { 60 } else { 20 });
+        while manager.write_stamp_pending(&key) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let seen = UnreadDocumentSeen {
+            served_v1: served(&manager, &key).await.map(|b| b == v1),
+            still_pending: manager.write_stamp_pending(&key),
+            marker_moved: read_write_marker(&meta_path).map(|m| m.token) != marker_before,
+        };
+        ((published, read_fails), seen)
+    }
+    /// A transient read error of the key's `.meta` at the answer step, with S3's answer naming
+    /// the cached version: once the error clears the cached copy is still there and served, and
+    /// nothing was stamped. Red on the base, where the step removed the key on any read error. Vacuity traps: the assertion reads the bytes a GET is served from what the volume
+    /// holds, not the step's return or a counter; the fixture shows v1 was published and that
+    /// the step's own read of the document failed (a read that succeeds never reaches the
+    /// branch), and the answer names the cached ETag, which a removal on another ETag would not
+    /// test.
+    #[tokio::test]
+    async fn a_metadata_read_error_with_s3_naming_the_cached_version_keeps_the_cached_copy() {
+        let _serial = serial_module_tests().await;
+        let kept_before = origin_answer_unread_document_totals().kept;
+        let (fixture, seen) = unread_document_case("\"v1\"", "same", true).await;
+        assert_eq!(
+            fixture,
+            (true, true),
+            "fixture: (v1 published by a fold, the step's own read of the .meta failed)"
+        );
+        assert_eq!(
+            seen,
+            UnreadDocumentSeen {
+                served_v1: Some(true),
+                still_pending: false,
+                marker_moved: false,
+            },
+            "after a read error at the step with S3 naming the cached version, and the error \
+             cleared: served_v1 None means the cached copy was deleted"
+        );
+        assert!(
+            origin_answer_unread_document_totals().kept > kept_before,
+            "the retry's outcome is counted under kept"
+        );
+    }
+    /// A HEAD store (`store_head_cache_entry_unified_witnessed`) whose locked read of the key's
+    /// `.meta` fails, a torn document, stores nothing over it, so once the error clears version
+    /// one is still served. Red on the base, where the store took the failed read for absence
+    /// and replaced the document with a HEAD-only one listing no ranges. Vacuity traps: the
+    /// assertion reads the bytes a GET is served from the volume, not the store's result; the
+    /// fixture shows v1 was published and that the document was still torn when the store
+    /// returned (a store that read it whole never reaches the arm).
+    #[tokio::test]
+    async fn a_head_store_over_an_unreadable_document_replaces_nothing() {
+        let _serial = serial_module_tests().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(setup(dir.path()).await);
+        let key = "test-bucket/ap-unread-head-store";
+        let v1 = incompressible_body(62);
+        let witness = manager.capture_fill_witness(key).await;
+        fill_v1(&manager, key, &v1, witness).await;
+        consolidate(&manager).await;
+        let published = served(&manager, key).await == Some(v1.clone());
+        manager.invalidate_metadata_cache(key).await;
+        let meta_path = manager.get_new_metadata_file_path(key);
+        let original = std::fs::read(&meta_path).expect("fixture: the published .meta");
+        const TORN: &[u8] = b"{\"cache_key\": ";
+        std::fs::write(&meta_path, TORN).expect("fixture: tear the .meta");
+        let witness = manager.capture_fill_witness(key).await;
+        let _ = manager
+            .store_head_cache_entry_unified_witnessed(
+                key,
+                HashMap::new(),
+                CacheMetadata {
+                    etag: "\"v1\"".to_string(),
+                    last_modified: "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
+                    content_length: BODY_LEN as u64,
+                    part_number: None,
+                    cache_control: None,
+                    access_count: 0,
+                    last_accessed: SystemTime::now(),
+                },
+                witness,
+            )
+            .await;
+        let torn_at_return = std::fs::read(&meta_path).ok().as_deref() == Some(TORN);
+        if torn_at_return {
+            std::fs::write(&meta_path, &original).expect("the error clears");
+        }
+        assert!(
+            published,
+            "fixture: v1 published by a fold before the store"
+        );
+        assert_eq!(
+            (torn_at_return, served(&manager, key).await.map(|b| b == v1)),
+            (true, Some(true)),
+            "(the torn .meta left in place by the HEAD store, the bytes a GET is served once \
+             the error clears are v1)"
+        );
+    }
+    /// A read whose own lookup loaded version one, then S3's answer naming v2, with the `.meta`
+    /// torn between the two, so the step's locked re-read (`act_on_published_document`) fails.
+    /// Once the error clears the volume holds no document of v1 and the marker is stamped. Red on
+    /// the base, where the locked read's failure was taken for absence and nothing was removed,
+    /// so v1 stayed served after S3 named v2. Vacuity traps: the assertion reads the bytes a GET
+    /// is served from the volume; the fixture shows the lookup loaded v1 (a lookup that found
+    /// nothing takes the no-document branch), the witness is established (one that is not
+    /// removes before the locked read) and the document was torn at the step.
+    #[tokio::test]
+    async fn a_locked_read_error_after_the_lookup_with_s3_naming_another_version_removes_it() {
+        let _serial = serial_module_tests().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(setup(dir.path()).await);
+        let key = "test-bucket/ap-unread-locked";
+        let v1 = incompressible_body(63);
+        let witness = manager.capture_fill_witness(key).await;
+        fill_v1(&manager, key, &v1, witness).await;
+        consolidate(&manager).await;
+        let published = served(&manager, key).await == Some(v1.clone());
+        manager.invalidate_metadata_cache(key).await;
+        let meta_path = manager.get_new_metadata_file_path(key);
+        let original = std::fs::read(&meta_path).expect("fixture: the published .meta");
+        let marker_before = read_write_marker(&meta_path).map(|m| m.token);
+        const TORN: &[u8] = b"{\"cache_key\": ";
+        let (loaded_v1, torn_at_step) = with_request_documents(async {
+            let loaded_v1 = manager
+                .get_metadata_from_disk(key)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.object_metadata.etag == "\"v1\"");
+            // An established witness, so the step reaches its locked read.
+            let witness = manager.capture_fill_witness(key).await;
+            std::fs::write(&meta_path, TORN).expect("fixture: tear the .meta");
+            let torn_at_step = std::fs::read(&meta_path).ok().as_deref() == Some(TORN);
+            let _ = manager
+                .act_on_origin_answer(
+                    key,
+                    &witness,
+                    OriginAnswer::Version {
+                        etag: "\"v2\"",
+                        last_modified: Some("Thu, 22 Oct 2015 07:28:00 GMT"),
+                    },
+                )
+                .await;
+            (loaded_v1, torn_at_step)
+        })
+        .await;
+        if std::fs::read(&meta_path).ok().as_deref() == Some(TORN) {
+            std::fs::write(&meta_path, &original).expect("the error clears");
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while manager.write_stamp_pending(key) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            (published, loaded_v1, torn_at_step),
+            (true, true, true),
+            "fixture: (v1 published by a fold, the read's lookup loaded v1, the .meta torn at \
+             the step)"
+        );
+        assert_eq!(
+            UnreadDocumentSeen {
+                served_v1: served(&manager, key).await.map(|b| b == v1),
+                still_pending: manager.write_stamp_pending(key),
+                marker_moved: read_write_marker(&meta_path).map(|m| m.token) != marker_before,
+            },
+            UnreadDocumentSeen {
+                served_v1: None,
+                still_pending: false,
+                marker_moved: true,
+            },
+            "after a locked read error at the step with S3 naming v2, and the error cleared: \
+             served_v1 Some(true) means v1 stayed served"
+        );
+    }
+    /// The same read error with S3's answer naming another version, v2: once the error clears
+    /// the volume holds no document of v1 and the marker is stamped, so no proxy serves v1 from
+    /// the volume (another proxy's RAM copy is R5's allowance (1)), and this proxy holds the key
+    /// pending until then. Held on the base too, which removed the key at once. Vacuity
+    /// traps as above; the answer names an ETag other than the cached one.
+    #[tokio::test]
+    async fn a_metadata_read_error_with_s3_naming_another_version_leaves_no_proxy_serving_it() {
+        let _serial = serial_module_tests().await;
+        let (fixture, seen) = unread_document_case("\"v2\"", "other", true).await;
+        assert_eq!(
+            fixture,
+            (true, true),
+            "fixture: (v1 published by a fold, the step's own read of the .meta failed)"
+        );
+        assert_eq!(
+            seen,
+            UnreadDocumentSeen {
+                served_v1: None,
+                still_pending: false,
+                marker_moved: true,
+            },
+            "after a read error at the step with S3 naming v2, and the error cleared: the \
+             volume must hold no document of v1 and the marker must be stamped"
+        );
+    }
+
+    /// A `.meta` that stays torn (a stable parse failure, which the classifier calls corrupt) at
+    /// the answer step of a fill that has not looked the key up, S3 naming the version it was
+    /// written for. The document names no version, so the answer is judged as for none: the key
+    /// is not left pending, the fill goes on, and after it and a fold the torn document is no
+    /// longer on the volume (the heal `docs/ERROR_HANDLING.md` describes; the bytes a healing GET
+    /// is then served are `get_heal_counter_test`'s and `append_md5_trailer_test`'s). Red with the
+    /// step taking a corrupt document for an unreadable one, where the fill declined and the
+    /// torn document stayed, and before 3.1.1's fix, where the key stayed pending for ever.
+    /// Vacuity traps: the assertion reads what the volume holds, not a counter; the fixture
+    /// shows v1 was published and the step's own read failed.
+    #[tokio::test]
+    async fn a_metadata_document_that_stays_corrupt_is_judged_as_none_so_a_fill_heals_it() {
+        let _serial = serial_module_tests().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(setup(dir.path()).await);
+        let key = "test-bucket/ap-unread-corrupt";
+        let v1 = incompressible_body(67);
+        let witness = manager.capture_fill_witness(key).await;
+        fill_v1(&manager, key, &v1, witness).await;
+        consolidate(&manager).await;
+        let published = served(&manager, key).await == Some(v1.clone());
+        manager.invalidate_metadata_cache(key).await;
+        let meta_path = manager.get_new_metadata_file_path(key);
+        std::fs::write(&meta_path, b"{\"cache_key\": ").expect("fixture: a stable torn .meta");
+        let read_fails = manager.metadata_cached_unjudged(key).await.is_err();
+        let witness = manager.capture_fill_witness(key).await;
+        let step = with_request_documents(async {
+            manager
+                .act_on_origin_answer(
+                    key,
+                    &witness,
+                    OriginAnswer::Version {
+                        etag: "\"v1\"",
+                        last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+                    },
+                )
+                .await
+        })
+        .await;
+        let declined = matches!(step, AnswerStep::Decline);
+        fill_v1(&manager, key, &v1, witness).await;
+        consolidate(&manager).await;
+        let torn_left = std::fs::read(&meta_path).ok().as_deref() == Some(&b"{\"cache_key\": "[..]);
+        assert_eq!(
+            (published, read_fails),
+            (true, true),
+            "fixture: (v1 published by a fold, the step's own read of the .meta failed)"
+        );
+        assert_eq!(
+            (declined, manager.write_stamp_pending(key), torn_left),
+            (false, false, false),
+            "(the step declined the fill, the key pending, the torn .meta still on the volume \
+             after the fill's fold) after the step met a .meta that stays corrupt: the fill \
+             must go on and the document must not stay"
+        );
+    }
+
+    /// Version one published, then a GET's lookup (`get_metadata_from_disk`) meets a torn
+    /// `.meta` and S3's answer names v2. The lookup's failed parse is not recorded as absence, so
+    /// the step reads the key itself and holds it for the retry; once the error clears v1 is not
+    /// served and the marker is stamped. Red before the fix, where the lookup recorded "no
+    /// document", the answer took the no-document branch and removed nothing, so v1 stayed
+    /// served after S3 named v2. Vacuity traps: the assertion reads the bytes a GET is served
+    /// from the volume; the fixture shows the lookup returned no document (a lookup that read
+    /// v1 never reaches the branch) and the answer names another ETag than the cached one.
+    #[tokio::test]
+    async fn a_get_lookup_that_cannot_parse_the_document_is_not_taken_for_absence() {
+        let _serial = serial_module_tests().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(setup(dir.path()).await);
+        let key = "test-bucket/ap-unread-get-lookup";
+        let v1 = incompressible_body(64);
+        let witness = manager.capture_fill_witness(key).await;
+        fill_v1(&manager, key, &v1, witness).await;
+        consolidate(&manager).await;
+        let published = served(&manager, key).await == Some(v1.clone());
+        manager.invalidate_metadata_cache(key).await;
+        let meta_path = manager.get_new_metadata_file_path(key);
+        let original = std::fs::read(&meta_path).expect("fixture: the published .meta");
+        let marker_before = read_write_marker(&meta_path).map(|m| m.token);
+        // An empty read: the transient error the classifier retries (`TransientMiss`); a
+        // stable parse failure would be `Corrupt`, which names no version.
+        const TORN: &[u8] = b"";
+        std::fs::write(&meta_path, TORN).expect("fixture: tear the .meta");
+        let gate = write_stamp_retry_gate::arm(key);
+        let looked_up_nothing = with_request_documents(async {
+            let found = manager.get_metadata_from_disk(key).await;
+            let _ = manager
+                .act_on_origin_answer(
+                    key,
+                    &FillWitness::unestablished(),
+                    OriginAnswer::Version {
+                        etag: "\"v2\"",
+                        last_modified: Some("Thu, 22 Oct 2015 07:28:00 GMT"),
+                    },
+                )
+                .await;
+            matches!(found, Ok(None))
+        })
+        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(10), gate.reached.notified()).await;
+        if std::fs::read(&meta_path).ok().as_deref() == Some(TORN) {
+            std::fs::write(&meta_path, &original).expect("the error clears");
+        }
+        gate.resume.notify_one();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while manager.write_stamp_pending(key) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            (published, looked_up_nothing),
+            (true, true),
+            "fixture: (v1 published by a fold, the GET's lookup returned no document)"
+        );
+        assert_eq!(
+            UnreadDocumentSeen {
+                served_v1: served(&manager, key).await.map(|b| b == v1),
+                still_pending: manager.write_stamp_pending(key),
+                marker_moved: read_write_marker(&meta_path).map(|m| m.token) != marker_before,
+            },
+            UnreadDocumentSeen {
+                served_v1: None,
+                still_pending: false,
+                marker_moved: true,
+            },
+            "after a GET's lookup could not parse the .meta and S3 named v2, and the error \
+             cleared: served_v1 Some(true) means v1 stayed served"
+        );
+    }
+
+    /// Version one published, then the answer step's own lookup cannot stat the key's `.meta`
+    /// (its directory unsearchable, EACCES), and S3's answer names v2. The failed stat is not
+    /// taken for absence (`Path::exists` reported it as no file), so the key is held for the
+    /// retry; once the error clears v1 is not served and the marker is stamped. Red
+    /// before the fix, where the step found "no document" and removed nothing. Vacuity traps: the
+    /// assertion reads the bytes a GET is served; the fixture shows the stat failed during the
+    /// step (a run as root would not fail it) and the answer names another ETag.
+    #[tokio::test]
+    async fn a_stat_error_at_the_steps_lookup_is_not_taken_for_absence() {
+        use std::os::unix::fs::PermissionsExt;
+        let _serial = serial_module_tests().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(setup(dir.path()).await);
+        let key = "test-bucket/ap-unread-stat";
+        let v1 = incompressible_body(65);
+        let witness = manager.capture_fill_witness(key).await;
+        fill_v1(&manager, key, &v1, witness).await;
+        consolidate(&manager).await;
+        let published = served(&manager, key).await == Some(v1.clone());
+        manager.invalidate_metadata_cache(key).await;
+        let meta_path = manager.get_new_metadata_file_path(key);
+        let marker_before = read_write_marker(&meta_path).map(|m| m.token);
+        let parent = meta_path
+            .parent()
+            .expect("the .meta's directory")
+            .to_path_buf();
+        let mode = std::fs::metadata(&parent).unwrap().permissions().mode();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let stat_fails = meta_path.try_exists().is_err();
+        let gate = write_stamp_retry_gate::arm(key);
+        with_request_documents(async {
+            let _ = manager
+                .act_on_origin_answer(
+                    key,
+                    &FillWitness::unestablished(),
+                    OriginAnswer::Version {
+                        etag: "\"v2\"",
+                        last_modified: Some("Thu, 22 Oct 2015 07:28:00 GMT"),
+                    },
+                )
+                .await;
+        })
+        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(10), gate.reached.notified()).await;
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).unwrap();
+        gate.resume.notify_one();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while manager.write_stamp_pending(key) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            (published, stat_fails),
+            (true, true),
+            "fixture: (v1 published by a fold, the .meta's stat failed during the step)"
+        );
+        assert_eq!(
+            UnreadDocumentSeen {
+                served_v1: served(&manager, key).await.map(|b| b == v1),
+                still_pending: manager.write_stamp_pending(key),
+                marker_moved: read_write_marker(&meta_path).map(|m| m.token) != marker_before,
+            },
+            UnreadDocumentSeen {
+                served_v1: None,
+                still_pending: false,
+                marker_moved: true,
+            },
+            "after the step's stat of the .meta failed and S3 named v2, and the error cleared: \
+             served_v1 Some(true) means v1 stayed served"
+        );
+    }
+
+    /// An unread-document key whose retry task ends before it settles (a panic), with
+    /// origin-change stamps given no share of the untracked set, so the key is dropped rather
+    /// than held: it is removed as the spawn-time drop removes it, so v1 is not served after S3
+    /// named v2. Red before the fix, where the drop cleared the answer and the pending state and
+    /// removed nothing. Vacuity traps: the assertion reads the bytes a GET is served; the
+    /// fixture shows the retry reached its gate (so the task, not the spawn, dropped the key)
+    /// and the answer names another ETag.
+    #[tokio::test]
+    async fn an_unread_document_key_whose_retry_task_ends_unsettled_is_removed() {
+        let _serial = serial_module_tests().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(setup(dir.path()).await);
+        let key = "test-bucket/ap-unread-task-ends";
+        let v1 = incompressible_body(66);
+        let witness = manager.capture_fill_witness(key).await;
+        fill_v1(&manager, key, &v1, witness).await;
+        consolidate(&manager).await;
+        let published = served(&manager, key).await == Some(v1.clone());
+        manager.invalidate_metadata_cache(key).await;
+        let meta_path = manager.get_new_metadata_file_path(key);
+        let original = std::fs::read(&meta_path).expect("fixture: the published .meta");
+        let marker_before = read_write_marker(&meta_path).map(|m| m.token);
+        // An empty read: the transient error the classifier retries (`TransientMiss`); a
+        // stable parse failure would be `Corrupt`, which names no version.
+        const TORN: &[u8] = b"";
+        std::fs::write(&meta_path, TORN).expect("fixture: tear the .meta");
+        WRITE_STAMP_UNTRACKED_MAX_BYTES_OVERRIDE.with(|c| c.set(Some(0)));
+        write_stamp_retry_panic::arm(key);
+        let gate = write_stamp_retry_gate::arm(key);
+        with_request_documents(async {
+            let _ = manager
+                .act_on_origin_answer(
+                    key,
+                    &FillWitness::unestablished(),
+                    OriginAnswer::Version {
+                        etag: "\"v2\"",
+                        last_modified: Some("Thu, 22 Oct 2015 07:28:00 GMT"),
+                    },
+                )
+                .await;
+        })
+        .await;
+        let held = tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
+            .await
+            .is_ok();
+        std::fs::write(&meta_path, &original).expect("the error clears");
+        gate.resume.notify_one();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while (manager.write_stamp_pending(key) || served(&manager, key).await.is_some())
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        WRITE_STAMP_UNTRACKED_MAX_BYTES_OVERRIDE.with(|c| c.set(None));
+        assert_eq!(
+            (published, held),
+            (true, true),
+            "fixture: (v1 published by a fold, the retry task reached its gate)"
+        );
+        assert_eq!(
+            UnreadDocumentSeen {
+                served_v1: served(&manager, key).await.map(|b| b == v1),
+                still_pending: manager.write_stamp_pending(key),
+                marker_moved: read_write_marker(&meta_path).map(|m| m.token) != marker_before,
+            },
+            UnreadDocumentSeen {
+                served_v1: None,
+                still_pending: false,
+                marker_moved: true,
+            },
+            "after an unread-document key's retry task ended unsettled and the key was dropped: \
+             served_v1 Some(true) means v1 stayed served, unpending, after S3 named v2"
+        );
+    }
+    /// A key whose `.meta` turns into bytes that are not UTF-8 after this request's lookup
+    /// loaded version one, with S3 then naming v2. The answer step's locked read of the
+    /// document fails, so the key goes to the unread-document retry
+    /// ([`CacheManager::settle_unread_document`]), which must judge the document corrupt (it
+    /// names no version), remove it and stamp the marker, so the key stops being pending. Red
+    /// before the classifier read such a file as a parse failure: every attempt was a transient
+    /// miss and the key stayed pending. Vacuity traps: the fixture shows the lookup loaded v1
+    /// (a lookup that loads nothing judges the document with the classifier and never reaches
+    /// the retry) and that the step handed the key to the retry; the assertion reads the
+    /// volume (the document, the marker) and the pending state, not the retry's counters.
+    #[tokio::test]
+    async fn an_unread_document_retry_removes_a_meta_that_is_not_utf8() {
+        let _serial = serial_module_tests().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(setup(dir.path()).await);
+        let key = "test-bucket/fx9-unread-not-utf8";
+        let v1 = incompressible_body(67);
+        let witness = manager.capture_fill_witness(key).await;
+        fill_v1(&manager, key, &v1, witness).await;
+        consolidate(&manager).await;
+        let published = served(&manager, key).await == Some(v1.clone());
+        manager.invalidate_metadata_cache(key).await;
+        let meta_path = manager.get_new_metadata_file_path(key);
+        let marker_before = read_write_marker(&meta_path).map(|m| m.token);
+        let handed_before = origin_answer_unread_document_totals().pending;
+        let loaded_v1 = with_request_documents(async {
+            let loaded = manager
+                .metadata_cached_unjudged(key)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|doc| doc.object_metadata.etag.trim_matches('"') == "v1");
+            std::fs::write(&meta_path, vec![0xFFu8; 4096]).expect("fixture: plant the document");
+            let _ = manager
+                .act_on_origin_answer(
+                    key,
+                    &FillWitness::unestablished(),
+                    OriginAnswer::Version {
+                        etag: "\"v2\"",
+                        last_modified: Some("Thu, 22 Oct 2015 07:28:00 GMT"),
+                    },
+                )
+                .await;
+            loaded
+        })
+        .await;
+        let handed = origin_answer_unread_document_totals().pending > handed_before;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while (manager.write_stamp_pending(key) || meta_path.exists())
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            (published, loaded_v1, handed),
+            (true, true, true),
+            "fixture: (v1 published by a fold, the lookup loaded v1, the step handed the key to \
+             the retry)"
+        );
+        assert_eq!(
+            (
+                manager.write_stamp_pending(key),
+                meta_path.exists(),
+                read_write_marker(&meta_path).map(|m| m.token) != marker_before,
+            ),
+            (false, false, true),
+            "after a .meta that is not UTF-8 met the unread-document retry: (key still pending, \
+             document still on the volume, marker moved)"
         );
     }
 }
@@ -48935,6 +54354,7 @@ mod stamp_backlog_tests {
     /// served until that stamp lands.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_cache_volume_failover_with_a_restart_drops_no_acknowledged_invalidation() {
+        let _serial = super::stamp_overflow_tests::serial_module_tests().await;
         let cache = tempfile::TempDir::new().unwrap();
         let log_a = tempfile::TempDir::new().unwrap();
         let log_b = tempfile::TempDir::new().unwrap();
@@ -49118,6 +54538,7 @@ mod stamp_backlog_tests {
     /// Red side 2: past the in-memory bound a failed stamp spills to the log and still lands.
     #[tokio::test]
     async fn a_write_past_the_memory_bound_spills_to_the_log_and_its_stamp_lands() {
+        let _serial = super::stamp_overflow_tests::serial_module_tests().await;
         let cache = tempfile::TempDir::new().unwrap();
         let log = tempfile::TempDir::new().unwrap();
         let manager = with_log(cache.path(), log.path()).await;
@@ -49172,6 +54593,7 @@ mod stamp_backlog_tests {
     /// own fill of the key decline.
     #[tokio::test]
     async fn this_proxys_older_store_and_fill_decline_while_its_stamp_is_pending() {
+        let _serial = super::stamp_overflow_tests::serial_module_tests().await;
         let cache = tempfile::TempDir::new().unwrap();
         let log = tempfile::TempDir::new().unwrap();
         let manager = with_log(cache.path(), log.path()).await;
@@ -49239,6 +54661,7 @@ mod stamp_backlog_tests {
     /// Red side 4: a torn final line is skipped and counted; the records before it replay.
     #[tokio::test]
     async fn a_torn_final_log_line_is_skipped_and_counted_at_startup() {
+        let _serial = super::stamp_overflow_tests::serial_module_tests().await;
         let cache = tempfile::TempDir::new().unwrap();
         let log = tempfile::TempDir::new().unwrap();
         let manager = Arc::new(setup(cache.path()).await);
@@ -49273,6 +54696,7 @@ mod stamp_backlog_tests {
     /// the node-local log, and a later task reloads and lands it.
     #[tokio::test]
     async fn a_panicked_tasks_own_key_is_reloaded_from_the_log_and_lands() {
+        let _serial = super::stamp_overflow_tests::serial_module_tests().await;
         let cache = tempfile::TempDir::new().unwrap();
         let log = tempfile::TempDir::new().unwrap();
         let manager = with_log(cache.path(), log.path()).await;
@@ -49322,6 +54746,7 @@ mod stamp_backlog_tests {
     /// for the key's slot lock, and still publishes once the slot frees.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn within_budget_range_store_waits_for_the_slot_without_the_write_guard() {
+        let _serial = super::stamp_overflow_tests::serial_module_tests().await;
         use crate::disk_cache::DiskCacheManager;
         const KEY: &str = "test-bucket/case28/within-budget-range.bin";
         const LEN: u64 = 4096;
@@ -49412,6 +54837,7 @@ mod stamp_backlog_tests {
     /// node-local type, is refused with a named reason, never written, and the proxy runs in memory only with the metric set.
     #[tokio::test]
     async fn a_state_dir_on_the_cache_volume_is_refused_and_runs_memory_only() {
+        let _serial = super::stamp_overflow_tests::serial_module_tests().await;
         let cache = tempfile::TempDir::new().unwrap();
         let other = tempfile::TempDir::new().unwrap();
         let inside = cache.path().join("state");
@@ -49469,6 +54895,7 @@ mod stamp_backlog_tests {
     /// cache on the root volume, which no other host can mount) keeps the durable log.
     #[tokio::test]
     async fn a_state_dir_on_the_same_local_file_system_keeps_the_log() {
+        let _serial = super::stamp_overflow_tests::serial_module_tests().await;
         use std::os::unix::fs::MetadataExt;
         let cache = tempfile::TempDir::new().unwrap();
         let state = tempfile::TempDir::new().unwrap();
@@ -49510,6 +54937,7 @@ mod stamp_backlog_tests {
     /// (simulated: NFS) or whose type cannot be read is refused, and the proxy then runs in memory only without writing the directory.
     #[tokio::test]
     async fn a_state_dir_on_the_same_nfs_file_system_is_refused() {
+        let _serial = super::stamp_overflow_tests::serial_module_tests().await;
         let cache = tempfile::TempDir::new().unwrap();
         let state = tempfile::TempDir::new().unwrap();
         let log = state.path().join("state");
@@ -49556,6 +54984,7 @@ mod stamp_backlog_tests {
     /// volume refuses the temp file) is replayed and guarded from memory, and each stamp lands.
     #[tokio::test]
     async fn a_readable_log_whose_rewrite_fails_at_startup_is_replayed_and_guarded() {
+        let _serial = super::stamp_overflow_tests::serial_module_tests().await;
         let cache = tempfile::TempDir::new().unwrap();
         let log = tempfile::TempDir::new().unwrap();
         let keys = [
@@ -49616,6 +55045,7 @@ mod stamp_backlog_tests {
     /// other. Once the retry's stamp lands nothing stays pending.
     #[tokio::test]
     async fn interleaved_appends_and_enqueues_of_one_key_leave_nothing_pending() {
+        let _serial = super::stamp_overflow_tests::serial_module_tests().await;
         let cache = tempfile::TempDir::new().unwrap();
         let log = tempfile::TempDir::new().unwrap();
         let manager = with_log(cache.path(), log.path()).await;
@@ -49651,6 +55081,7 @@ mod stamp_backlog_tests {
     /// acknowledged is not folded while the write's stamp is pending here.
     #[tokio::test]
     async fn a_fill_journaled_before_this_proxys_write_does_not_fold_while_its_stamp_is_pending() {
+        let _serial = super::stamp_overflow_tests::serial_module_tests().await;
         let cache = tempfile::TempDir::new().unwrap();
         let log = tempfile::TempDir::new().unwrap();
         let manager = with_log(cache.path(), log.path()).await;
@@ -49686,6 +55117,7 @@ mod stamp_backlog_tests {
     /// pending stamp for the key.
     #[tokio::test]
     async fn this_proxys_older_streamed_store_declines_while_its_stamp_is_pending() {
+        let _serial = super::stamp_overflow_tests::serial_module_tests().await;
         let cache = tempfile::TempDir::new().unwrap();
         let log = tempfile::TempDir::new().unwrap();
         let manager = with_log(cache.path(), log.path()).await;
@@ -49705,14 +55137,7 @@ mod stamp_backlog_tests {
         let mut om = object_metadata(BODY_LEN as u64, "\"v1\"");
         om.is_write_cached = true;
         let store = manager
-            .store_streamed_write_cache_metadata(
-                key,
-                range_spec,
-                om,
-                LONG_TTL,
-                pending,
-                Some(older),
-            )
+            .store_streamed_write_cache_metadata(key, range_spec, om, LONG_TTL, pending, older)
             .await;
         drop(sink);
         let served_v1 = served(&manager, key).await.as_deref() == Some(&v1[..]);
@@ -49922,7 +55347,7 @@ mod writer_identity_tests {
             let key = format!("test-bucket/case32/{}/put.bin", tag);
             let d = data(150_000, 0x53);
             manager
-                .store_put_as_write_cached_range(
+                .put_guarded_for_test(
                     &key,
                     &d,
                     "\"c-put\"".to_string(),
@@ -50313,7 +55738,7 @@ mod writer_identity_tests {
         let key = "test-bucket/case31/writer-put.bin";
         let d = data(200_000, 0x32);
         manager
-            .store_put_as_write_cached_range(
+            .put_guarded_for_test(
                 key,
                 &d,
                 "\"w-put\"".to_string(),
@@ -53763,6 +59188,66 @@ mod read_fill_max_cache_size_soft_stop_tests {
 // =============================================================================
 // R11.5: a part's layout stays with its version.
 // =============================================================================
+/// The chunk a part lookup reads a slice of a larger cached range in: one LZ4 block of the
+/// frames this proxy writes, so a decoder read fills at most one chunk.
+const PART_SLICE_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Test record of what a part lookup's read held, per cache key: the length of the buffer the
+/// part's bytes were read into, and the largest single buffer the read received on the way.
+#[cfg(test)]
+pub(crate) mod part_read_log {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    /// Per cache key, each read's (buffer, largest single read).
+    type Reads = HashMap<String, Vec<(usize, usize)>>;
+    static LOG: Mutex<Option<Reads>> = Mutex::new(None);
+    pub(crate) fn note(key: &str, buffer: usize, largest_read: usize) {
+        LOG.lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .entry(key.to_string())
+            .or_default()
+            .push((buffer, largest_read));
+    }
+    pub(crate) fn reads(key: &str) -> Vec<(usize, usize)> {
+        LOG.lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|log| log.get(key).cloned())
+            .unwrap_or_default()
+    }
+}
+/// Test hook run once per cache key by a part lookup between its `.meta` read and its
+/// coverage lookup, so a test can replace the document and its range file there, as another
+/// proxy sharing the volume can.
+#[cfg(test)]
+pub(crate) mod part_lookup_hook {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    type Hook = Box<dyn FnOnce() + Send>;
+    static HOOKS: Mutex<Option<HashMap<String, Hook>>> = Mutex::new(None);
+    pub(crate) fn set(key: &str, hook: Hook) {
+        HOOKS
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(key.to_string(), hook);
+    }
+    pub(crate) fn before_coverage(key: &str) {
+        let hook = HOOKS.lock().unwrap().as_mut().and_then(|h| h.remove(key));
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+    /// Whether a hook set for `key` is still waiting to run.
+    pub(crate) fn pending(key: &str) -> bool {
+        HOOKS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|h| h.contains_key(key))
+    }
+}
 #[cfg(test)]
 mod part_layout_version_tests {
     use super::zero_length_arm_orphan_tests::{
@@ -54312,8 +59797,242 @@ mod part_layout_version_tests {
             after.object_metadata.parts_count
         );
     }
+    /// A part whose layout entry is recorded and whose own range file is absent, inside a
+    /// covering range 32 times its size (the state a full-object GET followed by a part GET
+    /// leaves, and a capacity decline or an eviction of the part's own file), is served from
+    /// that range holding only the part: a 64 KiB buffer, filled from reads of at most one
+    /// 64 KiB LZ4 block.
+    ///
+    /// # RED SIDE
+    ///
+    /// The containment arm decoded the whole covering range through `load_range_data` and
+    /// sliced the part out of it, so the read held 2 MiB to serve 64 KiB. Vacuity: the part sits
+    /// inside the range, not at either end, the range is the only listing, and the bytes served
+    /// are compared with the part's.
+    #[tokio::test]
+    async fn a_part_read_from_a_covering_range_holds_only_the_part() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let manager = setup(temp.path()).await;
+        let key = "layout-bucket/part-slice.bin";
+        let object: Vec<u8> = (0..8u8).flat_map(|s| incompressible_body(90 + s)).collect();
+        let len = object.len() as u64;
+        let parts = (len / PART_LEN) as u32;
+        let part_number = 6u32;
+        let (start, end) = (5 * PART_LEN, 6 * PART_LEN - 1);
+        seed_full_object(&manager, key, &object, object_metadata(len, "\"v1\"")).await;
+        let mut doc = read_meta(&manager, key);
+        doc.object_metadata.parts_count = Some(parts);
+        doc.object_metadata.part_layout_verified = true;
+        doc.object_metadata.part_ranges = [(part_number, (start, end))].into_iter().collect();
+        doc.object_metadata.part_layout_marked = [part_number].into_iter().collect();
+        std::fs::write(
+            manager.get_new_metadata_file_path(key),
+            serde_json::to_string_pretty(&doc).unwrap(),
+        )
+        .unwrap();
+        let listed: Vec<(u64, u64)> = doc.ranges.iter().map(|r| (r.start, r.end)).collect();
+        assert!(
+            listed == vec![(0, len - 1)] && len >= 32 * PART_LEN,
+            "PRECONDITION: the only listing must be the whole {len}-byte object, 32 parts long: \
+             {listed:?}"
+        );
+        let served = manager
+            .lookup_part(
+                key,
+                part_number,
+                crate::origin_identity::OriginVerdict::Matches,
+            )
+            .await
+            .expect("the part lookup must not error");
+        let bytes_ok = served
+            .as_ref()
+            .is_some_and(|p| p.data == object[start as usize..=end as usize]);
+        assert!(
+            bytes_ok,
+            "the part was not served with its own bytes: {:?}",
+            describe(&served)
+        );
+        let reads = part_read_log::reads(key);
+        assert!(
+            reads.len() == 1 && reads[0].0 == PART_LEN as usize && reads[0].1 <= 64 * 1024,
+            "THE PART LOOKUP HELD MORE THAN THE PART: (buffer, largest single read) = {reads:?} \
+             for a {PART_LEN}-byte part of a {len}-byte covering range"
+        );
+    }
+    /// A `.meta` and range file another proxy replaces with another version of the same
+    /// length, between the part lookup's `.meta` read and its coverage lookup, cannot pair
+    /// the first version's headers and part extent with the second version's bytes: the
+    /// lookup serves the first version's part or misses.
+    ///
+    /// # RED SIDE
+    ///
+    /// With the coverage lookup reading the `.meta` again
+    /// (`find_cached_ranges(.., None, ..)`, as 3.1.0 does), it takes version B's listing, whose
+    /// identity B's file passes, and serves B's part under A's ETag. Vacuity: the hook is
+    /// asserted to have run, B's listing covers the part and names B's file, and the two
+    /// files' modification times differ by more than the identity's 1 ms window.
+    #[tokio::test]
+    async fn a_part_lookup_takes_its_coverage_from_the_same_meta_read_as_its_headers() {
+        let temp_a = tempfile::TempDir::new().unwrap();
+        let temp_b = tempfile::TempDir::new().unwrap();
+        let manager = setup(temp_a.path()).await;
+        let other = setup(temp_b.path()).await;
+        let key = "layout-bucket/single-meta-read.bin";
+        let version_a: Vec<u8> = (0..4u8)
+            .flat_map(|s| incompressible_body(110 + s))
+            .collect();
+        let version_b: Vec<u8> = (0..4u8)
+            .flat_map(|s| incompressible_body(120 + s))
+            .collect();
+        let len = version_a.len() as u64;
+        let part_number = 6u32;
+        let (start, end) = (5 * PART_LEN, 6 * PART_LEN - 1);
+        seed_full_object(&manager, key, &version_a, object_metadata(len, "\"vA\"")).await;
+        let mut doc = read_meta(&manager, key);
+        doc.object_metadata.parts_count = Some((len / PART_LEN) as u32);
+        doc.object_metadata.part_layout_verified = true;
+        doc.object_metadata.part_ranges = [(part_number, (start, end))].into_iter().collect();
+        doc.object_metadata.part_layout_marked = [part_number].into_iter().collect();
+        let meta_a = manager.get_new_metadata_file_path(key);
+        std::fs::write(&meta_a, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        seed_full_object(&other, key, &version_b, object_metadata(len, "\"vB\"")).await;
+        let doc_b = read_meta(&other, key);
+        let (range_a, range_b) = (&doc.ranges[0], &doc_b.ranges[0]);
+        let (id_a, id_b) = (
+            range_a.file_identity.unwrap(),
+            range_b.file_identity.unwrap(),
+        );
+        let bin_a =
+            super::zero_length_arm_orphan_tests::range_bin_path(&manager, &range_a.file_path);
+        let bin_b = super::zero_length_arm_orphan_tests::range_bin_path(&other, &range_b.file_path);
+        assert!(
+            doc.ranges.len() == 1
+                && doc_b.ranges.len() == 1
+                && range_b.start <= start
+                && range_b.end >= end
+                && range_a.file_path == range_b.file_path
+                && (id_a.mtime_ns - id_b.mtime_ns).abs() > 1_000_000,
+            "PRECONDITION: one listing each, B's covering the part at A's path, with \
+             modification times more than 1 ms apart: A {range_a:?}, B {range_b:?}"
+        );
+        let meta_b = other.get_new_metadata_file_path(key);
+        let (hook_meta_a, hook_bin_a) = (meta_a.clone(), bin_a.clone());
+        part_lookup_hook::set(
+            key,
+            Box::new(move || {
+                std::fs::rename(&bin_b, &hook_bin_a).unwrap();
+                std::fs::rename(&meta_b, &hook_meta_a).unwrap();
+            }),
+        );
+        let served = manager
+            .lookup_part(
+                key,
+                part_number,
+                crate::origin_identity::OriginVerdict::Matches,
+            )
+            .await
+            .expect("the part lookup must not error");
+        assert!(
+            !part_lookup_hook::pending(key),
+            "PRECONDITION: the hook must have replaced the document and file with version B's"
+        );
+        let part = start as usize..=end as usize;
+        let served_b = served
+            .as_ref()
+            .is_some_and(|p| p.data == version_b[part.clone()]);
+        let served_a_or_miss = served
+            .as_ref()
+            .is_none_or(|p| p.data == version_a[part.clone()]);
+        assert!(
+            served_a_or_miss,
+            "A PART WAS SERVED FROM ANOTHER VERSION'S RANGE FILE: version B's bytes={served_b}, \
+             response (start, end, etag, last-modified) = {:?}",
+            describe(&served)
+        );
+    }
 }
 
+/// The eager delete of a key whose rule turned `read_cache_enabled` off stamps the key's
+/// write-order marker, so a fill in flight at the delete does not publish after it.
+#[cfg(test)]
+mod eager_delete_stamps_the_write_marker_tests {
+    use super::zero_length_arm_orphan_tests::{incompressible_body, object_metadata, setup};
+    const TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+    async fn consolidate(manager: &super::CacheManager) {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            manager
+                .get_journal_consolidator()
+                .await
+                .expect("fixture: the consolidator must be wired")
+                .run_consolidation_cycle(),
+        )
+        .await
+        .expect("consolidation must finish")
+        .expect("consolidation must not error");
+    }
+    /// # RED SIDE
+    ///
+    /// The eager delete took `invalidate_cache_hierarchy`, which stamps nothing, so a GET fill
+    /// whose S3 request began before the rule took effect published its response after the
+    /// delete. The entry is cached, and the held fill committed, by the streamed GET-miss fill
+    /// (`IncrementalRangeWriter` through `prepare_incremental_commit`), which publishes through
+    /// `publish_range_fill_under_slot_lock_at` as every live read fill does. Vacuity: the
+    /// fill's witness is captured before the delete (the fill is in flight), its commit runs
+    /// after it (the fill reaches the guard), consolidation runs before the read, and the
+    /// assertion reads whether a document was published, the thing the stamp decides.
+    #[tokio::test]
+    async fn a_fill_in_flight_at_the_eager_delete_does_not_publish_after_it() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let manager = setup(temp.path()).await;
+        let key = "eager-bucket/held-fill.bin";
+        let body = incompressible_body(41);
+        let len = body.len() as u64;
+        let disk_cache = manager.create_configured_disk_cache_manager();
+        let mut seed = disk_cache
+            .begin_incremental_range_write(key, 0, len - 1, true)
+            .await
+            .expect("fixture: the seed writer must open")
+            .expect("fixture: the seed writer is admitted");
+        crate::disk_cache::DiskCacheManager::write_range_chunk(&mut seed, &body)
+            .expect("fixture: the seed chunk write must succeed");
+        disk_cache
+            .commit_incremental_range_witnessed(seed, object_metadata(len, "\"v1\""), TTL)
+            .await
+            .expect("fixture: the seed fill commits");
+        consolidate(&manager).await;
+        let meta_path = manager.get_new_metadata_file_path(key);
+        assert!(meta_path.exists(), "PRECONDITION: the seed fill is cached");
+        let witness = manager.capture_fill_witness(key).await;
+        manager
+            .invalidate_cache_unified_for_operation(key, "read_cache_disabled_eager")
+            .await
+            .expect("the eager delete succeeds");
+        assert!(
+            !meta_path.exists(),
+            "PRECONDITION: the eager delete removed the entry"
+        );
+        let mut writer = disk_cache
+            .begin_incremental_range_write(key, 0, len - 1, true)
+            .await
+            .expect("fixture: the held fill's writer must open")
+            .expect("fixture: the held fill's writer is admitted");
+        crate::disk_cache::DiskCacheManager::write_range_chunk(&mut writer, &body)
+            .expect("fixture: the held fill's chunk write must succeed");
+        let _ = disk_cache
+            .prepare_incremental_commit(writer, object_metadata(len, "\"v1\""), TTL, witness)
+            .expect("fixture: the held fill is prepared")
+            .finish()
+            .await;
+        consolidate(&manager).await;
+        assert!(
+            !meta_path.exists(),
+            "A FILL IN FLIGHT AT THE EAGER DELETE PUBLISHED AFTER IT: .meta present={}",
+            meta_path.exists()
+        );
+    }
+}
 // =============================================================================
 // The full-object store's R10.2 re-check.
 // =============================================================================
@@ -55251,7 +60970,7 @@ mod staging_pass_budget_tests {
         dir: &std::path::Path,
         key: &str,
     ) -> PathBuf {
-        m.store_put_as_write_cached_range(
+        m.put_guarded_for_test(
             key,
             &vec![5u8; BODY],
             "\"etag\"".to_string(),
@@ -55881,23 +61600,19 @@ mod acknowledged_write_double_unlink_failure_tests {
     }
 }
 
-/// Size accounting at two range-file paths the event-path fixes' first pass left out: the
-/// unlink `remove_invalidated_range` performs, and the range file a PUT renames into place when
-/// its `.meta` then fails to store. Each asserts `total_size` (and `write_cache_size`) against
-/// a walk of `ranges/` after a consolidation cycle, the published figure the eviction and
-/// admission decisions read.
+/// Size accounting at a range-file path the event-path fixes' first pass left out: the range
+/// file a PUT renames into place when its `.meta` then fails to store. It asserts
+/// `total_size` (and `write_cache_size`) against a walk of `ranges/` after a consolidation
+/// cycle, the published figure the eviction and admission decisions read.
 ///
 /// # RED SIDE
 ///
-/// With `remove_invalidated_range` debiting nothing, `total_size` keeps the removed file's
-/// bytes, and the staged case keeps its `write_cache_size`. With the failed-store PUT crediting
-/// nothing, `total_size` reads 0 while the orphan's bytes are on disk, so the orphan rotation's
-/// debit of that file later takes the figure below the walk.
+/// With the failed-store PUT crediting nothing, `total_size` reads 0 while the orphan's bytes
+/// are on disk, so the orphan rotation's debit of that file later takes the figure below the
+/// walk.
 #[cfg(test)]
 mod range_file_accounting_followup_tests {
-    use super::zero_length_arm_orphan_tests::{
-        incompressible_body, object_metadata, setup, BODY_LEN,
-    };
+    use super::zero_length_arm_orphan_tests::{incompressible_body, setup, BODY_LEN};
     use std::os::unix::fs::PermissionsExt;
 
     /// The published size state after one consolidation cycle, which is when request-path
@@ -55927,104 +61642,6 @@ mod range_file_accounting_followup_tests {
             .sum()
     }
 
-    async fn put(manager: &super::CacheManager, key: &str, body: &[u8]) -> crate::Result<()> {
-        manager
-            .store_put_as_write_cached_range_with_ttl(
-                key,
-                body,
-                format!("\"{key}\""),
-                "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
-                Some("application/octet-stream".to_string()),
-                std::collections::HashMap::new(),
-                std::time::Duration::from_secs(86_400),
-            )
-            .await
-    }
-
-    #[tokio::test]
-    async fn an_invalidated_range_is_debited_by_the_bytes_its_unlink_removed() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let dir = temp.path();
-        let manager = setup(dir).await;
-        let key = "followup-bucket/invalidated.bin";
-        let mut disk_cache = manager.create_configured_disk_cache_manager();
-        disk_cache
-            .store_range_witnessed(
-                key,
-                0,
-                BODY_LEN as u64 - 1,
-                &incompressible_body(7),
-                object_metadata(BODY_LEN as u64, "\"followup-inv\""),
-                std::time::Duration::from_secs(315_360_000),
-                true,
-            )
-            .await
-            .expect("fixture: the fill must publish");
-        let before = size_state(&manager).await;
-        let walk = ranges_on_disk(dir);
-        assert!(walk > 0, "PRECONDITION: the fill left a range file");
-        assert_eq!(
-            before.total_size, walk,
-            "PRECONDITION: the fill's credit reached total_size"
-        );
-
-        manager
-            .create_configured_disk_cache_manager()
-            .remove_invalidated_range(key, 0, BODY_LEN as u64 - 1)
-            .await
-            .expect("remove_invalidated_range must not error");
-        let after = size_state(&manager).await;
-        assert_eq!(
-            ranges_on_disk(dir),
-            0,
-            "PRECONDITION: the removal unlinked the range file"
-        );
-        assert_eq!(
-            after.total_size, 0,
-            "total_size must fall to the walk of ranges/ (0) once remove_invalidated_range \
-             unlinked the file; what remains is the undebited unlink"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_invalidated_staged_range_is_debited_from_write_cache_size() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let dir = temp.path();
-        let manager = setup(dir).await;
-        let key = "followup-bucket/invalidated-staged.bin";
-        let mut body = incompressible_body(8);
-        body.truncate(BODY_LEN / 4);
-        put(&manager, key, &body)
-            .await
-            .expect("fixture: the PUT must publish");
-        let before = size_state(&manager).await;
-        let walk = ranges_on_disk(dir);
-        assert!(walk > 0, "PRECONDITION: the PUT left a range file");
-        assert_eq!(
-            (before.total_size, before.write_cache_size),
-            (walk, walk),
-            "PRECONDITION: the PUT's credit reached total_size and write_cache_size"
-        );
-
-        manager
-            .create_configured_disk_cache_manager()
-            .remove_invalidated_range(key, 0, body.len() as u64 - 1)
-            .await
-            .expect("remove_invalidated_range must not error");
-        let after = size_state(&manager).await;
-        assert_eq!(
-            ranges_on_disk(dir),
-            0,
-            "PRECONDITION: the removal unlinked the range file"
-        );
-        assert_eq!(
-            (after.total_size, after.write_cache_size),
-            (0, 0),
-            "total_size and write_cache_size must fall to the walk of ranges/ (0) once \
-             remove_invalidated_range unlinked a staged range file"
-        );
-    }
-
     /// The orphan rotation subtracts every file it reclaims (`orphan_reclaim::debit_reclaimed`),
     /// so the file a PUT created must be in `total_size` even when no `.meta` came to list it.
     #[tokio::test]
@@ -56037,12 +61654,25 @@ mod range_file_accounting_followup_tests {
         let meta_dir = meta_path.parent().unwrap().to_path_buf();
         std::fs::create_dir_all(&meta_dir).unwrap();
         let original_mode = std::fs::metadata(&meta_dir).unwrap().permissions().mode();
+        // The response path stamps the write-order marker before the store runs, so the
+        // token is taken while the directory is still writable.
+        let token = manager.stamp_token_for_test(key);
         // The lever: a read-only metadata directory fails the `.meta` temp write, after the
         // range file has been renamed into `ranges/`, which stays writable.
         std::fs::set_permissions(&meta_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
         let mut body = incompressible_body(9);
         body.truncate(BODY_LEN / 4);
-        let result = put(&manager, key, &body).await;
+        let result = manager
+            .store_put_as_write_cached_range_guarded(
+                key,
+                &body,
+                format!("\"{key}\""),
+                "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
+                Some("application/octet-stream".to_string()),
+                std::collections::HashMap::new(),
+                token,
+            )
+            .await;
         // Restore before any assertion can fail, so TempDir cleanup is not left fighting a
         // read-only directory.
         std::fs::set_permissions(&meta_dir, std::fs::Permissions::from_mode(original_mode))
@@ -56072,5 +61702,40 @@ mod range_file_accounting_followup_tests {
             after.write_cache_size, 0,
             "no staged credit for a range no .meta lists and no Write_Ledger entry records"
         );
+    }
+}
+
+#[cfg(test)]
+mod request_bucket_tests {
+    use super::*;
+    /// (host, path, bucket, key)
+    const CASES: &[(&str, &str, &str, &str)] = &[
+        ("s3.us-east-1.amazonaws.com", "/bkt/k.bin", "bkt", "k.bin"),
+        ("s3.us-east-1.amazonaws.com", "//bkt/k.bin", "bkt", "k.bin"),
+        ("s3.us-east-1.amazonaws.com", "/bkt%2Fk.bin", "bkt", "k.bin"),
+        ("s3.us-east-1.amazonaws.com", "/bkt", "bkt", ""),
+        ("bkt.s3.us-east-1.amazonaws.com", "/k.bin", "bkt", "k.bin"),
+        (
+            "bkt.s3.us-east-1.amazonaws.com",
+            "/dir/k.bin",
+            "bkt",
+            "dir/k.bin",
+        ),
+        ("10.0.0.5", "/b/dir/k.bin", "b", "dir/k.bin"),
+    ];
+    /// The bucket and key are the cache key's own: the same text, split at its first `/`.
+    #[test]
+    fn the_bucket_and_key_are_the_cache_keys() {
+        for (host, path, bucket, key) in CASES {
+            let got = CacheManager::request_bucket_and_key(path, Some(host));
+            assert_eq!(got, (bucket.to_string(), key.to_string()), "{host} {path}");
+            if !key.is_empty() {
+                assert_eq!(
+                    format!("{}/{}", got.0, got.1),
+                    CacheManager::generate_cache_key(path, Some(host)),
+                    "{host} {path}"
+                );
+            }
+        }
     }
 }

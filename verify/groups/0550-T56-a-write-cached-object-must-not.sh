@@ -235,7 +235,7 @@ else
         T56_HEAD_META=""
         [[ "$rc" == "0" ]] || return 1
         for i in $(seq 1 12); do
-            T56_HEAD_META=$(find_cache_meta "$frag" | head -1)
+            T56_HEAD_META=$(dv_meta_seen "$frag")
             [[ -n "$T56_HEAD_META" ]] && break
             sleep 5
         done

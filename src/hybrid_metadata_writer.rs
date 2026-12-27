@@ -129,6 +129,7 @@ impl HybridMetadataWriter {
         ttl: std::time::Duration,
         fill_witness: Option<String>,
     ) -> Result<()> {
+        let etag = object_metadata.as_ref().map(|m| m.etag.clone());
         let journal_entry = JournalEntry {
             timestamp: SystemTime::now(),
             instance_id: self.get_instance_id(),
@@ -144,9 +145,29 @@ impl HybridMetadataWriter {
             fill_witness,
         };
 
+        // Queued with the line and released when its write ends, so the sweep does not resolve
+        // the key while the line can still be written, even if this call is dropped first
+        // (`UnpublishedFills`). A full record refuses a key it does not hold, and the fill
+        // declines.
+        let hold = match etag.as_deref() {
+            Some(etag) => match self
+                .journal_manager
+                .unpublished_fills()
+                .hold(cache_key, etag)
+            {
+                Ok(hold) => hold,
+                Err(crate::journal_manager::RecordFull) => {
+                    crate::cache::note_unpublished_record_full_decline();
+                    return Err(ProxyError::CacheError(
+                        "Unpublished-fill record full: the fill is not journalled".to_string(),
+                    ));
+                }
+            },
+            None => None,
+        };
         match self
             .journal_manager
-            .append_fill_entry_grouped(cache_key, journal_entry)
+            .append_fill_entry_grouped(cache_key, journal_entry, hold)
             .await
         {
             Ok(()) => {
@@ -154,6 +175,11 @@ impl HybridMetadataWriter {
                     "Successfully wrote to journal only: cache_key={}",
                     cache_key
                 );
+                if let Some(etag) = etag {
+                    self.journal_manager
+                        .unpublished_fills()
+                        .note(cache_key, &etag);
+                }
             }
             Err(e) => {
                 error!(

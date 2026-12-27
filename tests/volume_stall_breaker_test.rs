@@ -231,7 +231,12 @@ struct Answer {
     body: Bytes,
 }
 
-fn config_for(dir: &Path, mock_host: &str, write_cache_enabled: bool) -> Arc<Config> {
+fn config_for(
+    dir: &Path,
+    mock_host: &str,
+    write_cache_enabled: bool,
+    rules_staleness: Duration,
+) -> Arc<Config> {
     let mut config = Config::default();
     config.cache.cache_dir = dir.to_path_buf();
     config.cache.write_cache_enabled = write_cache_enabled;
@@ -239,7 +244,7 @@ fn config_for(dir: &Path, mock_host: &str, write_cache_enabled: bool) -> Arc<Con
     config.cache.download_coordination.enabled = false;
     config.cache.get_ttl = Duration::from_secs(3600);
     config.cache.head_ttl = Duration::from_secs(3600);
-    config.cache.bucket_settings_staleness_threshold = Duration::ZERO;
+    config.cache.bucket_settings_staleness_threshold = rules_staleness;
     config.connection_pool.upstream_overrides.insert(
         mock_host.to_string(),
         UpstreamOverrideConfig {
@@ -255,8 +260,9 @@ async fn start_proxy(
     mock_host: &str,
     consolidate_until: Option<Arc<AtomicBool>>,
     write_cache_enabled: bool,
+    rules_staleness: Duration,
 ) -> Proxy {
-    let config = config_for(dir, mock_host, write_cache_enabled);
+    let config = config_for(dir, mock_host, write_cache_enabled, rules_staleness);
     let cache_manager = Arc::new(CacheManager::new_with_shared_storage(
         config.cache.cache_dir.clone(),
         config.cache.max_cache_size,
@@ -375,6 +381,13 @@ async fn start_proxy(
 }
 
 async fn harness() -> Harness {
+    harness_with_rules_staleness(Duration::ZERO).await
+}
+
+/// [`harness`] with `bucket_settings_staleness_threshold` at `rules_staleness`. At zero every
+/// request finds the rules stale and starts a `cache_rules.json` read, so a zero-budget resolve
+/// (the breaker's HEAD RAM hit) answers only if that read beats tokio's next timer tick.
+async fn harness_with_rules_staleness(rules_staleness: Duration) -> Harness {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mock = MockS3::default();
     let (mock_addr, mock_shutdown) = mock.clone().spawn().await;
@@ -386,9 +399,10 @@ async fn harness() -> Harness {
         &mock_host,
         Some(Arc::clone(&stop_consolidation)),
         true,
+        rules_staleness,
     )
     .await;
-    let b = start_proxy(dir.path(), &mock_host, None, true).await;
+    let b = start_proxy(dir.path(), &mock_host, None, true, rules_staleness).await;
     Harness {
         dir,
         _mock_shutdown: mock_shutdown,
@@ -1427,6 +1441,10 @@ async fn a_no_cache_get_while_open_is_forwarded_without_a_fill() {
     c.finish();
 }
 
+/// The rules staleness the HEAD RAM-hit test runs at: production's default, so its zero-budget
+/// resolve reads rules already in memory.
+const FRESH_RULES: Duration = Duration::from_secs(60);
+
 /// The metadata RAM tier's default `refresh_interval`, which the harness keeps.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -1435,7 +1453,7 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 /// is older than that, the HEAD goes to S3 like every other read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_head_ram_hit_is_served_while_open_until_refresh_interval() {
-    let h = harness().await;
+    let h = harness_with_rules_staleness(FRESH_RULES).await;
     let key = "scn3-head/object.bin";
     h.mock.put(key, "head body");
     let target = format!("/{}", key);

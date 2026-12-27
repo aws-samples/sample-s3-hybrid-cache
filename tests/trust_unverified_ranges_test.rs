@@ -424,10 +424,12 @@ async fn an_xml_error_body_under_an_identity_less_listing_is_refused_with_the_ov
     .expect("the case must finish inside its bound");
 }
 
-/// R15.4: with the override on, a streamed hit from a file that decodes to more bytes than its
-/// identity-less listing names never completes: the client sees a short body.
+/// R15.4: with the override on, a streamed hit from a file that holds more bytes than its
+/// identity-less listing names never completes from that file. The file is uncompressed, so
+/// the stream refuses it before its first byte (its length is not the listing's) and the client
+/// gets S3's bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_over_long_file_under_an_identity_less_listing_never_completes() {
+async fn an_over_long_file_under_an_identity_less_listing_is_never_served() {
     tokio::time::timeout(TEST_BOUND, async {
         let config = config();
         apply_override(&config);
@@ -444,29 +446,483 @@ async fn an_over_long_file_under_an_identity_less_listing_never_completes() {
         let server = fixture.spawn_proxy(stub.clone()).await;
         let served = get(server.addr, key, a, b).await;
         let len = MIB as usize;
-        assert_eq!(
-            served.status,
-            StatusCode::PARTIAL_CONTENT,
-            "fixture: expected a 206 from the over-long file, got {}",
-            served.status
-        );
-        assert_eq!(
-            gets(&stub),
-            0,
-            "fixture: the over-long file was the one streamed"
-        );
+        assert_eq!(served.status, StatusCode::PARTIAL_CONTENT);
+        let from_s3 = gets(&stub);
         assert!(
-            served.broken || served.body.len() < len,
-            "R15.4: A COMPLETE 206 FROM AN OVER-LONG FILE ({} of {} bytes, broken {})",
+            from_s3 >= 1 && !served.broken && served.body == object_bytes(a, b + 1),
+            "R15.4: AN OVER-LONG FILE WAS STREAMED RATHER THAN REFUSED BEFORE ITS FIRST BYTE \
+             ({} of {} bytes, broken {}, S3 GETs {})",
             served.body.len(),
             len,
-            served.broken
+            served.broken,
+            from_s3
         );
     })
     .await
     .expect("the case must finish inside its bound");
 }
 
+/// With the override on, a range a release before 2.3.0 cached with
+/// compression off is listed `None` with no file identity. A 2.x refill of the extent renamed an
+/// LZ4 frame over its file, and no consolidator lists an extent already listed, so the listing
+/// stays `None` over the frame. A streamed slice of it (`serve_range_slice_streaming`) is refused
+/// before any byte: the client gets S3's bytes, and no identity-less listing is left. Red side:
+/// the stream without its length check, which sends the frame's bytes from the slice's offset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_none_listing_over_an_lz4_frame_is_not_streamed_with_the_override_on() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let config = config();
+        apply_override(&config);
+        let key = "test-bucket/override-none-over-frame.bin";
+        let fixture = Fixture::new(config).await;
+        let data = object_bytes(OFF, OFF + MIB);
+        identity_less_listing(&fixture, key, OFF, &data).await;
+        // At the path every writer since before 2.3.0 uses, which the heal resolves.
+        let bin = list_at_sharded_path(&fixture, key).await;
+        let frame =
+            s3_proxy::compression::CompressionHandler::encode_store_mode_frame(&data).unwrap();
+        assert_ne!(
+            frame.len(),
+            data.len(),
+            "fixture: the frame is not the data's length"
+        );
+        std::fs::write(&bin, &frame).unwrap();
+        let (a, b) = (OFF + 1000, OFF + 1000 + 200_000 - 1);
+        let stub = Arc::new(origin(a, b));
+        let server = fixture.spawn_proxy(stub.clone()).await;
+        let served = get(server.addr, key, a, b).await;
+        let frame_slice = &frame[1000..1000 + 200_000];
+        assert!(
+            served.body.is_empty() || served.body[..] != frame_slice[..served.body.len()],
+            "THE FRAME'S BYTES WERE SERVED AS THE OBJECT'S ({} bytes, status {}, broken {}, \
+             S3 GETs {})",
+            served.body.len(),
+            served.status,
+            served.broken,
+            gets(&stub)
+        );
+        assert_eq!(served.status, StatusCode::PARTIAL_CONTENT);
+        assert!(!served.broken, "the response completes");
+        assert_eq!(served.body, object_bytes(a, b + 1), "S3's bytes");
+        assert!(gets(&stub) >= 1, "the refused range is fetched from S3");
+        fixture.invalidate_metadata_cache(key).await;
+        let after = listed(&fixture, key).unwrap_or_default();
+        assert!(
+            after.iter().all(|&(_, _, has_identity)| has_identity),
+            "THE `None` LISTING OVER THE FRAME WAS NOT HEALED: {:?}",
+            after
+        );
+    })
+    .await
+    .expect("the case must finish inside its bound");
+}
+/// The control for `a_none_listing_over_an_lz4_frame_is_not_streamed_with_the_override_on`: the
+/// same listing over the raw bytes it names is streamed from the cache, with no S3 request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_none_listing_over_its_raw_bytes_is_streamed_with_the_override_on() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let config = config();
+        apply_override(&config);
+        let key = "test-bucket/override-none-raw.bin";
+        let fixture = Fixture::new(config).await;
+        let data = object_bytes(OFF, OFF + MIB);
+        identity_less_listing(&fixture, key, OFF, &data).await;
+        assert_eq!(
+            std::fs::metadata(listed_bin(&fixture, key)).unwrap().len(),
+            MIB,
+            "fixture: the raw file is the listing's length"
+        );
+        let (a, b) = (OFF + 1000, OFF + 1000 + 200_000 - 1);
+        let stub = Arc::new(origin(a, b));
+        let server = fixture.spawn_proxy(stub.clone()).await;
+        let served = get(server.addr, key, a, b).await;
+        assert_eq!(served.status, StatusCode::PARTIAL_CONTENT);
+        assert!(!served.broken, "the streamed hit must complete");
+        assert_eq!(served.body, object_bytes(a, b + 1));
+        assert_eq!(
+            gets(&stub),
+            0,
+            "A VALID RAW `None` RANGE WAS NOT SERVED FROM THE CACHE"
+        );
+        assert_eq!(
+            listed(&fixture, key),
+            Some(vec![(OFF, OFF + MIB - 1, false)]),
+            "the valid raw range stays listed"
+        );
+    })
+    .await
+    .expect("the case must finish inside its bound");
+}
+/// Identity-less listings of `extents` in one `.meta`, each over the object's bytes at the sharded
+/// path the heal resolves, as [`identity_less_listing`] and [`list_at_sharded_path`] leave one.
+/// Returns each extent's `.bin`, in `extents` order.
+async fn identity_less_listings_at_sharded_paths(
+    fixture: &Fixture,
+    key: &str,
+    extents: &[(u64, u64)],
+) -> Vec<std::path::PathBuf> {
+    fixture.seed(
+        key,
+        &SeedSpec {
+            extents: extents.to_vec(),
+            etag: ETAG.to_string(),
+            last_modified: LAST_MODIFIED.to_string(),
+            content_length: OBJECT_LEN,
+            stored_expiry: StoredExpiry::Fresh,
+            created_age: Duration::ZERO,
+            is_write_cached: Some(false),
+        },
+    );
+    let ranges_dir = fixture.cache_manager.get_cache_dir().join("ranges");
+    let path = fixture.meta_path(key);
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("the .meta")).unwrap();
+    let mut bins = Vec::new();
+    for listing in doc["ranges"].as_array_mut().expect("ranges") {
+        let listing = listing.as_object_mut().unwrap();
+        listing.remove("file_identity");
+        let (start, end) = (
+            listing["start"].as_u64().unwrap(),
+            listing["end"].as_u64().unwrap(),
+        );
+        let from = ranges_dir.join(listing["file_path"].as_str().unwrap());
+        let to = s3_proxy::disk_cache::get_sharded_path(
+            &ranges_dir,
+            key,
+            &format!("_{start}-{end}.bin"),
+        )
+        .expect("the sharded path");
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::remove_file(&from).expect("fixture: remove the seeded .bin");
+        std::fs::write(&to, object_bytes(start, end + 1)).expect("fixture: write the .bin");
+        listing.insert(
+            "file_path".to_string(),
+            serde_json::Value::String(
+                to.strip_prefix(&ranges_dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        );
+        bins.push((start, to));
+    }
+    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    fixture.invalidate_metadata_cache(key).await;
+    let want: Vec<(u64, u64, bool)> = extents.iter().map(|&(s, e)| (s, e, false)).collect();
+    let mut got = listed(fixture, key).unwrap_or_default();
+    got.sort_unstable();
+    assert_eq!(got, want, "fixture: identity-less listings of every extent");
+    bins.sort_unstable();
+    bins.into_iter().map(|(_, bin)| bin).collect()
+}
+
+/// Two adjacent extents whose union a request over `BUFFERED_OPERATION_BOUND` (8 MiB) spans, so
+/// the request is served by `serve_range_chained_streaming`, and the request's range.
+fn chained_layout() -> ((u64, u64), (u64, u64), (u64, u64)) {
+    let first = (OFF, OFF + 9 * MIB - 1);
+    let second = (OFF + 9 * MIB, OFF + 10 * MIB - 1);
+    (first, second, (OFF + 1000, second.0 + 200_000 - 1))
+}
+
+/// A chained serve opens each extent after the first only once its head
+/// is sent, so a `None` listing over an LZ4 frame there is refused before the head, as the first
+/// extent's stream refuses it: the client gets S3's bytes, never a body cut short of its
+/// `Content-Length`, and the extent is healed. Red side: the chained serve without its pre-head
+/// length check, which sends the first extent's bytes and then ends the body short.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_none_listing_over_an_lz4_frame_after_the_first_chained_extent_is_refused_before_the_head(
+) {
+    tokio::time::timeout(TEST_BOUND, async {
+        let config = config();
+        apply_override(&config);
+        let key = "test-bucket/override-none-over-frame-chained.bin";
+        let fixture = Fixture::new(config).await;
+        let (first, second, (a, b)) = chained_layout();
+        let bins = identity_less_listings_at_sharded_paths(&fixture, key, &[first, second]).await;
+        let data = object_bytes(second.0, second.1 + 1);
+        let frame =
+            s3_proxy::compression::CompressionHandler::encode_store_mode_frame(&data).unwrap();
+        assert_ne!(
+            frame.len(),
+            data.len(),
+            "fixture: the frame is not the data's length"
+        );
+        std::fs::write(&bins[1], &frame).unwrap();
+        let stub = Arc::new(origin(a, b));
+        let server = fixture.spawn_proxy(stub.clone()).await;
+        let served = get(server.addr, key, a, b).await;
+        let from_s3 = gets(&stub);
+        assert!(
+            served.status == StatusCode::PARTIAL_CONTENT
+                && !served.broken
+                && served.body == object_bytes(a, b + 1)
+                && from_s3 >= 1,
+            "A CHAINED SERVE DID NOT ANSWER A `None` EXTENT OVER A FRAME FROM S3 BEFORE ITS \
+             HEAD ({} of {} bytes, status {}, broken {}, S3 GETs {})",
+            served.body.len(),
+            b - a + 1,
+            served.status,
+            served.broken,
+            from_s3
+        );
+        fixture.invalidate_metadata_cache(key).await;
+        let after = listed(&fixture, key).unwrap_or_default();
+        assert!(
+            !after.contains(&(second.0, second.1, false)),
+            "THE `None` LISTING OVER THE FRAME WAS NOT HEALED: {:?}",
+            after
+        );
+    })
+    .await
+    .expect("the case must finish inside its bound");
+}
+/// The control for
+/// `a_none_listing_over_an_lz4_frame_after_the_first_chained_extent_is_refused_before_the_head`:
+/// the same listings over the raw bytes they name are chained from the cache, with no S3 request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chained_serve_of_none_listings_over_their_raw_bytes_is_served_with_the_override_on() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let config = config();
+        apply_override(&config);
+        let key = "test-bucket/override-none-raw-chained.bin";
+        let fixture = Fixture::new(config).await;
+        let (first, second, (a, b)) = chained_layout();
+        identity_less_listings_at_sharded_paths(&fixture, key, &[first, second]).await;
+        let stub = Arc::new(origin(a, b));
+        let server = fixture.spawn_proxy(stub.clone()).await;
+        let served = get(server.addr, key, a, b).await;
+        assert_eq!(served.status, StatusCode::PARTIAL_CONTENT);
+        assert!(!served.broken, "the chained hit must complete");
+        assert_eq!(served.body, object_bytes(a, b + 1));
+        assert_eq!(
+            gets(&stub),
+            0,
+            "VALID RAW `None` EXTENTS WERE NOT CHAINED FROM THE CACHE"
+        );
+    })
+    .await
+    .expect("the case must finish inside its bound");
+}
+/// A store-mode frame of a prefix of `data` exactly `data.len()` bytes long, starting with the
+/// LZ4 frame magic: the shape of a frame a 2.x refill with compression on can write over a raw
+/// range of that length. The prefix leaves out the frame's overhead (15 bytes plus 4 per 64 KiB
+/// block), found by encoding.
+fn frame_of_its_own_length(data: &[u8]) -> Vec<u8> {
+    let encode = |m: usize| {
+        s3_proxy::compression::CompressionHandler::encode_store_mode_frame(&data[..m]).unwrap()
+    };
+    let mut prefix = data.len() - 19;
+    let mut frame = encode(prefix);
+    for _ in 0..8 {
+        if frame.len() == data.len() {
+            break;
+        }
+        prefix = data.len() - (frame.len() - prefix);
+        frame = encode(prefix);
+    }
+    assert!(
+        frame.len() == data.len() && frame.starts_with(&LZ4_FRAME_MAGIC) && frame != data,
+        "fixture: a frame of exactly the listed length, starting with the magic"
+    );
+    frame
+}
+const LZ4_FRAME_MAGIC: [u8; 4] = [0x04, 0x22, 0x4D, 0x18];
+/// Release 3.1.1: with the override on, a `None` listing with no file identity over an LZ4 frame
+/// of exactly its listed length passes the length check, and is refused because its file starts
+/// as a frame: on a streamed slice (`serve_range_slice_streaming`) and on the whole extent (the
+/// exact-extent streamed hit). The client gets S3's bytes, and no identity-less listing is left.
+/// Red side: the stream without its magic test, which sends the frame's bytes. Vacuity traps:
+/// an adjacent value (the raw control, `a_none_listing_over_its_raw_bytes_is_streamed_with_the_override_on`,
+/// which is served from the cache); a fixture that never reaches the guard (a frame of another
+/// length, refused by the length check, or a listing with an identity or at byte 0, refused
+/// upstream; the fixture asserts the frame's length and the listing's shape).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_none_listing_over_a_frame_of_its_own_length_is_not_streamed_with_the_override_on() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let mut failures = Vec::new();
+        for (shape, (a, b)) in [
+            ("slice", (OFF + 1000, OFF + 1000 + 200_000 - 1)),
+            ("whole", (OFF, OFF + MIB - 1)),
+        ] {
+            let config = config();
+            apply_override(&config);
+            let key = format!("test-bucket/override-none-over-own-length-frame-{shape}.bin");
+            let fixture = Fixture::new(config).await;
+            let data = object_bytes(OFF, OFF + MIB);
+            identity_less_listing(&fixture, &key, OFF, &data).await;
+            let bin = list_at_sharded_path(&fixture, &key).await;
+            let frame = frame_of_its_own_length(&data);
+            std::fs::write(&bin, &frame).unwrap();
+            let stub = Arc::new(origin(a, b));
+            let server = fixture.spawn_proxy(stub.clone()).await;
+            let served = get(server.addr, &key, a, b).await;
+            let from_s3 = gets(&stub);
+            fixture.invalidate_metadata_cache(&key).await;
+            let after = listed(&fixture, &key).unwrap_or_default();
+            let at = (a - OFF) as usize;
+            let frame_bytes = !served.body.is_empty()
+                && frame.get(at..at + served.body.len()) == Some(&served.body[..]);
+            if !(served.status == StatusCode::PARTIAL_CONTENT
+                && !served.broken
+                && served.body == object_bytes(a, b + 1)
+                && from_s3 >= 1
+                && after.iter().all(|&(_, _, has_identity)| has_identity))
+            {
+                failures.push(format!(
+                    "{shape}: A `None` LISTING OVER A FRAME OF ITS OWN LENGTH WAS NOT ANSWERED FROM \
+                     S3 ({} bytes, the frame's: {frame_bytes}, status {}, broken {}, S3 GETs \
+                     {from_s3}, listed after {:?})",
+                    served.body.len(),
+                    served.status,
+                    served.broken,
+                    after
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    })
+    .await
+    .expect("the case must finish inside its bound");
+}
+/// Release 3.1.1: a chained serve's later extent listed `None` with no file identity over an LZ4
+/// frame of exactly its listed length is refused before the head, as the first extent's stream
+/// refuses it: the client gets S3's bytes, never the frame's or a body cut short, and the extent
+/// is healed. Red side: the chained serve's pre-head check without its magic test, which sends
+/// the frame's bytes as the second extent's. Vacuity traps: an adjacent value (the raw control,
+/// `a_chained_serve_of_none_listings_over_their_raw_bytes_is_served_with_the_override_on`); a
+/// fixture that never reaches the guard (a request small enough to be buffered or served by one
+/// slice stream; the request is over `BUFFERED_OPERATION_BOUND` and spans both extents).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_none_listing_over_a_frame_of_its_own_length_after_the_first_chained_extent_is_refused_before_the_head(
+) {
+    tokio::time::timeout(TEST_BOUND, async {
+        let config = config();
+        apply_override(&config);
+        let key = "test-bucket/override-none-over-own-length-frame-chained.bin";
+        let fixture = Fixture::new(config).await;
+        let (first, second, (a, b)) = chained_layout();
+        let bins = identity_less_listings_at_sharded_paths(&fixture, key, &[first, second]).await;
+        let frame = frame_of_its_own_length(&object_bytes(second.0, second.1 + 1));
+        std::fs::write(&bins[1], &frame).unwrap();
+        let stub = Arc::new(origin(a, b));
+        let server = fixture.spawn_proxy(stub.clone()).await;
+        let served = get(server.addr, key, a, b).await;
+        let from_s3 = gets(&stub);
+        let split = (second.0 - a) as usize;
+        let frame_bytes = served.body.len() > split
+            && frame.get(..served.body.len() - split) == Some(&served.body[split..]);
+        assert!(
+            served.status == StatusCode::PARTIAL_CONTENT
+                && !served.broken
+                && served.body == object_bytes(a, b + 1)
+                && from_s3 >= 1,
+            "A CHAINED SERVE DID NOT ANSWER A `None` EXTENT OVER A FRAME OF ITS OWN LENGTH FROM S3 \
+             ({} of {} bytes, the frame's after the first extent: {frame_bytes}, status {}, \
+             broken {}, S3 GETs {})",
+            served.body.len(),
+            b - a + 1,
+            served.status,
+            served.broken,
+            from_s3
+        );
+        fixture.invalidate_metadata_cache(key).await;
+        let after = listed(&fixture, key).unwrap_or_default();
+        assert!(
+            !after.contains(&(second.0, second.1, false)),
+            "THE `None` LISTING OVER THE FRAME WAS NOT HEALED: {:?}",
+            after
+        );
+    })
+    .await
+    .expect("the case must finish inside its bound");
+}
+/// What the magic test costs a raw range whose own bytes start as an LZ4 frame, such as a whole
+/// `.lz4` object: with the override on, its `None` listing with no file identity is refused once,
+/// S3 answers the read, and the refill is listed with an identity, so the next read is served
+/// from the cache. One S3 GET in all. Vacuity traps: an adjacent value (a raw range that does not
+/// start with the magic, the other control, served with no S3 GET); a fixture that never reaches
+/// the guard (a listing with an identity, or bytes that do not start with the magic; the fixture
+/// asserts both, and that the file is the listed length).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_raw_none_range_that_starts_as_a_frame_is_refused_once_then_served_from_the_cache_with_the_override_on(
+) {
+    tokio::time::timeout(TEST_BOUND, async {
+        let config = config();
+        apply_override(&config);
+        let key = "test-bucket/override-none-raw-magic.bin";
+        let fixture = Fixture::new(config).await;
+        let mut data = object_bytes(OFF, OFF + MIB);
+        data[..4].copy_from_slice(&LZ4_FRAME_MAGIC);
+        identity_less_listing(&fixture, key, OFF, &data).await;
+        let bin = list_at_sharded_path(&fixture, key).await;
+        assert_eq!(
+            std::fs::read(&bin).unwrap(),
+            data,
+            "fixture: the raw bytes, starting with the magic, at the listed length"
+        );
+        let (a, b) = (OFF, OFF + MIB - 1);
+        let stub = Arc::new(
+            StubS3Client::new().with_default(
+                StubResponse::with_status(StatusCode::PARTIAL_CONTENT)
+                    .with_body(Bytes::from(data.clone()))
+                    .with_header("etag", ETAG)
+                    .with_header("last-modified", LAST_MODIFIED)
+                    .with_header("content-length", MIB.to_string())
+                    .with_header("content-range", format!("bytes {}-{}/{}", a, b, OBJECT_LEN)),
+            ),
+        );
+        let server = fixture.spawn_proxy(stub.clone()).await;
+        let first = get(server.addr, key, a, b).await;
+        let after_first = gets(&stub);
+        // The refill's journal entry is folded once it is written.
+        let consolidator = fixture
+            .cache_manager
+            .get_journal_consolidator()
+            .await
+            .expect("journal consolidator must be configured");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let relisted = loop {
+            let _ = consolidator.consolidate_object(key).await;
+            fixture.invalidate_metadata_cache(key).await;
+            let now = listed(&fixture, key);
+            if now == Some(vec![(a, b, true)]) || tokio::time::Instant::now() >= deadline {
+                break now;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let second = get(server.addr, key, a, b).await;
+        let after_second = gets(&stub);
+        assert_eq!(
+            (
+                first.status,
+                first.broken,
+                first.body == data,
+                after_first,
+                relisted,
+                second.status,
+                second.broken,
+                second.body == data,
+                after_second
+            ),
+            (
+                StatusCode::PARTIAL_CONTENT,
+                false,
+                true,
+                1,
+                Some(vec![(a, b, true)]),
+                StatusCode::PARTIAL_CONTENT,
+                false,
+                true,
+                1
+            ),
+            "A RAW RANGE STARTING AS A FRAME WAS NOT REFUSED ONCE AND THEN SERVED FROM THE CACHE: \
+             (first read's status, broken, the object's bytes, S3 GETs after it, the listing \
+             after the refill, second read's status, broken, the object's bytes, S3 GETs after it)"
+        );
+    })
+    .await
+    .expect("the case must finish inside its bound");
+}
 /// Another version's bytes for one listed extent: what a fill of that version renamed over the
 /// version-independent `.bin` path.
 fn other_version_bytes() -> Vec<u8> {

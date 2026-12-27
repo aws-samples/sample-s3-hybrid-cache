@@ -45,7 +45,7 @@ T30_BINS=""
 T30_CV="$(dv_cache_volume_why)"
 T30_POLLS=30; [[ -n "$T30_CV" ]] && T30_POLLS=0
 for _ in $(seq 1 "$T30_POLLS"); do
-    T30_META=$(find_cache_meta "t30-crt.bin" | head -1)
+    T30_META=$(dv_meta_seen "t30-crt.bin")
     T30_BINS=$(find_cache_bins "t30-crt.bin")
     [[ -n "$T30_META" && -n "$T30_BINS" ]] && break
     sleep 0.5

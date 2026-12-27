@@ -29,9 +29,19 @@ pub(crate) const DELETE_RESULT_BOUND: u64 = 4 << 20;
 /// The cache-key prefix for a request addressed to a bucket root: the bucket for
 /// path-style (`/bucket`) and virtual-hosted (`/` on `bucket.s3...`) requests, or the
 /// access-point alias. `None` when the request path names more than a bucket, which is
-/// not a DeleteObjects or form POST target.
+/// not a DeleteObjects or form POST target. The host is the one the write invalidates
+/// under ([`crate::origin_identity::write_invalidation_host`]). A path the proxy sends to S3
+/// uncached (`//bucket` or `/bucket%2F`, to any host) is read as Amazon S3 reads it
+/// ([`crate::cache::CacheManager::s3_reading_cache_key`]), so a DeleteObjects through it
+/// invalidates the keys S3 deletes.
 pub(crate) fn bucket_cache_prefix(path: &str, host: &str) -> Option<String> {
-    let key = crate::cache::CacheManager::generate_cache_key(path, Some(host));
+    use crate::cache::CacheManager;
+    let host = crate::origin_identity::write_invalidation_host(host);
+    let key = if CacheManager::is_uncacheable_request_spelling(path, Some(&host)) {
+        CacheManager::s3_reading_cache_key(path, Some(&host))
+    } else {
+        CacheManager::generate_cache_key(path, Some(&host))
+    };
     let prefix = key.trim_end_matches('/');
     if prefix.is_empty() || prefix.contains('/') {
         return None;
@@ -925,6 +935,36 @@ mod tests {
         );
         assert_eq!(bucket_cache_prefix("/bkt/key", "s3.amazonaws.com"), None);
         assert_eq!(bucket_cache_prefix("/", "s3.amazonaws.com"), None);
+        // Every path-style spelling of the bucket root S3 accepts names the bucket.
+        for path in ["//bkt", "//bkt/", "/%2Fbkt", "/bkt%2F"] {
+            assert_eq!(
+                bucket_cache_prefix(path, "s3.us-west-2.amazonaws.com").as_deref(),
+                Some("bkt"),
+                "{}",
+                path
+            );
+        }
+        assert_eq!(bucket_cache_prefix("///bkt", "s3.amazonaws.com"), None);
+        assert_eq!(bucket_cache_prefix("/bkt%2Fkey", "s3.amazonaws.com"), None);
+        // Through a store that is not Amazon S3, a bucket-root spelling sent uncached is read
+        // as S3 reads it, so `POST //bkt?delete` invalidates the keys it deletes.
+        for path in ["//bkt", "//bkt/", "/%2Fbkt", "/bkt%2F"] {
+            assert_eq!(
+                bucket_cache_prefix(path, "minio.example.com:9000").as_deref(),
+                Some("bkt"),
+                "{}",
+                path
+            );
+        }
+        assert_eq!(
+            bucket_cache_prefix("/bkt", "minio.example.com:9000").as_deref(),
+            Some("bkt")
+        );
+        // A virtual-hosted host with an uppercase letter names the lowercase bucket.
+        assert_eq!(
+            bucket_cache_prefix("/", "Bkt.s3.us-west-2.amazonaws.com").as_deref(),
+            Some("bkt")
+        );
         // The candidate keys match what a GET produces in both addressing styles.
         let key = &canonical_cache_key("bkt", "a b");
         assert_eq!(

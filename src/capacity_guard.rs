@@ -189,7 +189,7 @@ const DANGER_BAND_UNREADABLE_SKIP_REASON: &str = "disk_danger_band_unreadable";
 /// | P4 | production full-object GET publication | `CacheManager::store_full_object_as_range_witnessed` | **yes** — [`PublicationPath::P4FullObjectStore`] |
 /// | P5 | range GET-miss fill, incl. gap-repair partial fill | `DiskCacheManager::store_range_shared_witnessed` | **yes, transitively** via P1; it calls `prepare_range_store` and then publishes, with no write of its own |
 /// | P6 | page-widened publication | `handle_widened_suffix_response`, `fetch_and_cache_page_missing_ranges` | **yes, transitively** via P5, so P1 |
-/// | P7 | write-through PUT, buffered + streaming | `store_put_as_write_cached_range_with_ttl`, `open_write_cache_sink` | pre-existing `disk_safety_refusal`; the streaming half also passes through P3a |
+/// | P7 | write-through PUT, buffered + streaming | `store_put_as_write_cached_range_guarded`, `open_write_cache_sink` | pre-existing `disk_safety_refusal`; the streaming half also passes through P3a |
 /// | P8 | `UploadPart` streaming | `finalize_and_record_cached_part` → `begin_incremental_part_write` | **yes** — same boundary as P3c |
 /// | P9a | `CompleteMultipartUpload`, production | `SignedPutHandler::finalize_multipart_upload` | **no, and nothing to guard.** It renames already-published part files into `ranges/` and writes a `.meta`; it publishes no new data bytes, so there is no incoming figure to admit. The bytes were admitted at P8 |
 ///
@@ -1672,7 +1672,7 @@ mod tests {
     /// module.
     ///
     /// Mechanical, in the shape of `staged_fold::tests::no_decision_path_reads_the_fold`:
-    /// a variant that exists but is never named at a boundary is decoration, and the U4
+    /// a variant that exists but is never named at a boundary is decoration, and the guard's
     /// inventory's whole value is that the covered set is checkable rather than claimed.
     /// Removing the guard call from any one of the four boundaries reds this.
     #[test]

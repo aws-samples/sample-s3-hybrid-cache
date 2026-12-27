@@ -44,7 +44,7 @@ async fn test_no_cache_allows_response_caching_for_cacheable_ops() {
     let path = "/my-bucket/my-object";
     let query_params: HashMap<String, String> = HashMap::new();
 
-    let (should_bypass, op_type, _) = HttpProxy::should_bypass_cache(path, &query_params);
+    let (should_bypass, op_type, _) = HttpProxy::should_bypass_cache(path, &query_params, None);
 
     // GetObject should NOT be a non-cacheable operation
     assert!(!should_bypass, "GetObject should be a cacheable operation");
@@ -109,7 +109,7 @@ async fn test_no_cache_does_not_cache_non_cacheable_ops() {
     let mut list_params = HashMap::new();
     list_params.insert("list-type".to_string(), "2".to_string());
 
-    let (should_bypass, op_type, _) = HttpProxy::should_bypass_cache("/bucket", &list_params);
+    let (should_bypass, op_type, _) = HttpProxy::should_bypass_cache("/bucket", &list_params, None);
     assert!(
         should_bypass,
         "ListObjects should be a non-cacheable operation"
@@ -124,7 +124,8 @@ async fn test_no_cache_does_not_cache_non_cacheable_ops() {
     let mut acl_params = HashMap::new();
     acl_params.insert("acl".to_string(), "".to_string());
 
-    let (should_bypass, op_type, _) = HttpProxy::should_bypass_cache("/bucket/key", &acl_params);
+    let (should_bypass, op_type, _) =
+        HttpProxy::should_bypass_cache("/bucket/key", &acl_params, None);
     assert!(
         should_bypass,
         "GetObjectAcl should be a non-cacheable operation"
@@ -235,7 +236,7 @@ async fn test_no_store_prevents_caching_for_all_operations() {
     let path = "/my-bucket/my-object";
     let query_params: HashMap<String, String> = HashMap::new();
 
-    let (is_non_cacheable_op, _, _) = HttpProxy::should_bypass_cache(path, &query_params);
+    let (is_non_cacheable_op, _, _) = HttpProxy::should_bypass_cache(path, &query_params, None);
 
     // GetObject is cacheable
     assert!(!is_non_cacheable_op, "GetObject should be cacheable");

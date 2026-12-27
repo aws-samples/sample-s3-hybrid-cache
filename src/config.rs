@@ -78,18 +78,17 @@ pub(crate) mod duration_serde {
             .map_err(|e| format!("Failed to parse number '{}': {}", num_str, e))?;
 
         let duration = match unit {
-            "s" | "sec" | "secs" | "second" | "seconds" => Duration::from_secs_f64(value),
-            "m" | "min" | "mins" | "minute" | "minutes" => Duration::from_secs_f64(value * 60.0),
-            "h" | "hr" | "hrs" | "hour" | "hours" => Duration::from_secs_f64(value * 3600.0),
-            "d" | "day" | "days" => Duration::from_secs_f64(value * 86400.0),
-            "ms" | "millis" | "millisecond" | "milliseconds" => {
-                Duration::from_secs_f64(value / 1000.0)
-            }
-            "" => Duration::from_secs_f64(value), // Default to seconds if no unit
+            "s" | "sec" | "secs" | "second" | "seconds" => value,
+            "m" | "min" | "mins" | "minute" | "minutes" => value * 60.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => value * 3600.0,
+            "d" | "day" | "days" => value * 86400.0,
+            "ms" | "millis" | "millisecond" | "milliseconds" => value / 1000.0,
+            "" => value, // Default to seconds if no unit
             _ => return Err(format!("Unknown duration unit: {}", unit)),
         };
-
-        Ok(duration)
+        // `from_secs_f64` panics above about 1.8e19 s; a value that large is an error.
+        Duration::try_from_secs_f64(duration)
+            .map_err(|e| format!("Duration '{}' is out of range: {}", s, e))
     }
 }
 
@@ -2059,8 +2058,9 @@ pub struct CacheConfig {
     /// no identity may hold another object version's bytes, so by default such a range is
     /// refused and fetched again from S3. `true` is for deployments whose objects are never
     /// overwritten in place outside the proxy, keeping a cache volume a 2.x release populated
-    /// warm. It never switches off the stored-error-reply check, the offset-0 rule, the RAM
-    /// tier's listing check, or the retirement of another version's fills. Global.
+    /// warm. It never switches off the stored-error-reply check, the offset-0 rule, the refusal
+    /// of a range whose file name two keys can share (a 64-hex-character name), the RAM tier's
+    /// listing check, or the retirement of another version's fills. Global.
     #[serde(default)]
     pub trust_unverified_ranges: bool,
     /// How long cached bucket settings are considered fresh before re-reading from disk (default: 60s)
@@ -4721,6 +4721,25 @@ pub(crate) mod tests {
         assert_eq!(set.local_state_dir, PathBuf::from("/var/lib/p"));
     }
 
+    /// A duration too large for `Duration` is an error, not a panic, in every unit.
+    #[test]
+    fn parse_duration_overflow_is_an_error() {
+        for s in [
+            "99999999999999999999s",
+            "99999999999999999999",
+            "99999999999999999999m",
+            "99999999999999999999d",
+        ] {
+            assert!(
+                duration_serde::parse_duration(s).is_err(),
+                "{s} must be rejected"
+            );
+        }
+        assert_eq!(
+            duration_serde::parse_duration("90s").unwrap(),
+            Duration::from_secs(90)
+        );
+    }
     #[test]
     fn test_duration_parsing_seconds() {
         let yaml = r#"

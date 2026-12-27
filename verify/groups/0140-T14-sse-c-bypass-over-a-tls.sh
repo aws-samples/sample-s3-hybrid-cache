@@ -191,7 +191,7 @@ else
     T14_CTRL_META=""
     if [[ -d "$CACHE_DIR/metadata" ]]; then
         for _ in $(seq 1 20); do
-            T14_CTRL_META=$(t14_find metadata meta "t14-control.txt")
+            T14_CTRL_META=$(dv_meta_seen "t14-control.txt" "$T14_BUCKET")
             [[ -n "$T14_CTRL_META" ]] && break
             sleep 1
         done

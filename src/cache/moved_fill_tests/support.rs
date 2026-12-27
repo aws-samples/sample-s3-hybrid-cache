@@ -56,9 +56,30 @@ impl StoreResponseExt for CacheManager {
     }
 }
 
-pub(super) use super::common::{
-    put_through_write_cache, seed_validation_metadata, StoredObjectRead,
-};
+pub(super) use super::common::{seed_validation_metadata, StoredObjectRead};
+/// Cache an object the way a real client PUT does, for tests that mean "a write-through PUT
+/// happened": the production order of `SignedPutHandler`'s buffered path, `invalidate_for_write`
+/// (which stamps the key's write-order marker) and then the guarded store the binary calls.
+/// `etag` and `last_modified` come off `metadata`; `content_type` comes off `headers`.
+pub(super) async fn put_through_write_cache(
+    cache_manager: &CacheManager,
+    cache_key: &str,
+    data: &[u8],
+    headers: HashMap<String, String>,
+    metadata: CacheMetadata,
+    response_headers: HashMap<String, String>,
+) -> Result<()> {
+    cache_manager
+        .put_after_invalidate_for_test(
+            cache_key,
+            data,
+            metadata.etag.clone(),
+            metadata.last_modified.clone(),
+            headers.get("content-type").cloned(),
+            response_headers,
+        )
+        .await
+}
 
 /// A range fill the way the request path makes one, for the moved tests that seed ranges
 /// directly: `prepare_range_store`, a captured witness and `PreparedRangeFill::finish`

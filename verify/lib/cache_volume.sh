@@ -65,6 +65,46 @@ find_cache_meta() {
         | grep "$encoded_fragment" || true
 }
 
+# dv_meta_path KEY_FRAGMENT [NAMESPACE] — the exact path of the fragment's .meta, metadata/{NAMESPACE}/{XX}/{YYY}/{file}, as
+# get_sharded_path (src/disk_cache.rs) names it for the object key ${RUN_ID}/KEY_FRAGMENT (normalised as scoped_key_pattern
+# normalises it). NAMESPACE is $BUCKET unless given. lib/shardpath.py computes it; empty when it cannot.
+dv_meta_path() {
+    python3 "${DV_ROOT}/lib/shardpath.py" "$CACHE_DIR/metadata" "${2:-$BUCKET}" "${RUN_ID}/${1#"${RUN_ID}"/}" .meta 2>/dev/null || true
+}
+# dv_meta_seen KEY_FRAGMENT [NAMESPACE] — prints dv_meta_path's path when a stat of it succeeds, else nothing. A wait for a
+# cache file looks its exact path up rather than walking the tree: the test client may answer a directory listing from its
+# attribute cache for up to acdirmax (60 s), so a find can miss a shard directory created after the cached listing for a whole
+# wait, while a lookup of a name the client holds no entry for (lookupcache=pos caches no negative entry) asks the server.
+dv_meta_seen() {
+    local p
+    p=$(dv_meta_path "$@")
+    [[ -n "$p" ]] && stat "$p" > /dev/null 2>&1 && printf '%s\n' "$p"
+    return 0
+}
+# dv_bin_seen KEY_FRAGMENT START END [NAMESPACE] — the same for the range file of bytes START-END,
+# ranges/{NAMESPACE}/{XX}/{YYY}/{file}_{START}-{END}.bin: printed when a stat of it succeeds, else nothing.
+dv_bin_seen() {
+    local p
+    p=$(python3 "${DV_ROOT}/lib/shardpath.py" "$CACHE_DIR/ranges" "${4:-$BUCKET}" "${RUN_ID}/${1#"${RUN_ID}"/}" "_${2}-${3}.bin" 2>/dev/null) || p=""
+    [[ -n "$p" ]] && stat "$p" > /dev/null 2>&1 && printf '%s\n' "$p"
+    return 0
+}
+# dv_meta_bins KEY_FRAGMENT [NAMESPACE] — the range files the fragment's .meta lists (ranges[].file_path, relative to ranges/),
+# each printed when a stat of it succeeds. Nothing when the .meta is not at its exact path or does not parse.
+dv_meta_bins() {
+    local m
+    m=$(dv_meta_seen "$@")
+    [[ -n "$m" ]] || return 0
+    python3 -c 'import json, os, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+for r in d.get("ranges") or []:
+    f = r.get("file_path") or ""
+    if f and os.path.exists(os.path.join(sys.argv[2], f)):
+        print(os.path.join(sys.argv[2], f))' "$m" "$CACHE_DIR/ranges" 2>/dev/null || true
+}
 # dv_ci_secs: consolidation_interval in seconds from the shared fleet config, 5 when unreadable.
 dv_ci_secs() {
     local raw
@@ -73,14 +113,14 @@ dv_ci_secs() {
     raw="${raw%s}"
     [[ "$raw" =~ ^[0-9]+$ ]] && (( raw > 0 )) && echo "$raw" || echo 5
 }
-# dv_wait_meta KEY_FRAGMENT BOUND_SECS — a POSITIVE wait for the fragment's .meta, polled every
-# 2 s. Prints "<path>|<seconds waited>"; an empty path means the bound passed without one. Each
+# dv_wait_meta KEY_FRAGMENT BOUND_SECS — a POSITIVE wait for the fragment's .meta at its exact path
+# (dv_meta_seen), polled every 2 s. Prints "<path>|<seconds waited>"; an empty path means the bound passed without one. Each
 # caller decides what that means: most read it as APPARATUS, and T77e reads FAIL past 150 s.
 dv_wait_meta() {
     local t0 m=""
     t0=$(date +%s)
     while true; do
-        m=$(find_cache_meta "$1" | head -1)
+        m=$(dv_meta_seen "$1")
         [[ -n "$m" ]] && break
         (( $(date +%s) - t0 >= $2 )) && break
         sleep 2

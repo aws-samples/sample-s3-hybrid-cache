@@ -152,10 +152,12 @@ impl Fixture {
     }
 }
 
+const HEAD_LAST_MODIFIED: &str = "Thu, 01 Jan 2099 00:00:00 GMT";
 fn head_response(etag: &str) -> CacheMetadata {
     CacheMetadata {
         etag: etag.to_string(),
-        last_modified: LAST_MODIFIED.to_string(),
+        // Later than the stored version's, so a HEAD naming another ETag is the newer version.
+        last_modified: HEAD_LAST_MODIFIED.to_string(),
         content_length: OBJECT_LEN,
         part_number: None,
         cache_control: None,

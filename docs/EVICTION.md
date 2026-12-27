@@ -339,6 +339,12 @@ cycle's in-cycle and idle checks use the last figure of any age and never recomp
 `metrics.collection_interval`, and those decisions use its result too. The recomputation a pass
 makes once it holds the eviction lock always starts fresh, so the pass never sizes itself from a
 figure taken before the lock.
+On a proxy taking no writes, the metrics collection's recomputation is the only scheduled one. The
+figure the in-cycle and idle checks read there is at most one `metrics.collection_interval` plus
+one recomputation old, while each collection finishes inside its interval. Counting the write ledger for `write_cache.ledger_entries` runs on a task
+of its own, so a slow count does not delay that recomputation. A `/metrics` scrape reports an
+upload or a removal one recomputation later; see
+[The endpoint](METRICS_REFERENCE.md#the-endpoint).
 
 ### How the fleet shares the work
 
@@ -407,7 +413,7 @@ left behind by a failed unlink. Empty parent directories are then removed recurs
 Other removals, an invalidation for example, leave their empty directories in place.
 The size fold removes those: on each visit of a shard it removes a
 leaf directory under `ranges/` or `metadata/` that has been empty for at least an hour, then the
-shard's directory if that is empty (`cache.empty_shard_dirs_removed_total`).
+shard's directory if that is empty and as old (`cache.empty_shard_dirs_removed_total`).
 The size fold also visits every shard that has a record under `metadata/_shard_state/checkpoints/`,
 including one whose cached data is all gone, for example because its bucket was removed. Such a
 shard records 0 bytes. Once no write-ledger directory, write-cache credit or removal debit names
@@ -694,9 +700,12 @@ proxy subtracts a record from both figures until a recomputation of that shard, 
 removal, installs. The removing proxy also subtracts its removals not yet recorded, so its own
 next pass sees them at once. Records are matched to recomputations by time, so a clock
 difference between proxies shifts each match by that difference. A proxy drops a record after
-recomputing its shard, or after 24 hours 15 minutes (the fold's 24-hour freshness bound plus its
-15-minute shard lease). A document whose every record is more than twice that age, left by a
-proxy that stopped, is removed by the next proxy that reads it. Admission's staged range budget
+recomputing its shard. It also drops a record older than 24 hours 15 minutes (the fold's 24-hour
+freshness bound plus its 15-minute shard lease) once every shard has been recomputed since. A
+document left by a proxy that stopped is removed by the next proxy that reads it, once it is
+more than twice that age and each record's shard has been recomputed since the removal, or
+every shard has, or the record's shard has no staged bytes recorded for it to subtract from.
+Admission's staged range budget
 does not subtract removals; it reads the checkpoint figure. A fleet that still runs 3.0.3
 proxies also exchanges count reclaims through `metadata/_shard_state/eviction_reclaims/`, as
 [During a rolling upgrade to 3.0.4](UPGRADING.md#during-a-rolling-upgrade-to-304) describes.
@@ -784,7 +793,7 @@ What this means for an operator:
   read, deleted or replaced it records the removal. It does so at its next consolidation cycle,
   normally within one `cache.shared_storage.consolidation_interval` (default `5s`), and its own
   passes subtract the removal at once. A proxy that restarts loses the removals it had not yet
-  recorded, and their shards wait for the periodic rotation, up to about 24 hours. A pass sized
+  recorded, and their shards wait for the periodic rotation, up to about 24 hours while a proxy runs. A pass sized
   meanwhile can take staged bytes below its target by up to those bytes, removing unread uploads
   it did not need to. The cost is lost unread uploads, never wrong bytes served.
 

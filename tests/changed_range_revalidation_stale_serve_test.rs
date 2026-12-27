@@ -30,9 +30,14 @@
 //!    leaves `created_at` untouched, so after one refresh under a tightened
 //!    `get_ttl` an entry sits stored-fresh and live-expired *permanently*.
 //!
-//! # What today's code does
+//! # What the code did when this file was written
 //!
-//! There is no `206` arm. The branch handles `304`, `200`, and `403`/`401`, and
+//! Every revalidation answer now goes through `HttpProxy::act_on_revalidation_answer`,
+//! which removes the whole cached object when the answer names another ETag, and no arm
+//! removes a single range (`remove_invalidated_range` is deleted). The rest of this section
+//! describes the earlier code the tests were first run against.
+//!
+//! There was no `206` arm. The branch handles `304`, `200`, and `403`/`401`, and
 //! everything else falls into a generic "unexpected status" arm. A changed object
 //! answering a request that carries `Range` replies **`206`**, not `200` — so the
 //! ordinary changed-object case for a range revalidation lands in the arm written
@@ -72,7 +77,7 @@
 //! [`range_get`]'s docs.
 //!
 //! So R3.5's final clause — "it SHALL NOT pass the old complete overlap to a
-//! helper that can serve it" — is violated today, on a multi-extent overlap,
+//! helper that can serve it" — was violated then, on a multi-extent overlap,
 //! which is simply what any sequential reader leaves behind.
 //!
 //! # Why the assertions are built the way they are
@@ -727,7 +732,7 @@ async fn changed_200_range_revalidation_must_not_serve_stale_cached_bytes() {
 /// changed-`206` path re-serves cached bytes. **They passed.** That refutes the
 /// hypothesis as stated, and the reason matters more than the verdict.
 ///
-/// The "unexpected status" arm calls `remove_invalidated_range` for
+/// The "unexpected status" arm (since removed) called `remove_invalidated_range` for
 /// `overlap.cached_ranges[0]` *before* handing the stale `overlap` to
 /// `forward_range_request_to_s3`. That deletes the `.bin`. So although
 /// `missing_ranges.is_empty()` is still true and the cache-serve short-circuit

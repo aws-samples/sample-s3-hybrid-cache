@@ -36,6 +36,9 @@ use s3_proxy::config::Config;
 use s3_proxy::disk_cache::DiskCacheManager;
 use s3_proxy::journal_manager::{JournalEntry, JournalOperation};
 use tempfile::TempDir;
+#[path = "common/proxy_rig.rs"]
+mod proxy_rig;
+use proxy_rig::{Rig, RigOptions, AUTH};
 
 static PROCESS_IO: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -325,20 +328,39 @@ fn io_field(name: &str) -> u64 {
         .and_then(|v| v.trim().parse().ok())
         .expect("field in /proc/self/io")
 }
-/// A cached object for `key`: a `.meta` and one range file, as a write-through PUT leaves them.
-async fn seed_entry(cm: &Arc<CacheManager>, key: &str) {
-    cm.store_put_as_write_cached_range(
-        key,
-        &[7u8; 4096],
-        "\"5c1f3b0e8a7d4c2b\"".to_string(),
-        "Tue, 24 Nov 2026 09:00:00 GMT".to_string(),
-        Some("application/octet-stream".to_string()),
-        HashMap::new(),
-    )
-    .await
-    .expect("seed a cached entry");
+/// A proxy with no consolidation cycle, so its background tasks write nothing into a measured
+/// window: a PUT's `.meta` is written directly, not through a journal fold.
+async fn put_rig() -> Rig {
+    let rig = Rig::new(RigOptions {
+        consolidate: false,
+        ..RigOptions::default()
+    })
+    .await;
+    rig.mock.set_write_reply(Some((200, "")));
+    rig.mock.set_write_etag(Some("\"5c1f3b0e8a7d4c2b\""));
+    rig
+}
+/// A cached object at `raw_path`: a `.meta` and one range file, as a write-through PUT leaves
+/// them (a signed PUT through the rig's proxy, the path the shipped binary takes).
+async fn seed_entry(rig: &Rig, raw_path: &str) {
+    let (status, body) = rig
+        .send_body(
+            "PUT",
+            raw_path,
+            &[("authorization", AUTH.to_string())],
+            proxy_rig::object_bytes(4096),
+        )
+        .await;
+    assert_eq!(
+        status,
+        hyper::StatusCode::OK,
+        "fixture: PUT {raw_path}: {body:?}"
+    );
+    rig.wait_meta(raw_path).await;
     assert!(
-        cm.get_new_metadata_file_path(key).exists(),
+        rig.cache_manager
+            .get_new_metadata_file_path(&Rig::cache_key(raw_path))
+            .exists(),
         "fixture: the seeded entry has a .meta"
     );
 }
@@ -373,23 +395,24 @@ fn marker_files(dir: &Path) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stamp_adds_one_small_file_write_per_removal() {
     let _io = PROCESS_IO.lock().await;
-    let (temp, cm, _disk) = setup().await;
+    let rig = put_rig().await;
+    let cm = Arc::clone(&rig.cache_manager);
     const N: usize = 200;
     let mut measured = Vec::new();
     for stamp in [false, true] {
-        let keys: Vec<String> = (0..N)
-            .map(|i| format!("bucket/stamp-ops/{stamp}-{i:04}.bin"))
+        let paths: Vec<String> = (0..N)
+            .map(|i| format!("/bucket/stamp-ops/{stamp}-{i:04}.bin"))
             .collect();
-        for k in &keys {
-            seed_entry(&cm, k).await;
+        for p in &paths {
+            seed_entry(&rig, p).await;
         }
         let (calls, bytes) = (io_field("syscw"), io_field("wchar"));
-        for k in &keys {
-            remove_entry(&cm, k, stamp).await;
+        for p in &paths {
+            remove_entry(&cm, &Rig::cache_key(p), stamp).await;
         }
         measured.push((io_field("syscw") - calls, io_field("wchar") - bytes));
     }
-    let markers = marker_files(temp.path());
+    let markers = marker_files(rig.dir.path());
     let ((plain_calls, plain_bytes), (stamped_calls, stamped_bytes)) = (measured[0], measured[1]);
     let extra_calls = (stamped_calls as f64 - plain_calls as f64) / N as f64;
     let extra_bytes = (stamped_bytes as f64 - plain_bytes as f64) / N as f64;
@@ -418,13 +441,15 @@ fn percentile(sorted: &[Duration], p: f64) -> Duration {
 #[ignore = "wall-time measurement: run alone"]
 async fn stamp_latency_on_a_version_change_or_404_removal() {
     let _io = PROCESS_IO.lock().await;
-    let (_temp, cm, _disk) = setup().await;
+    let rig = put_rig().await;
+    let cm = Arc::clone(&rig.cache_manager);
     const N: usize = 1000;
     let mut times = [Vec::with_capacity(N), Vec::with_capacity(N)];
     for i in 0..N {
         for stamp in [false, true] {
-            let key = format!("bucket/stamp-latency/{stamp}-{i:05}.bin");
-            seed_entry(&cm, &key).await;
+            let path = format!("/bucket/stamp-latency/{stamp}-{i:05}.bin");
+            seed_entry(&rig, &path).await;
+            let key = Rig::cache_key(&path);
             let t = Instant::now();
             remove_entry(&cm, &key, stamp).await;
             times[stamp as usize].push(t.elapsed());

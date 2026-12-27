@@ -4,6 +4,10 @@
 //! during the load has no subscriber unless it is held and replayed. This runs the built binary
 //! with a config carrying a removed key and waits for the warning in the application log file.
 //! Red side: the replay removed (a lever that skips the replay), which is the earlier ordering.
+//!
+//! The proxy replays the held warning before it binds any listener, so a port taken between
+//! `free_port` and the bind cannot keep the warning from the log. A start that exits without
+//! logging it fails with the proxy's status and the tails of its stderr and application log.
 
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -43,11 +47,17 @@ fn read_tree(dir: &Path) -> String {
     text
 }
 
-#[test]
-fn a_removed_config_key_is_warned_in_the_application_log() {
-    let dir = tempfile::tempdir().unwrap();
-    let app_logs = dir.path().join("app-logs");
-    let config_path = dir.path().join("config.yaml");
+/// The last `n` characters of `text`.
+fn tail(text: &str, n: usize) -> String {
+    let skip = text.chars().count().saturating_sub(n);
+    text.chars().skip(skip).collect()
+}
+/// One start of the proxy under `dir` with a config carrying a removed key, on fresh ports,
+/// returning once the warning is logged.
+fn start_once(dir: &Path) {
+    let app_logs = dir.join("app-logs");
+    let config_path = dir.join("config.yaml");
+    let stderr_path = dir.join("stderr.log");
     let config = format!(
         "server:\n  http_port: {}\n  https_port: {}\n\
          cache:\n  cache_dir: \"{}\"\n  ram_cache_flush_threshold: 0.5\n\
@@ -57,13 +67,14 @@ fn a_removed_config_key_is_warned_in_the_application_log() {
          dashboard:\n  enabled: false\n",
         free_port(),
         free_port(),
-        dir.path().join("cache").display(),
-        dir.path().join("access-logs").display(),
+        dir.join("cache").display(),
+        dir.join("access-logs").display(),
         app_logs.display(),
         free_port(),
         free_port(),
     );
     std::fs::write(&config_path, config).unwrap();
+    let stderr = std::fs::File::create(&stderr_path).unwrap();
     let mut child = KillOnDrop(
         Command::new(env!("CARGO_BIN_EXE_s3-proxy"))
             .arg("-c")
@@ -71,11 +82,10 @@ fn a_removed_config_key_is_warned_in_the_application_log() {
             .env_remove("RUST_LOG")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(stderr))
             .spawn()
             .expect("spawn s3-proxy"),
     );
-    const WARNING: &str = "Configuration field 'cache.ram_cache_flush_threshold' has been removed";
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let logged = read_tree(&app_logs);
@@ -88,10 +98,15 @@ fn a_removed_config_key_is_warned_in_the_application_log() {
             return;
         }
         if let Some(status) = child.0.try_wait().unwrap() {
-            panic!(
-                "PROXY EXITED ({status}) without logging the removed-key warning; application \
-                 log: {logged}"
+            let logged = read_tree(&app_logs);
+            let err = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            let report = format!(
+                "PROXY EXITED ({status}) without logging the removed-key warning; stderr tail: \
+                 {}; application log tail: {}",
+                tail(&err, 2000),
+                tail(&logged, 2000)
             );
+            panic!("{report}");
         }
         assert!(
             Instant::now() < deadline,
@@ -102,4 +117,10 @@ fn a_removed_config_key_is_warned_in_the_application_log() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+const WARNING: &str = "Configuration field 'cache.ram_cache_flush_threshold' has been removed";
+#[test]
+fn a_removed_config_key_is_warned_in_the_application_log() {
+    let dir = tempfile::tempdir().unwrap();
+    start_once(dir.path());
 }

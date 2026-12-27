@@ -759,6 +759,16 @@ impl Fixture {
         &self,
         s3_client: Arc<dyn s3_proxy::S3ClientApi + Send + Sync>,
     ) -> ProxyServer {
+        self.spawn_proxy_with(s3_client, None, None).await
+    }
+
+    /// [`Self::spawn_proxy`], with a metrics manager and an access logger wired in.
+    pub async fn spawn_proxy_with(
+        &self,
+        s3_client: Arc<dyn s3_proxy::S3ClientApi + Send + Sync>,
+        metrics: Option<Arc<tokio::sync::RwLock<s3_proxy::metrics::MetricsManager>>>,
+        logger: Option<Arc<tokio::sync::Mutex<s3_proxy::logging::LoggerManager>>>,
+    ) -> ProxyServer {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind ephemeral port");
@@ -787,6 +797,8 @@ impl Fixture {
                         let s3_client = Arc::clone(&s3_client);
                         let inflight_tracker = Arc::clone(&inflight_tracker);
                         let request_semaphore = Arc::clone(&request_semaphore);
+                        let metrics = metrics.clone();
+                        let logger = logger.clone();
 
                         tokio::spawn(async move {
                             let service = service_fn(move |req: Request<hyper::body::Incoming>| {
@@ -797,6 +809,8 @@ impl Fixture {
                                 let inflight_tracker = Arc::clone(&inflight_tracker);
                                 let request_semaphore = Arc::clone(&request_semaphore);
                                 let inflight_ledger = s3_client.get_inflight_ledger();
+                                let metrics = metrics.clone();
+                                let logger = logger.clone();
                                 async move {
                                     HttpProxy::handle_request(
                                         req,
@@ -806,8 +820,8 @@ impl Fixture {
                                         s3_client,
                                         range_handler,
                                         request_semaphore,
-                                        None,
-                                        None,
+                                        metrics,
+                                        logger,
                                         inflight_tracker,
                                         None,
                                         None,

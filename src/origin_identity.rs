@@ -93,6 +93,12 @@ const AWS_PARTITION_SUFFIXES: [&str; 7] = [
 /// `bucket_settings::find_legacy_settings_files` matches the exact filename
 /// `_settings.json`.
 pub(crate) const MARKER_FILE_NAME: &str = "_origin.json";
+/// The region marker's name, beside [`MARKER_FILE_NAME`] in the directory of a regional access
+/// point namespace (`<name>-<account id>-s3alias`). It records the Region of the access point
+/// whose entries the namespace holds ([`NamespaceScope::Region`]), with the origin marker's body
+/// and claim protocol ([`read_or_claim_region`]). A file at bucket level, for the reason
+/// [`MARKER_FILE_NAME`] gives.
+pub(crate) const REGION_MARKER_FILE_NAME: &str = "_region.json";
 
 /// The marker's schema version. An unrecognised version is treated as **unreadable** rather than
 /// ignored, which is the convention the per-shard write-cache checkpoint documents already follow.
@@ -143,8 +149,9 @@ pub fn origin_marker_unresolved_bypasses_total() -> u64 {
 }
 
 /// Cache bypasses caused by a request whose host is under an AWS partition suffix and is not
-/// an S3 endpoint the proxy caches ([`origin_identity`] returned `None`). Per-instance, since
-/// process start.
+/// an S3 endpoint the proxy caches ([`origin_identity`] returned `None`), or whose bucket is a
+/// reserved name the proxy never caches ([`is_uncacheable_reserved_bucket`]). Per-instance,
+/// since process start.
 static UNCACHEABLE_AWS_HOST_BYPASSES_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// Bypasses counted by [`OriginVerdict::UncacheableHost`], per-instance since process start.
@@ -166,7 +173,13 @@ pub fn origin_marker_unparseable_bypasses_total() -> u64 {
 /// - An S3 endpoint under a known AWS partition suffix returns `Some(suffix)`.
 /// - Any other host under a partition suffix returns `None`: **uncacheable**. The request is
 ///   forwarded, never reads or writes cache, and never claims or matches a marker.
-/// - Any host outside every partition suffix returns `Some(host)`, lowercased, verbatim.
+/// - Any host outside every partition suffix returns `Some(host)`, lowercased, with its trailing
+///   dots removed ([`classification_host`]), so `<host>.` and `<host>` are one origin, as they
+///   are one cache key.
+/// - A host under a partition suffix once its trailing dots are removed
+///   ([`classification_host`]) but written with one (`<name>.`) returns `None`. How S3 reads
+///   such a host is not measured, so the proxy forwards it uncached whatever `<name>` is: an
+///   ordinary bucket, an S3 Object Lambda hostname or an Object Lambda alias.
 /// - A port is never part of the result.
 ///
 /// # Only S3 endpoints share the partition identity
@@ -189,15 +202,19 @@ pub fn origin_marker_unparseable_bypasses_total() -> u64 {
 /// path-only, so it is uncacheable rather than given the partition identity.
 pub fn origin_identity(host: &str) -> Option<String> {
     let stripped = strip_port(host);
-    let lowered = stripped.to_ascii_lowercase();
+    let named = classification_host(host);
+    let lowered = named.to_ascii_lowercase();
     for suffix in AWS_PARTITION_SUFFIXES {
         if is_at_or_under(&lowered, suffix) {
+            if named.len() != stripped.len() {
+                return None;
+            }
             let labels = if lowered == suffix {
                 ""
             } else {
                 &lowered[..lowered.len() - suffix.len() - 1]
             };
-            return if is_cacheable_s3_host(stripped, &lowered, labels, suffix) {
+            return if is_cacheable_s3_host(named, &lowered, labels, suffix) {
                 Some(suffix.to_string())
             } else {
                 None
@@ -206,7 +223,53 @@ pub fn origin_identity(host: &str) -> Option<String> {
     }
     Some(lowered)
 }
+/// The one spelling of `host` every host classification reads: the port removed, then every
+/// trailing dot. [`origin_identity`]'s partition and cacheable-host tests and its identity for a
+/// host outside every partition, the reserved-bucket test on the host and
+/// `cache::host_cache_namespace` all take the host from here, so no check
+/// reads `<name>.` as a different host from one that reads `<name>`. Letter case is left as
+/// sent, because the cache-key extractors read it case-sensitively; [`origin_identity`]
+/// refuses a host whose case they would read differently. A host of dots alone keeps them.
+pub(crate) fn classification_host(host: &str) -> &str {
+    let stripped = strip_port(host);
+    let named = stripped.trim_end_matches('.');
+    if named.is_empty() {
+        stripped
+    } else {
+        named
+    }
+}
 
+/// Whether `host` is an Amazon S3 endpoint the proxy caches ([`origin_identity`] gives it an
+/// AWS partition's identity). A host outside every partition has its own lowercased name as
+/// its identity, which never equals a partition suffix, so the test is exact.
+pub(crate) fn is_aws_s3_endpoint(host: &str) -> bool {
+    origin_identity(host).is_some_and(|id| AWS_PARTITION_SUFFIXES.contains(&id.as_str()))
+}
+/// The host a write through `host` invalidates cache entries under: `host` itself, or its
+/// ASCII lowercase with trailing dots removed ([`classification_host`]) when only the letter
+/// case or a trailing dot keeps `host` from being a cacheable S3 host.
+///
+/// The trailing dot follows the same rule as the case: `<name>.` names the DNS host `<name>`,
+/// so a write S3 accepts through it may replace the object `<name>` caches. Invalidating that
+/// key costs at most one refill; keeping it could serve the replaced object until `get_ttl`.
+///
+/// DNS names are case-insensitive and bucket names are lowercase, so Amazon S3 writes the
+/// same object through `MyBucket.s3.<region>.amazonaws.com` as through
+/// `mybucket.s3.<region>.amazonaws.com` (measured, us-west-2: a signed PUT and a signed
+/// DELETE through the mixed-case host changed what the lowercase host then read). The proxy
+/// neither serves nor fills the cache through such a host, because [`origin_identity`]
+/// refuses it, but its write replaces the object cached under the lowercase host's key, so
+/// the write invalidates that key.
+pub(crate) fn write_invalidation_host(host: &str) -> String {
+    if origin_identity(host).is_none() {
+        let lowered = classification_host(host).to_ascii_lowercase();
+        if origin_identity(&lowered).is_some() {
+            return lowered;
+        }
+    }
+    host.to_string()
+}
 /// Is a host under partition `suffix` an S3 endpoint whose cache key names the resource the
 /// endpoint will actually serve?
 ///
@@ -222,11 +285,17 @@ pub fn origin_identity(host: &str) -> Option<String> {
 /// 2. **A host that names a bucket or access point, in a form the cache key reads the
 ///    bucket or access point from**: exactly what `cache::extract_virtual_hosted_bucket` and
 ///    `cache::extract_access_point_prefix` recognise, applied to the host as the client sent
-///    it. A bucket-carrying host those two do not recognise keys path-only, so the bucket in
+///    it, port and trailing dots removed ([`classification_host`]). A bucket-carrying host
+///    those two do not recognise keys path-only, so the bucket in
 ///    the host (which anyone can own) would answer under the path's bucket name. That covers
 ///    legacy `<bucket>.s3-<region>`, `<bucket>.s3-fips.<region>`, website endpoints, S3
 ///    Express, Object Lambda, PrivateLink `vpce` names, an uppercase virtual-hosted host, and
-///    every virtual-hosted form outside `amazonaws.com`. Those are uncacheable.
+///    every virtual-hosted form outside `amazonaws.com`. Those are uncacheable, and so is a
+///    recognised host whose bucket, access point label or Multi-Region Access Point alias is a
+///    reserved name ([`is_uncacheable_reserved_bucket`]), such as an S3 Object Lambda Access
+///    Point alias. The label is tested as the host spells it, because the cache namespace
+///    appends `-s3alias` to an access point label and keeps `.mrap` on an alias, and a
+///    reserved suffix then no longer ends the name.
 ///
 /// Every other host under a partition suffix (`execute-api`, `elb`, `lambda-url` and the
 /// rest) is uncacheable: anyone can create one serving any bytes at any path. A family
@@ -242,13 +311,19 @@ fn is_cacheable_s3_host(raw: &str, lowered: &str, labels: &str, suffix: &str) ->
         return false;
     }
     let parts: Vec<&str> = labels.split('.').collect();
+    // The access point label or Multi-Region Access Point alias the host names, if it names one.
+    let mut resource_label = None;
     let shape_ok = match parts.as_slice() {
-        // <ap>.s3-accesspoint[.dualstack].<region>
+        // <name>-<account id>.s3-accesspoint[.dualstack].<region>
+        // The label ends in a 12-digit account ID, so it never ends in a reserved suffix.
         [ap, "s3-accesspoint", region] | [ap, "s3-accesspoint", "dualstack", region] => {
-            !ap.is_empty() && is_region_label(region)
+            is_access_point_host_label(ap) && is_region_label(region)
         }
         // <alias>.mrap.accesspoint.s3-global: the Multi-Region Access Point hostname S3 uses
-        [alias, "mrap", "accesspoint", "s3-global"] => !alias.is_empty(),
+        [alias, "mrap", "accesspoint", "s3-global"] => {
+            resource_label = Some(*alias);
+            !alias.is_empty()
+        }
         // <bucket>.s3-accelerate[.dualstack]: no-dot bucket names only.
         [bucket, "s3-accelerate"] | [bucket, "s3-accelerate", "dualstack"] => !bucket.is_empty(),
         _ => {
@@ -263,8 +338,41 @@ fn is_cacheable_s3_host(raw: &str, lowered: &str, labels: &str, suffix: &str) ->
         }
     };
     shape_ok
-        && (crate::cache::extract_access_point_prefix(raw).is_some()
-            || crate::cache::extract_virtual_hosted_bucket(raw).is_some())
+        && resource_label.is_none_or(|label| !is_uncacheable_reserved_bucket(label))
+        && crate::cache::host_cache_namespace(raw)
+            .is_some_and(|bucket| !is_uncacheable_reserved_bucket(&bucket))
+}
+
+/// Bucket-name suffixes AWS reserves for resources whose answers the proxy never caches, in
+/// any host or path form (S3 User Guide, "General purpose bucket naming rules", and the S3 on
+/// Outposts access point alias page):
+///
+/// - `--ol-s3`, an S3 Object Lambda Access Point alias. The answer is the output of the
+///   customer's function, which can vary with the caller, any header and the query string, so
+///   one request's answer is not another's. The Object Lambda hostname is refused for the same
+///   reason.
+/// - `--x-s3`, a directory bucket (S3 Express One Zone), whose zonal hostname is refused.
+/// - `--op-s3`, an S3 on Outposts access point alias, whose `s3-outposts` hostname is refused.
+/// - `--table-s3`, an S3 Tables bucket (an Iceberg warehouse location), a different service
+///   from a general purpose bucket.
+///
+/// The other reserved suffixes stay cacheable, because Amazon S3 answers them from the stored
+/// object as it does a bucket: `-s3alias` (an access point alias) and `.mrap` (a Multi-Region
+/// Access Point).
+const UNCACHEABLE_RESERVED_BUCKET_SUFFIXES: [&str; 4] =
+    ["--ol-s3", "--x-s3", "--op-s3", "--table-s3"];
+
+/// Whether `bucket`, the leading segment of a cache key, ends with a reserved suffix in
+/// [`UNCACHEABLE_RESERVED_BUCKET_SUFFIXES`], ignoring ASCII case. The one test applied both to
+/// the bucket, access point label or Multi-Region Access Point alias a host names
+/// ([`is_cacheable_s3_host`]) and to the bucket of every cache key,
+/// path-style included (`CacheManager::origin_verdict_within`), on every origin, so a request
+/// naming such a bucket reads and writes no cache entry whichever form it takes.
+pub(crate) fn is_uncacheable_reserved_bucket(bucket: &str) -> bool {
+    let lowered = bucket.to_ascii_lowercase();
+    UNCACHEABLE_RESERVED_BUCKET_SUFFIXES
+        .iter()
+        .any(|suffix| lowered.ends_with(suffix))
 }
 
 /// Shape 1 of [`is_cacheable_s3_host`]: an S3 endpoint with no resource in the host.
@@ -285,13 +393,93 @@ fn is_s3_service_endpoint(labels: &str) -> bool {
     }
 }
 
+/// Whether `label` is the host label of a regional access point, `<name>-<account id>`: a
+/// non-empty name, a hyphen and a 12-digit account ID, as S3 spells it in
+/// `<name>-<account id>.s3-accesspoint.<region>.amazonaws.com`. A label ending in `-s3alias`,
+/// or in anything other than an account ID, names no access point.
+pub(crate) fn is_access_point_host_label(label: &str) -> bool {
+    label.rsplit_once('-').is_some_and(|(name, account)| {
+        !name.is_empty() && account.len() == 12 && account.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// Whether `bucket`, the leading segment of a cache key, is the namespace
+/// `cache::extract_access_point_prefix` gives a regional access point host,
+/// `<name>-<account id>-s3alias`.
+pub(crate) fn is_access_point_namespace(bucket: &str) -> bool {
+    bucket
+        .strip_suffix("-s3alias")
+        .is_some_and(is_access_point_host_label)
+}
+
+/// The Region a regional access point host names, `<region>` in
+/// `<name>-<account id>.s3-accesspoint[.dualstack].<region>.amazonaws.com`, read from the host
+/// as [`classification_host`] spells it. `None` for every other host.
+pub(crate) fn access_point_region(host: &str) -> Option<&str> {
+    let labels = classification_host(host).strip_suffix(".amazonaws.com")?;
+    match labels.split('.').collect::<Vec<_>>().as_slice() {
+        [ap, "s3-accesspoint", region] | [ap, "s3-accesspoint", "dualstack", region]
+            if is_access_point_host_label(ap) && is_region_label(region) =>
+        {
+            Some(*region)
+        }
+        _ => None,
+    }
+}
+
+/// What binds the entries of `bucket`, the leading segment of a request's cache key, for a
+/// request through `host` whose origin identity is `origin`, beyond the bucket's origin marker.
+///
+/// An access point name is unique within one account and Region, so same-named access points in
+/// two Regions of one account are two resources, and both hosts key under
+/// `<name>-<account id>-s3alias`. Such a namespace is bound to the Region of the first request
+/// that claims its region marker ([`REGION_MARKER_FILE_NAME`]), and a request through another
+/// Region's host is forwarded uncached ([`OriginVerdict::RegionMismatch`]). The cache key is
+/// unchanged, so every proxy sharing the volume reads and invalidates one path.
+///
+/// On Amazon S3 only an access point host names such a namespace: a general purpose bucket name
+/// cannot end in `-s3alias`, and an access point alias ends in S3-generated characters, never in
+/// a 12-digit account ID. A request through any other S3 host whose bucket has that shape is
+/// therefore [`NamespaceScope::Uncacheable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NamespaceScope<'a> {
+    /// The bucket's origin marker alone binds its entries.
+    Unscoped,
+    /// A regional access point namespace, also bound to this Region.
+    Region(&'a str),
+    /// A regional access point namespace named through a host that is not an access point host.
+    Uncacheable,
+}
+
+/// The [`NamespaceScope`] of `bucket` for a request through `host` with origin identity `origin`.
+pub(crate) fn namespace_scope<'a>(host: &'a str, origin: &str, bucket: &str) -> NamespaceScope<'a> {
+    if let Some(region) = access_point_region(host) {
+        return NamespaceScope::Region(region);
+    }
+    if AWS_PARTITION_SUFFIXES.contains(&origin) && is_access_point_namespace(bucket) {
+        return NamespaceScope::Uncacheable;
+    }
+    NamespaceScope::Unscoped
+}
+
+/// The verdict of a request whose origin marker matched, from its namespace's region marker
+/// verdict: [`OriginVerdict::Matches`] and [`OriginVerdict::Unresolved`] stand, and every other
+/// verdict (another Region recorded, or an unreadable region marker) is
+/// [`OriginVerdict::RegionMismatch`].
+pub(crate) fn region_verdict(region_marker: OriginVerdict) -> OriginVerdict {
+    match region_marker {
+        OriginVerdict::Matches | OriginVerdict::Unresolved => region_marker,
+        _ => OriginVerdict::RegionMismatch,
+    }
+}
+
 /// Does `label` look like an AWS region name (`us-east-1`, `eusc-de-east-1`,
 /// `us-gov-west-1`, `us-isob-east-1`)?
 ///
 /// Two to four letters, one or more lowercase-letter groups, then a number. The short first
 /// group is what rejects `website-us-east-1`, so `s3-website-us-east-1` is not mistaken for
 /// the legacy `s3-<region>` form.
-fn is_region_label(label: &str) -> bool {
+pub(crate) fn is_region_label(label: &str) -> bool {
     let groups: Vec<&str> = label.split('-').collect();
     if groups.len() < 3 {
         return false;
@@ -408,10 +596,18 @@ pub enum OriginVerdict {
     /// because the cause is a slow volume, not a second origin. Never memoised.
     Unresolved,
     /// The host is under an AWS partition suffix and is not an S3 endpoint the proxy caches
-    /// ([`origin_identity`] returned `None`). Treated as [`Self::Mismatch`]: forward, serve
+    /// ([`origin_identity`] returned `None`), or the cache key's bucket is a reserved name
+    /// ([`is_uncacheable_reserved_bucket`]). Treated as [`Self::Mismatch`]: forward, serve
     /// and write nothing, invalidate nothing. Decided before any marker read, so such a host
     /// never claims a bucket.
     UncacheableHost,
+    /// The request is through a regional access point host, its origin marker matches, and its
+    /// namespace's region marker records another Region: a second access point of the same name
+    /// in the same account ([`NamespaceScope::Region`]). Forward; serve and write no cache entry.
+    /// Unlike [`Self::Mismatch`], a write still invalidates its key, as [`Self::Unresolved`]'s
+    /// does, so a proxy of a release that does not read the region marker never keeps serving,
+    /// from the shared namespace, a copy this write replaced. Counted with [`Self::Mismatch`].
+    RegionMismatch,
 }
 
 impl OriginVerdict {
@@ -421,6 +617,15 @@ impl OriginVerdict {
     /// drift apart at a call site.
     pub fn permits_cache(self) -> bool {
         matches!(self, Self::Matches)
+    }
+    /// Does a write with this verdict still invalidate the keys it settles? Every verdict does
+    /// except a recorded different origin, an unparseable origin marker and an uncacheable host,
+    /// whose keys hold another origin's entries or none.
+    pub(crate) fn invalidates_writes(self) -> bool {
+        matches!(
+            self,
+            Self::Matches | Self::Unresolved | Self::RegionMismatch
+        )
     }
 
     /// Stable label for the bypass reason, passed to the existing forward-without-caching
@@ -432,6 +637,7 @@ impl OriginVerdict {
             Self::Unparseable => "origin_marker_unparseable",
             Self::Unresolved => "origin_marker_unresolved",
             Self::UncacheableHost => "origin_uncacheable_aws_host",
+            Self::RegionMismatch => "access_point_region_mismatch",
         }
     }
 
@@ -441,7 +647,7 @@ impl OriginVerdict {
     pub(crate) fn record_bypass(self) {
         match self {
             Self::Matches => {}
-            Self::Mismatch => {
+            Self::Mismatch | Self::RegionMismatch => {
                 ORIGIN_MISMATCH_BYPASSES_TOTAL.fetch_add(1, Ordering::Relaxed);
             }
             Self::Unparseable => {
@@ -459,11 +665,28 @@ impl OriginVerdict {
 
 impl MarkerState {
     /// The verdict for a request arriving from `request_origin`.
+    ///
+    /// The recorded origin is read with its trailing dots removed (a value of dots alone keeps
+    /// them, as [`classification_host`] keeps it), because a release before 3.1.1 recorded a
+    /// host outside every partition with its trailing dot, and `<host>.` is the origin
+    /// [`origin_identity`] now names `<host>`. Nothing else is removed, so a recorded identity
+    /// with a port-like tail, such as `minio:9000` from `Host: minio:9000.`, matches itself.
     pub(crate) fn verdict_for(&self, request_origin: &str) -> OriginVerdict {
         match self {
             Self::Unparseable => OriginVerdict::Unparseable,
-            Self::Recorded(recorded) if recorded == request_origin => OriginVerdict::Matches,
-            Self::Recorded(_) => OriginVerdict::Mismatch,
+            Self::Recorded(recorded) => {
+                let named = recorded.trim_end_matches('.');
+                let named = if named.is_empty() {
+                    recorded.as_str()
+                } else {
+                    named
+                };
+                if named == request_origin {
+                    OriginVerdict::Matches
+                } else {
+                    OriginVerdict::Mismatch
+                }
+            }
         }
     }
 }
@@ -471,6 +694,15 @@ impl MarkerState {
 /// The marker's path for one bucket.
 pub(crate) fn marker_path(metadata_dir: &Path, bucket: &str) -> PathBuf {
     metadata_dir.join(bucket).join(MARKER_FILE_NAME)
+}
+/// The region marker's path for one regional access point namespace.
+pub(crate) fn region_marker_path(metadata_dir: &Path, bucket: &str) -> PathBuf {
+    metadata_dir.join(bucket).join(REGION_MARKER_FILE_NAME)
+}
+/// The key `CacheManager` memoises a namespace's region marker under, beside its origin marker's
+/// (the bucket itself). A bucket segment never contains `/`, so the two keys never meet.
+pub(crate) fn region_marker_memo_key(bucket: &str) -> String {
+    format!("{}/{}", bucket, REGION_MARKER_FILE_NAME)
 }
 
 /// What a bucket's metadata directory held at the moment it was claimed.
@@ -728,29 +960,102 @@ fn instance_suffix() -> String {
 /// request; a process that could not record the origin still binds the bucket to it
 /// **within that process**, which is where its own cached bytes came from.
 pub(crate) fn read_or_claim(metadata_dir: &Path, bucket: &str, origin: &str) -> MarkerState {
-    let path = marker_path(metadata_dir, bucket);
-
-    if let Some(state) = read_marker(&path) {
-        return state;
+    claim_marker_file(
+        metadata_dir,
+        &marker_path(metadata_dir, bucket),
+        bucket,
+        origin,
+        true,
+    )
+    .unwrap_or_else(|| MarkerState::Recorded(origin.to_string()))
+}
+/// [`read_or_claim`] for a regional access point namespace's region marker, recording `region`.
+/// A claim over a directory that already holds entries is not reported: the origin marker's claim
+/// already reported that directory, and an upgraded deployment's access point namespaces all
+/// hold entries from before the region marker existed.
+///
+/// # A failed claim reports `None`, which fails closed
+///
+/// Unlike the origin marker's, a region claim that cannot be recorded is not taken as a claim.
+/// Same-named access points in two Regions are ordinary use. A process that bound the namespace
+/// to its own Region in memory while another proxy recorded a different one on the volume would
+/// serve each Region's readers the other's copies. The caller forwards the request uncached
+/// ([`OriginVerdict::Unresolved`]) and memoises nothing, so the next request tries again.
+pub(crate) fn read_or_claim_region(
+    metadata_dir: &Path,
+    bucket: &str,
+    region: &str,
+) -> Option<MarkerState> {
+    claim_marker_file(
+        metadata_dir,
+        &region_marker_path(metadata_dir, bucket),
+        bucket,
+        region,
+        false,
+    )
+}
+/// [`read_or_claim`] or [`read_or_claim_region`] for a key `CacheManager` memoises a marker
+/// under: a bucket, or a [`region_marker_memo_key`]. `None` when a region claim could not be
+/// recorded ([`read_or_claim_region`]).
+pub(crate) fn read_or_claim_memo_key(
+    metadata_dir: &Path,
+    memo_key: &str,
+    value: &str,
+) -> Option<MarkerState> {
+    match memo_key
+        .strip_suffix(REGION_MARKER_FILE_NAME)
+        .and_then(|rest| rest.strip_suffix('/'))
+    {
+        Some(bucket) => read_or_claim_region(metadata_dir, bucket, value),
+        None => Some(read_or_claim(metadata_dir, memo_key, value)),
     }
+}
+/// The claim protocol [`read_or_claim`] describes, for the marker file at `path` in `bucket`'s
+/// directory, recording `origin`. `None` when the marker could neither be read nor recorded:
+/// [`read_or_claim`] takes that as a claim, [`read_or_claim_region`] does not.
+/// `is_origin_marker` reports a claim over existing entries and words the warnings for the
+/// origin marker.
+fn claim_marker_file(
+    metadata_dir: &Path,
+    path: &Path,
+    bucket: &str,
+    origin: &str,
+    is_origin_marker: bool,
+) -> Option<MarkerState> {
+    let path = path.to_path_buf();
+    if let Some(state) = read_marker(&path) {
+        return Some(state);
+    }
+    let unrecorded = if is_origin_marker {
+        "Proceeding as though the bucket were unclaimed."
+    } else {
+        "Forwarding the request uncached; the next request tries again."
+    };
 
     // Absent. Claim it — but read the directory as it stands first. Entries already there
     // predate any origin binding and cannot be attributed to one, which is worth telling the
     // operator once. This MUST run before the `create_dir_all` below, which would otherwise
     // leave a first-ever claim's absent directory indistinguishable from an empty one.
     let bucket_dir = path.parent().unwrap_or(metadata_dir);
-    let pre_claim = detect_pre_claim_entries(bucket_dir);
+    let pre_claim = if is_origin_marker {
+        detect_pre_claim_entries(bucket_dir)
+    } else {
+        PreClaimEntries::Unknown
+    };
 
     if let Err(e) = std::fs::create_dir_all(bucket_dir) {
         warn!(
-            "Origin marker: could not create {:?}: {}. Proceeding as though the bucket were \
-             unclaimed, which is the pre-upgrade behaviour.",
-            bucket_dir, e
+            "Origin marker: could not create {:?}: {}. {}",
+            bucket_dir, e, unrecorded
         );
-        return MarkerState::Recorded(origin.to_string());
+        return None;
     }
 
-    let tmp = bucket_dir.join(format!("{}.tmp.{}", MARKER_FILE_NAME, instance_suffix()));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(MARKER_FILE_NAME);
+    let tmp = bucket_dir.join(format!("{}.tmp.{}", file_name, instance_suffix()));
     let body = match serde_json::to_vec(&OriginMarker {
         schema: MARKER_SCHEMA,
         origin: origin.to_string(),
@@ -758,10 +1063,10 @@ pub(crate) fn read_or_claim(metadata_dir: &Path, bucket: &str, origin: &str) -> 
         Ok(b) => b,
         Err(e) => {
             warn!(
-                "Origin marker: could not serialize marker for {}: {}",
-                bucket, e
+                "Origin marker: could not serialize marker for {}: {}. {}",
+                bucket, e, unrecorded
             );
-            return MarkerState::Recorded(origin.to_string());
+            return None;
         }
     };
 
@@ -774,12 +1079,11 @@ pub(crate) fn read_or_claim(metadata_dir: &Path, bucket: &str, origin: &str) -> 
 
     if let Err(e) = write_result {
         warn!(
-            "Origin marker: could not stage {:?}: {}. Proceeding as though the bucket were \
-             unclaimed.",
-            tmp, e
+            "Origin marker: could not stage {:?}: {}. {}",
+            tmp, e, unrecorded
         );
         let _ = std::fs::remove_file(&tmp);
-        return MarkerState::Recorded(origin.to_string());
+        return None;
     }
 
     let link_result = std::fs::hard_link(&tmp, &path);
@@ -797,38 +1101,34 @@ pub(crate) fn read_or_claim(metadata_dir: &Path, bucket: &str, origin: &str) -> 
             if pre_claim == PreClaimEntries::Present {
                 warn_claimed_over_pre_existing_entries(bucket, origin);
             }
-            MarkerState::Recorded(origin.to_string())
+            Some(MarkerState::Recorded(origin.to_string()))
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             // A peer won — or this instance won and the reply was lost. Either way the
             // marker on disk is authoritative and the read below distinguishes nothing,
             // which is the point.
-            match read_marker(&path) {
-                Some(state) => state,
-                None => {
-                    warn!(
-                        "Origin marker: {:?} reported as existing but could not be read back. \
-                         Proceeding as though the bucket were unclaimed.",
-                        path
-                    );
-                    MarkerState::Recorded(origin.to_string())
-                }
+            let state = read_marker(&path);
+            if state.is_none() {
+                warn!(
+                    "Origin marker: {:?} reported as existing but could not be read back. {}",
+                    path, unrecorded
+                );
             }
+            state
         }
         Err(e) => {
             warn!(
-                "Origin marker: could not publish {:?}: {}. Proceeding as though the bucket \
-                 were unclaimed.",
-                path, e
+                "Origin marker: could not publish {:?}: {}. {}",
+                path, e, unrecorded
             );
-            MarkerState::Recorded(origin.to_string())
+            None
         }
     }
 }
 
 /// Read an existing marker. `None` means the file is absent — distinct from
 /// [`MarkerState::Unparseable`], which means it is there and unusable.
-fn read_marker(path: &Path) -> Option<MarkerState> {
+pub(crate) fn read_marker(path: &Path) -> Option<MarkerState> {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
@@ -966,6 +1266,294 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reserved_bucket_names_are_uncacheable_and_others_are_not() {
+        for bucket in [
+            "my-object-lambda-acc-1a4n8yjrb3kda96f67zwrwiiuse1a--ol-s3",
+            "MY-OLAP--OL-S3",
+            "bkt--use1-az4--x-s3",
+            "my-access-po-o01ac5d28a6a232904e8xz5w8ijx1qzlbp3i3kuse10--op-s3",
+            "63a8e430-6e0b-46f5-k833abtwr6s8tmtsycedn8s4yc3xhuse1b--table-s3",
+            "MY-WAREHOUSE--TABLE-S3",
+        ] {
+            assert!(is_uncacheable_reserved_bucket(bucket), "{}", bucket);
+        }
+        for bucket in [
+            "mybucket",
+            "my-ap-hrzrlukc5m36ft7okagglf3gmwluquse1b-s3alias",
+            "mfzwi23gnjvgw.mrap",
+            "xn--bucket",
+            "sthree-bucket",
+            "ol-s3",
+            "bucket-ol-s3",
+            "bucket--ol-s3x",
+            "bucket-table-s3",
+            "bucket--table-s3x",
+        ] {
+            assert!(!is_uncacheable_reserved_bucket(bucket), "{}", bucket);
+        }
+    }
+    /// An Object Lambda alias in a host form the cache key reads the bucket from is refused like
+    /// the Object Lambda hostname, while the same shape with an ordinary bucket keeps the
+    /// partition identity.
+    #[test]
+    fn a_reserved_bucket_in_the_host_is_uncacheable() {
+        for host in [
+            "my-olap-1a4n8yjrb3kda96f67zwrwiiuse1a--ol-s3.s3.us-east-1.amazonaws.com",
+            "my-olap-1a4n8yjrb3kda96f67zwrwiiuse1a--ol-s3.s3.dualstack.us-east-1.amazonaws.com",
+            "my-olap-1a4n8yjrb3kda96f67zwrwiiuse1a--ol-s3.s3.amazonaws.com",
+            "my-olap-1a4n8yjrb3kda96f67zwrwiiuse1a--ol-s3.s3-accelerate.amazonaws.com",
+            "bkt--use1-az4--x-s3.s3.us-east-1.amazonaws.com",
+            "my-ap-o01ac5d28a6a232904e8xz5w8ijx1qzlbp3i3kuse10--op-s3.s3.us-east-1.amazonaws.com",
+            "63a8e430-6e0b-46f5-k833abtwr6s8tmtsycedn8s4yc3xhuse1b--table-s3.s3.us-east-1.amazonaws.com",
+            // Access point and Multi-Region Access Point forms. A Multi-Region Access Point's
+            // cache namespace ends in `.mrap` rather than the reserved suffix; a regional access
+            // point form names no namespace, because a label ending in a reserved suffix is not
+            // `<name>-<account id>`.
+            "my-olap-1a4n8yjrb3kda96f67zwrwiiuse1a--ol-s3.s3-accesspoint.us-east-1.amazonaws.com",
+            "my-olap-1a4n8yjrb3kda96f67zwrwiiuse1a--ol-s3.s3-accesspoint.dualstack.us-east-1.amazonaws.com",
+            "my-olap-1a4n8yjrb3kda96f67zwrwiiuse1a--ol-s3.mrap.accesspoint.s3-global.amazonaws.com",
+            "bkt--use1-az4--x-s3.s3-accesspoint.us-east-1.amazonaws.com",
+            "bkt--use1-az4--x-s3.mrap.accesspoint.s3-global.amazonaws.com",
+            "my-ap-o01ac5d28a6a232904e8xz5w8ijx1qzlbp3i3kuse10--op-s3.s3-accesspoint.us-east-1.amazonaws.com",
+            "my-ap-o01ac5d28a6a232904e8xz5w8ijx1qzlbp3i3kuse10--op-s3.mrap.accesspoint.s3-global.amazonaws.com",
+            "63a8e430-6e0b-46f5-k833abtwr6s8tmtsycedn8s4yc3xhuse1b--table-s3.s3-accesspoint.us-east-1.amazonaws.com",
+        ] {
+            assert_eq!(
+                crate::cache::host_cache_namespace(host).is_some(),
+                !host.contains(".s3-accesspoint."),
+                "fixture: the cache key must read the bucket from `{}`, unless it is a regional \
+                 access point form",
+                host
+            );
+            assert_eq!(origin_identity(host), None, "{}", host);
+        }
+        for host in [
+            "mybucket.s3.us-east-1.amazonaws.com",
+            "my-ap-hrzrlukc5m36ft7okagglf3gmwluquse1b-s3alias.s3.us-east-1.amazonaws.com",
+            "myap-123456789012.s3-accesspoint.us-east-1.amazonaws.com",
+            "mfzwi23gnjvgw.mrap.accesspoint.s3-global.amazonaws.com",
+        ] {
+            assert_eq!(
+                origin_identity(host).as_deref(),
+                Some("amazonaws.com"),
+                "{}",
+                host
+            );
+        }
+    }
+    /// Every host under an AWS partition written with a trailing dot is refused, whatever it
+    /// names; outside the partitions a trailing-dot host keeps its own name as its identity. The
+    /// cache key's host namespace and the write-invalidation host read the same dot-less
+    /// spelling, so the namespace matches the dot-less host's and a write invalidates its key.
+    /// A recorded origin is compared with only its trailing dots removed, so an identity whose
+    /// tail looks like a port (`minio:9000` from `Host: minio:9000.`, `minio:80` from
+    /// `Host: [minio:80]`) matches itself and its dotted spelling from an earlier release, and
+    /// still differs from the host without that tail. A value of dots alone keeps them.
+    ///
+    /// Red side: with the recorded origin read through `classification_host`, which also
+    /// removes the tail, `minio:9000` and `minio:80` do not match themselves. Vacuity traps: the
+    /// fixture asserts each identity keeps its tail, so the case reaches the port-like text, and
+    /// the adjacent value `minio` is asserted to mismatch, so a test that only removed the
+    /// tail on both sides could not pass.
+    #[test]
+    fn a_recorded_origin_with_a_port_like_tail_matches_itself() {
+        for (host, identity) in [
+            ("minio:9000.", "minio:9000"),
+            ("MinIO:9000.", "minio:9000"),
+            ("[minio:80]", "minio:80"),
+            ("minio.example.com.", "minio.example.com"),
+            ("minio.example.com", "minio.example.com"),
+        ] {
+            let origin = origin_identity(host).expect("a host outside the partitions");
+            assert_eq!(origin, identity, "fixture: `{}`'s identity", host);
+            for recorded in [
+                origin.clone(),
+                format!("{}.", origin),
+                format!("{}..", origin),
+            ] {
+                assert_eq!(
+                    MarkerState::Recorded(recorded.clone()).verdict_for(&origin),
+                    OriginVerdict::Matches,
+                    "`{}` under a marker recording `{}`",
+                    host,
+                    recorded
+                );
+            }
+        }
+        for recorded in ["minio:9000", "minio:9000.", "minio:80"] {
+            assert_eq!(
+                MarkerState::Recorded(recorded.to_string()).verdict_for("minio"),
+                OriginVerdict::Mismatch,
+                "`minio` under a marker recording `{}`",
+                recorded
+            );
+        }
+        assert_eq!(
+            MarkerState::Recorded(".".to_string()).verdict_for("."),
+            OriginVerdict::Matches
+        );
+        assert_eq!(
+            MarkerState::Recorded("..".to_string()).verdict_for("."),
+            OriginVerdict::Mismatch
+        );
+    }
+    /// Every host form `is_cacheable_s3_host` accepts names, in `host_cache_namespace`, the
+    /// bucket or access point Amazon S3 serves through it, so two forms naming different
+    /// resources never share a cache namespace. The pairs are a general purpose bucket whose
+    /// name holds `.s3-accesspoint.` or ends in `.s3` or `.s3.dualstack`, and the access point
+    /// or bucket an unanchored extractor read it as.
+    #[test]
+    fn every_cacheable_host_form_names_the_resource_s3_serves() {
+        for (host, namespace) in [
+            (
+                "foo-123456789012.s3-accesspoint.us-west-2.amazonaws.com",
+                "foo-123456789012-s3alias",
+            ),
+            (
+                "foo-123456789012.s3-accesspoint.dualstack.us-west-2.amazonaws.com",
+                "foo-123456789012-s3alias",
+            ),
+            (
+                "foo-123456789012.s3-accesspoint.s3.us-west-2.amazonaws.com",
+                "foo-123456789012.s3-accesspoint",
+            ),
+            (
+                "foo-123456789012.s3-accesspoint.s3.dualstack.us-west-2.amazonaws.com",
+                "foo-123456789012.s3-accesspoint",
+            ),
+            (
+                "foo-123456789012.s3-accesspoint.us-west-2.s3.amazonaws.com",
+                "foo-123456789012.s3-accesspoint.us-west-2",
+            ),
+            (
+                "foo-123456789012.s3-accesspoint.x.s3.us-west-2.amazonaws.com",
+                "foo-123456789012.s3-accesspoint.x",
+            ),
+            (
+                "mfzwi23gnjvgw.mrap.accesspoint.s3-global.amazonaws.com",
+                "mfzwi23gnjvgw.mrap",
+            ),
+            ("logs.s3.us-west-2.amazonaws.com", "logs"),
+            ("logs.s3.s3.amazonaws.com", "logs.s3"),
+            ("logs.s3.dualstack.s3.amazonaws.com", "logs.s3.dualstack"),
+            ("logs.s3.dualstack.us-west-2.amazonaws.com", "logs"),
+            ("logs.s3.amazonaws.com", "logs"),
+            ("logs.s3-accelerate.amazonaws.com", "logs"),
+            ("logs.s3-accelerate.dualstack.amazonaws.com", "logs"),
+        ] {
+            assert_eq!(
+                origin_identity(host).as_deref(),
+                Some("amazonaws.com"),
+                "fixture: `{}` must be a cacheable S3 host",
+                host
+            );
+            assert_eq!(
+                crate::cache::host_cache_namespace(host).as_deref(),
+                Some(namespace),
+                "{}",
+                host
+            );
+        }
+    }
+    #[test]
+    fn a_trailing_dot_host_is_normalised_once_and_refused_under_aws() {
+        for host in [
+            "my-olap-1a4n8yjrb3kda96f67zwrwiiuse1a--ol-s3.s3.us-west-2.amazonaws.com.",
+            "my-olap-1a4n8yjrb3kda96f67zwrwiiuse1a--ol-s3.s3.dualstack.us-west-2.amazonaws.com.",
+            "my-olap-123456789012.s3-object-lambda.us-west-2.amazonaws.com.",
+            "MY-OLAP-123456789012.S3-OBJECT-LAMBDA.US-WEST-2.AMAZONAWS.COM.",
+            "my-olap-123456789012.s3-object-lambda.us-west-2.amazonaws.com..",
+            "my-olap-123456789012.s3-object-lambda.us-west-2.amazonaws.com.:80",
+            "abc123.execute-api.us-east-1.amazonaws.com.",
+            "mybucket.s3.us-west-2.amazonaws.com.",
+            "MyBucket.s3.us-west-2.amazonaws.com.",
+            "mybucket.s3.amazonaws.com.",
+            "s3.us-west-2.amazonaws.com.",
+            "S3.US-WEST-2.AMAZONAWS.COM.",
+            "s3.cn-north-1.amazonaws.com.cn.",
+            "amazonaws.com.",
+        ] {
+            assert_eq!(origin_identity(host), None, "{}", host);
+            assert!(!is_aws_s3_endpoint(host), "{}", host);
+        }
+        for (host, identity) in [
+            ("minio.example.com.", "minio.example.com"),
+            ("MinIO.example.com.:9000", "minio.example.com"),
+            ("minio.example.com..", "minio.example.com"),
+            (".", "."),
+        ] {
+            assert_eq!(origin_identity(host).as_deref(), Some(identity), "{}", host);
+        }
+        // A marker a release before 3.1.1 recorded through the dotted host matches both spellings.
+        let legacy = MarkerState::Recorded("minio.example.com.".to_string());
+        for host in ["minio.example.com", "minio.example.com."] {
+            let origin = origin_identity(host).expect("a host outside the partitions");
+            assert_eq!(
+                legacy.verdict_for(&origin),
+                OriginVerdict::Matches,
+                "{}",
+                host
+            );
+        }
+        assert_eq!(
+            legacy.verdict_for("minio-b.example.com"),
+            OriginVerdict::Mismatch
+        );
+        for (host, namespace) in [
+            (
+                "my-olap-1a4n8yjrb3kda96f67zwrwiiuse1a--ol-s3.s3.us-west-2.amazonaws.com.",
+                Some("my-olap-1a4n8yjrb3kda96f67zwrwiiuse1a--ol-s3"),
+            ),
+            ("mybucket.s3.us-west-2.amazonaws.com.", Some("mybucket")),
+            ("mybucket.s3.us-west-2.amazonaws.com..", Some("mybucket")),
+            (
+                "ap-123456789012.s3-accesspoint.us-west-2.amazonaws.com.",
+                Some("ap-123456789012-s3alias"),
+            ),
+            ("s3.us-west-2.amazonaws.com.", None),
+            (
+                "my-olap-123456789012.s3-object-lambda.us-west-2.amazonaws.com.",
+                None,
+            ),
+        ] {
+            assert_eq!(
+                crate::cache::host_cache_namespace(host).as_deref(),
+                namespace,
+                "{}",
+                host
+            );
+            let dotless = host.trim_end_matches('.');
+            assert_eq!(
+                crate::cache::host_cache_namespace(host),
+                crate::cache::host_cache_namespace(dotless),
+                "{}",
+                host
+            );
+        }
+        for (host, want) in [
+            (
+                "mybucket.s3.us-west-2.amazonaws.com.",
+                "mybucket.s3.us-west-2.amazonaws.com",
+            ),
+            (
+                "MyBucket.s3.us-west-2.amazonaws.com.",
+                "mybucket.s3.us-west-2.amazonaws.com",
+            ),
+            ("s3.us-west-2.amazonaws.com.", "s3.us-west-2.amazonaws.com"),
+            (
+                "my-olap-123456789012.s3-object-lambda.us-west-2.amazonaws.com.",
+                "my-olap-123456789012.s3-object-lambda.us-west-2.amazonaws.com.",
+            ),
+            (
+                "my-olap-1a4n8yjrb3kda96f67zwrwiiuse1a--ol-s3.s3.us-west-2.amazonaws.com.",
+                "my-olap-1a4n8yjrb3kda96f67zwrwiiuse1a--ol-s3.s3.us-west-2.amazonaws.com.",
+            ),
+            ("minio.example.com.", "minio.example.com."),
+        ] {
+            assert_eq!(write_invalidation_host(host), want, "{}", host);
+        }
+    }
     #[test]
     fn every_listed_partition_admits_its_s3_endpoint() {
         for (host, partition) in [
@@ -1426,6 +2014,354 @@ mod tests {
         assert!(
             !OriginVerdict::Unparseable.permits_cache(),
             "bypassing is the conservative direction for a marker that cannot be read"
+        );
+    }
+    #[test]
+    fn a_write_through_a_mixed_case_s3_host_invalidates_under_the_lowercase_host() {
+        assert_eq!(
+            origin_identity("Bkt.s3.us-west-2.amazonaws.com"),
+            None,
+            "fixture: the mixed-case host is refused for reads and fills"
+        );
+        for (host, want) in [
+            (
+                "Bkt.s3.us-west-2.amazonaws.com",
+                "bkt.s3.us-west-2.amazonaws.com",
+            ),
+            (
+                "BKT.S3.DUALSTACK.US-WEST-2.AMAZONAWS.COM",
+                "bkt.s3.dualstack.us-west-2.amazonaws.com",
+            ),
+            (
+                "bkt.s3.us-west-2.amazonaws.com",
+                "bkt.s3.us-west-2.amazonaws.com",
+            ),
+            ("S3.US-WEST-2.AMAZONAWS.COM", "S3.US-WEST-2.AMAZONAWS.COM"),
+            ("MinIO.example.com", "MinIO.example.com"),
+            (
+                "Abc.execute-api.us-east-1.amazonaws.com",
+                "Abc.execute-api.us-east-1.amazonaws.com",
+            ),
+            (
+                "Bkt.s3-website-us-east-1.amazonaws.com",
+                "Bkt.s3-website-us-east-1.amazonaws.com",
+            ),
+        ] {
+            assert_eq!(write_invalidation_host(host), want, "{}", host);
+        }
+    }
+
+    /// An origin identity, a namespace and a stored Region: what one served entry is bound to.
+    type ServedEntry = (String, String, Option<String>);
+    /// The entry a request through `host` for `path` may be served, as the origin verdict binds
+    /// it: the origin identity, the cache key's bucket segment (its namespace) and the
+    /// [`NamespaceScope`] Region. `None` when the request is forwarded uncached whatever any marker
+    /// records: an uncacheable host, a reserved bucket, or an access point namespace named through
+    /// a host that is not an access point host.
+    fn served_entry(host: &str, path: &str) -> Option<ServedEntry> {
+        let origin = origin_identity(host)?;
+        let key = crate::cache::CacheManager::generate_cache_key(path, Some(host));
+        let bucket = crate::disk_cache::parse_cache_key(&key).ok()?.0.to_string();
+        if is_uncacheable_reserved_bucket(&bucket) {
+            return None;
+        }
+        match namespace_scope(host, &origin, &bucket) {
+            NamespaceScope::Uncacheable => None,
+            NamespaceScope::Region(region) => Some((origin, bucket, Some(region.to_string()))),
+            NamespaceScope::Unscoped => Some((origin, bucket, None)),
+        }
+    }
+
+    /// Every cacheable host shape, with each discriminator S3 uses varied: two requests share a
+    /// served entry (one origin identity, one namespace and one stored scope) exactly when Amazon
+    /// S3 resolves them to one resource. Each group below is one resource reached through every
+    /// spelling the proxy caches, and every group differs from every other in one discriminator
+    /// (partition, Region, account, access point name, alias, bucket name, origin host). The
+    /// last list holds shapes the proxy forwards uncached.
+    ///
+    /// Two discriminators are not separated, and so appear in no group: an AWS GovCloud (US)
+    /// bucket and a commercial bucket of one name share the `amazonaws.com` identity, and two
+    /// ports of one S3-compatible host share that host's identity.
+    ///
+    /// [`served_entry`] composes the helpers the three `CacheManager` origin verdict functions
+    /// call, in their order, and does not drive those functions. The live path, through
+    /// `CacheManager::origin_verdict_within` with GET, range GET and HEAD, is covered by
+    /// `tests/origin_marker_test.rs`'s `an_access_point_is_never_served_another_regions_or_hosts_copy`.
+    #[test]
+    fn distinct_resources_never_share_a_served_entry_and_one_resources_spellings_do() {
+        const K: &str = "/k.bin";
+        let groups: Vec<(&str, Vec<(&str, &str)>)> = vec![
+            (
+                "bucket amzn-bkt, aws partition",
+                vec![
+                    ("amzn-bkt.s3.us-west-2.amazonaws.com", K),
+                    ("amzn-bkt.s3.dualstack.us-west-2.amazonaws.com", K),
+                    ("amzn-bkt.s3.eu-west-1.amazonaws.com", K),
+                    ("amzn-bkt.s3.amazonaws.com", K),
+                    ("amzn-bkt.s3-accelerate.amazonaws.com", K),
+                    ("amzn-bkt.s3-accelerate.dualstack.amazonaws.com", K),
+                    ("s3.us-west-2.amazonaws.com", "/amzn-bkt/k.bin"),
+                    ("s3.dualstack.us-west-2.amazonaws.com", "/amzn-bkt/k.bin"),
+                    ("s3.amazonaws.com", "/amzn-bkt/k.bin"),
+                    ("s3-fips.us-west-2.amazonaws.com", "/amzn-bkt/k.bin"),
+                    ("s3-fips.dualstack.us-west-2.amazonaws.com", "/amzn-bkt/k.bin"),
+                    ("s3-us-west-2.amazonaws.com", "/amzn-bkt/k.bin"),
+                    ("s3-external-1.amazonaws.com", "/amzn-bkt/k.bin"),
+                    ("s3-accelerate.amazonaws.com", "/amzn-bkt/k.bin"),
+                ],
+            ),
+            (
+                "bucket amzn-bkt-2 (bucket name)",
+                vec![
+                    ("amzn-bkt-2.s3.us-west-2.amazonaws.com", K),
+                    ("s3.us-west-2.amazonaws.com", "/amzn-bkt-2/k.bin"),
+                ],
+            ),
+            (
+                "bucket logs.s3 (dotted name)",
+                vec![
+                    ("logs.s3.s3.amazonaws.com", K),
+                    ("logs.s3.s3.us-west-2.amazonaws.com", K),
+                    ("s3.us-west-2.amazonaws.com", "/logs.s3/k.bin"),
+                ],
+            ),
+            (
+                "bucket logs",
+                vec![
+                    ("logs.s3.us-west-2.amazonaws.com", K),
+                    ("logs.s3.amazonaws.com", K),
+                ],
+            ),
+            (
+                "bucket foo-123456789012.s3-accesspoint",
+                vec![
+                    ("foo-123456789012.s3-accesspoint.s3.us-west-2.amazonaws.com", K),
+                    (
+                        "s3.us-west-2.amazonaws.com",
+                        "/foo-123456789012.s3-accesspoint/k.bin",
+                    ),
+                ],
+            ),
+            (
+                "access point foo, account 123456789012, us-west-2",
+                vec![
+                    ("foo-123456789012.s3-accesspoint.us-west-2.amazonaws.com", K),
+                    (
+                        "foo-123456789012.s3-accesspoint.dualstack.us-west-2.amazonaws.com",
+                        K,
+                    ),
+                ],
+            ),
+            (
+                "access point foo, account 123456789012, eu-west-1 (Region)",
+                vec![
+                    ("foo-123456789012.s3-accesspoint.eu-west-1.amazonaws.com", K),
+                    (
+                        "foo-123456789012.s3-accesspoint.dualstack.eu-west-1.amazonaws.com",
+                        K,
+                    ),
+                ],
+            ),
+            (
+                "access point foo, account 123456789012, us-gov-west-1 (partition)",
+                vec![("foo-123456789012.s3-accesspoint.us-gov-west-1.amazonaws.com", K)],
+            ),
+            (
+                "access point foo, account 210987654321 (account)",
+                vec![("foo-210987654321.s3-accesspoint.us-west-2.amazonaws.com", K)],
+            ),
+            (
+                "access point bar, account 123456789012 (access point name)",
+                vec![("bar-123456789012.s3-accesspoint.us-west-2.amazonaws.com", K)],
+            ),
+            (
+                "access point alias (alias)",
+                vec![
+                    (
+                        "my-ap-hrzrlukc5m36ft7okagglf3gmwluquse1b-s3alias.s3.us-west-2.amazonaws.com",
+                        K,
+                    ),
+                    (
+                        "s3.us-west-2.amazonaws.com",
+                        "/my-ap-hrzrlukc5m36ft7okagglf3gmwluquse1b-s3alias/k.bin",
+                    ),
+                ],
+            ),
+            (
+                "Multi-Region Access Point mfzwi23gnjvgw.mrap",
+                vec![("mfzwi23gnjvgw.mrap.accesspoint.s3-global.amazonaws.com", K)],
+            ),
+            (
+                "Multi-Region Access Point other1alias.mrap (alias)",
+                vec![("other1alias.mrap.accesspoint.s3-global.amazonaws.com", K)],
+            ),
+            (
+                "bucket amzn-bkt, aws-cn partition",
+                vec![
+                    ("s3.cn-north-1.amazonaws.com.cn", "/amzn-bkt/k.bin"),
+                    ("s3.dualstack.cn-north-1.amazonaws.com.cn", "/amzn-bkt/k.bin"),
+                ],
+            ),
+            (
+                "bucket amzn-bkt, aws-eusc partition",
+                vec![("s3.eusc-de-east-1.amazonaws.eu", "/amzn-bkt/k.bin")],
+            ),
+            (
+                "bucket amzn-bkt, aws-iso partition",
+                vec![("s3.us-iso-east-1.c2s.ic.gov", "/amzn-bkt/k.bin")],
+            ),
+            (
+                "bucket amzn-bkt on S3-compatible host minio.example.com",
+                vec![
+                    ("minio.example.com", "/amzn-bkt/k.bin"),
+                    ("MinIO.Example.com", "/amzn-bkt/k.bin"),
+                    ("minio.example.com.", "/amzn-bkt/k.bin"),
+                ],
+            ),
+            (
+                "bucket amzn-bkt on S3-compatible host ceph.example.com (origin host)",
+                vec![("ceph.example.com", "/amzn-bkt/k.bin")],
+            ),
+        ];
+        let uncached: Vec<(&str, &str)> = vec![
+            // An access point label that is not `<name>-<account id>` names no access point.
+            ("x-s3alias.s3-accesspoint.us-west-2.amazonaws.com", K),
+            ("foo.s3-accesspoint.us-west-2.amazonaws.com", K),
+            ("foo-1234.s3-accesspoint.us-west-2.amazonaws.com", K),
+            // An access point namespace through a host that is not an access point host.
+            (
+                "s3.us-west-2.amazonaws.com",
+                "/foo-123456789012-s3alias/k.bin",
+            ),
+            (
+                "s3-accesspoint.us-west-2.amazonaws.com",
+                "/foo-123456789012-s3alias/k.bin",
+            ),
+            ("foo-123456789012-s3alias.s3.us-west-2.amazonaws.com", K),
+            // Shapes refused by host.
+            (
+                "foo-123456789012.s3-object-lambda.us-west-2.amazonaws.com",
+                K,
+            ),
+            (
+                "ap-123456789012.op-01234567890123456.s3-outposts.us-west-2.amazonaws.com",
+                K,
+            ),
+            (
+                "bkt--usw2-az1--x-s3.s3express-usw2-az1.us-west-2.amazonaws.com",
+                K,
+            ),
+            ("amzn-bkt.s3-fips.us-west-2.amazonaws.com", K),
+            ("amzn-bkt.s3-website-us-west-2.amazonaws.com", K),
+            ("amzn-bkt.s3-us-west-2.amazonaws.com", K),
+            ("AMZN-BKT.s3.us-west-2.amazonaws.com", K),
+            ("amzn-bkt.s3.us-west-2.amazonaws.com.", K),
+            ("amzn-bkt.s3.cn-north-1.amazonaws.com.cn", K),
+            (
+                "abc123.execute-api.us-west-2.amazonaws.com",
+                "/amzn-bkt/k.bin",
+            ),
+            // Reserved bucket suffixes, path-style.
+            ("s3.us-west-2.amazonaws.com", "/bkt--usw2-az1--x-s3/k.bin"),
+            (
+                "s3.us-west-2.amazonaws.com",
+                "/my-olap-1a4n8yjrb3kda96f67zwrwiiuse1a--ol-s3/k.bin",
+            ),
+        ];
+        let mut seen: Vec<(&str, ServedEntry)> = Vec::new();
+        for (resource, spellings) in &groups {
+            let entries: Vec<_> = spellings
+                .iter()
+                .map(|(host, path)| (host, path, served_entry(host, path)))
+                .collect();
+            let first = entries[0].2.clone().unwrap_or_else(|| {
+                panic!(
+                    "{}: `{}{}` must be cacheable",
+                    resource, entries[0].0, entries[0].1
+                )
+            });
+            for (host, path, entry) in &entries {
+                assert_eq!(
+                    entry.as_ref(),
+                    Some(&first),
+                    "{}: `{}{}` must share the entry `{}{}` is served",
+                    resource,
+                    host,
+                    path,
+                    entries[0].0,
+                    entries[0].1
+                );
+            }
+            for (other, entry) in &seen {
+                assert_ne!(
+                    entry, &first,
+                    "`{}` and `{}` are two resources and must never share a served entry",
+                    resource, other
+                );
+            }
+            seen.push((resource, first));
+        }
+        for (host, path) in uncached {
+            assert_eq!(
+                served_entry(host, path),
+                None,
+                "`{}{}` must be forwarded uncached",
+                host,
+                path
+            );
+        }
+    }
+
+    /// A regional access point namespace's region marker is claimed once, by the first Region
+    /// to ask, and read back for every other: the same protocol as the origin marker, under its
+    /// own file name beside it, and never mistaken for it.
+    #[test]
+    fn a_region_marker_is_claimed_once_beside_the_origin_marker() {
+        let tmp = TempDir::new().unwrap();
+        let metadata = tmp.path().join("metadata");
+        let bucket = "foo-123456789012-s3alias";
+        assert_eq!(
+            read_or_claim(&metadata, bucket, "amazonaws.com"),
+            MarkerState::Recorded("amazonaws.com".to_string())
+        );
+        let memo_key = region_marker_memo_key(bucket);
+        assert_eq!(
+            read_or_claim_memo_key(&metadata, &memo_key, "us-west-2"),
+            Some(MarkerState::Recorded("us-west-2".to_string()))
+        );
+        assert_eq!(
+            read_or_claim_memo_key(&metadata, &memo_key, "eu-west-1"),
+            Some(MarkerState::Recorded("us-west-2".to_string())),
+            "a second Region reads the first one's claim"
+        );
+        assert_eq!(
+            read_or_claim_memo_key(&metadata, bucket, "amazonaws.com"),
+            Some(MarkerState::Recorded("amazonaws.com".to_string())),
+            "the bucket key reads the origin marker"
+        );
+        let mut names: Vec<String> = std::fs::read_dir(metadata.join(bucket))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                MARKER_FILE_NAME.to_string(),
+                REGION_MARKER_FILE_NAME.to_string()
+            ]
+        );
+        assert_eq!(
+            region_verdict(MarkerState::Recorded("us-west-2".to_string()).verdict_for("eu-west-1")),
+            OriginVerdict::RegionMismatch
+        );
+        assert_eq!(
+            region_verdict(MarkerState::Unparseable.verdict_for("us-west-2")),
+            OriginVerdict::RegionMismatch
+        );
+        assert_eq!(
+            region_verdict(MarkerState::Recorded("us-west-2".to_string()).verdict_for("us-west-2")),
+            OriginVerdict::Matches
         );
     }
 }

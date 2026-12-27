@@ -54,8 +54,9 @@ pub struct S3Client {
     /// (`hedged_fetch`) does: its caller
     /// reserves before the request is sent and holds the reservation until the bytes have
     /// been sent to the client. Any other buffered fetch reserves its declared
-    /// `Content-Length` while the body is collected, on the pinned and unpinned paths alike,
-    /// and releases it when the collection returns (Requirement: IMA 4.5). Defaults to a
+    /// `Content-Length`, or each byte as it arrives when none is declared, while the body is
+    /// collected, on the pinned and unpinned paths alike, and releases it when the collection
+    /// returns (Requirement: IMA 4.5). Defaults to a
     /// disabled ledger when constructed via `S3Client::new` without an explicit ledger (see
     /// `with_inflight_ledger`), matching pre-feature behaviour.
     inflight_ledger: Arc<crate::inflight_ledger::InflightLedger>,
@@ -149,6 +150,38 @@ impl S3ResponseBody {
         match self {
             S3ResponseBody::Buffered(bytes) => Ok(bytes),
             S3ResponseBody::Streaming(body) => collect_body_within_idle(body, idle_timeout).await,
+        }
+    }
+
+    /// [`Self::into_bytes`], but `Ok(None)` once the body holds more than `limit` bytes: a
+    /// streamed body is read no further than the frame that passes the limit, so a caller that
+    /// accounts for `limit` bytes never holds the rest.
+    pub async fn into_bytes_at_most(
+        self,
+        idle_timeout: Duration,
+        limit: u64,
+    ) -> Result<Option<Bytes>> {
+        match self {
+            S3ResponseBody::Buffered(bytes) => Ok((bytes.len() as u64 <= limit).then_some(bytes)),
+            S3ResponseBody::Streaming(body) => {
+                let mut over_limit = false;
+                let collected = collect_body_admitting(body, idle_timeout, |n| {
+                    if n > limit {
+                        over_limit = true;
+                        return Err(ProxyError::HttpError(format!(
+                            "response body passed {} bytes",
+                            limit
+                        )));
+                    }
+                    Ok(())
+                })
+                .await;
+                match collected {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(_) if over_limit => Ok(None),
+                    Err(e) => Err(e),
+                }
+            }
         }
     }
 
@@ -1105,7 +1138,9 @@ impl S3Client {
     /// Collect a buffered body (`allow_streaming == false`) under the in-flight ledger.
     ///
     /// A fetch whose caller holds no reservation reserves its declared `Content-Length` while
-    /// the body is collected (`reserve_buffered_collection`). One whose caller does
+    /// the body is collected (`reserve_buffered_collection`), or, with none declared, each byte
+    /// as it arrives (`collect_reserving_past`), and releases it when the collection returns.
+    /// One whose caller does
     /// (`body_reserved_by_caller`) is covered for the length of the range it requests or the
     /// caller's reservation, whichever is smaller, and only that: an answer holding more, such
     /// as a `200` with the whole object, reserves the excess
@@ -1119,19 +1154,43 @@ impl S3Client {
         content_length: Option<u64>,
         body: Incoming,
     ) -> Result<Bytes> {
+        let ledger = &self.inflight_ledger;
         let Some(caller_reserved) = context.body_reserved_by_caller else {
+            if content_length.is_none() && !ledger.is_disabled() {
+                let (bytes, _collection) = self.collect_reserving_past(body, 0, None).await?;
+                return Ok(bytes);
+            }
             let _reservation = self.reserve_buffered_collection(content_length)?;
             return collect_body_within_idle(body, self.upstream_idle_timeout).await;
         };
-        let ledger = &self.inflight_ledger;
         if ledger.is_disabled() {
             return collect_body_within_idle(body, self.upstream_idle_timeout).await;
         }
         let covered = requested_range_len(&context.headers).min(caller_reserved);
-        let mut excess = match content_length.map_or(0, |len| len.saturating_sub(covered)) {
+        let excess = match content_length.map_or(0, |len| len.saturating_sub(covered)) {
             0 => None,
             declared => Some(self.reserve_buffered_collection(Some(declared))?),
         };
+        let (bytes, excess) = self.collect_reserving_past(body, covered, excess).await?;
+        Ok(match excess {
+            Some(excess) if excess.held_bytes() > 0 => Bytes::from_owner(ReservedBytes {
+                bytes,
+                _excess: excess,
+            }),
+            _ => bytes,
+        })
+    }
+    /// Collect `body`, reserving each byte past its first `covered` as it arrives, on top of
+    /// `excess`, a reservation already taken for bytes past `covered`. Returns the bytes and
+    /// the reservation of what they hold past `covered`. A refusal is `InflightCeilingExceeded`,
+    /// counted as an aborted accumulation, and releases what was reserved.
+    async fn collect_reserving_past(
+        &self,
+        body: Incoming,
+        covered: u64,
+        mut excess: Option<crate::inflight_ledger::Reservation>,
+    ) -> Result<(Bytes, Option<crate::inflight_ledger::Reservation>)> {
+        let ledger = &self.inflight_ledger;
         let bytes = collect_body_admitting(body, self.upstream_idle_timeout, |collected| {
             let needed = collected.saturating_sub(covered);
             let held = excess.as_ref().map_or(0, |r| r.held_bytes());
@@ -1156,13 +1215,7 @@ impl S3Client {
             }
         })
         .await?;
-        Ok(match excess {
-            Some(excess) if excess.held_bytes() > 0 => Bytes::from_owner(ReservedBytes {
-                bytes,
-                _excess: excess,
-            }),
-            _ => bytes,
-        })
+        Ok((bytes, excess))
     }
 
     /// Try to forward a single request to S3 using Hyper client
@@ -3608,14 +3661,29 @@ mod lost_connection_tests {
         assert!(detail.to_lowercase().contains("reset"), "{detail}");
     }
 
+    /// A loopback port that refuses every connect, and the socket that holds it. The socket
+    /// is bound, never listening and has no SO_REUSEADDR, so no other test's listener can
+    /// be given the port while the caller keeps the socket alive. A listener dropped to free
+    /// the port could be re-bound by another test running in parallel, which would accept
+    /// the connect the caller needs refused.
+    fn refused_port() -> (socket2::Socket, u16) {
+        let held =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        held.bind(
+            &"127.0.0.1:0"
+                .parse::<std::net::SocketAddr>()
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+        let port = held.local_addr().unwrap().as_socket().unwrap().port();
+        (held, port)
+    }
     /// Mutation that must break this: drop the `is_connect` check, which names a
     /// refused connection some other failure, so its 502 reports the wrong cause.
     #[tokio::test]
     async fn a_refused_connection_is_a_connect_failure() {
-        let port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
-        };
+        let (_held, port) = refused_port();
         let client = client_for(port, Duration::from_secs(55));
 
         let err = failure(
@@ -3708,9 +3776,7 @@ mod lost_connection_tests {
     #[tokio::test]
     async fn one_failed_connect_counts_once_against_its_address() {
         use crate::connection_pool::IpDistributor;
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = closed.local_addr().unwrap().port();
-        drop(closed);
+        let (_held, port) = refused_port();
         let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
         let mut config = ConnectionPoolConfig {
             ip_distribution_enabled: true,
@@ -4256,20 +4322,9 @@ mod lost_connection_tests {
             assert!(!is_lost_connection_io_kind(kind), "{kind:?}");
         }
     }
-    /// A caller-reserved buffered fetch whose answer has no `Content-Length` reserves each
-    /// byte past the range it asked for as the body arrives. The upstream answers `bytes=0-99`
-    /// with a chunked `200` of 2 MiB. Under a 4 MiB ceiling the collected body is held under a
-    /// reservation of all but the caller's 100 bytes until it is dropped; under a 1 MiB ceiling
-    /// the collection is refused with `InflightCeilingExceeded`. Vacuity traps: the first case
-    /// compares the ledger's `reserved_bytes` with the bytes buffered, not the status, and
-    /// both run under a configured ceiling with the caller's flag set, on a body that really has
-    /// no `Content-Length`. Both hold again for `bytes=0-18446744073709551615`, a range far
-    /// longer than the caller's 100 bytes, which is covered for those 100 only. Mutations that
-    /// must break it: collect a caller-reserved body without reserving its excess, or count it
-    /// covered for its range's length alone.
-    #[tokio::test]
-    async fn a_caller_reserved_body_with_no_content_length_counts_its_excess() {
-        const BODY: usize = 2 * 1024 * 1024;
+    /// A loopback upstream answering every request with a chunked `200` of `body` bytes and no
+    /// `Content-Length`, and a connection-pool configuration that reaches it over plain HTTP.
+    async fn chunked_upstream(body: usize) -> (u16, ConnectionPoolConfig) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -4289,7 +4344,7 @@ mod lost_connection_tests {
                     let mut resp =
                         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
                     let chunk = vec![b'x'; 64 * 1024];
-                    for _ in 0..BODY / chunk.len() {
+                    for _ in 0..body / chunk.len() {
                         resp.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
                         resp.extend_from_slice(&chunk);
                         resp.extend_from_slice(b"\r\n");
@@ -4307,6 +4362,23 @@ mod lost_connection_tests {
                 validate_tls: false,
             },
         );
+        (port, config)
+    }
+    /// A caller-reserved buffered fetch whose answer has no `Content-Length` reserves each
+    /// byte past the range it asked for as the body arrives. The upstream answers `bytes=0-99`
+    /// with a chunked `200` of 2 MiB. Under a 4 MiB ceiling the collected body is held under a
+    /// reservation of all but the caller's 100 bytes until it is dropped; under a 1 MiB ceiling
+    /// the collection is refused with `InflightCeilingExceeded`. Vacuity traps: the first case
+    /// compares the ledger's `reserved_bytes` with the bytes buffered, not the status, and
+    /// both run under a configured ceiling with the caller's flag set, on a body that really has
+    /// no `Content-Length`. Both hold again for `bytes=0-18446744073709551615`, a range far
+    /// longer than the caller's 100 bytes, which is covered for those 100 only. Mutations that
+    /// must break it: collect a caller-reserved body without reserving its excess, or count it
+    /// covered for its range's length alone.
+    #[tokio::test]
+    async fn a_caller_reserved_body_with_no_content_length_counts_its_excess() {
+        const BODY: usize = 2 * 1024 * 1024;
+        let (port, config) = chunked_upstream(BODY).await;
         for range in ["bytes=0-99", "bytes=0-18446744073709551615"] {
             let get = S3RequestContext {
                 method: Method::GET,
@@ -4368,6 +4440,83 @@ mod lost_connection_tests {
                     );
                 }
             }
+        }
+    }
+    /// A buffered fetch whose caller holds no reservation, as the hedge arm of a hedged range
+    /// sub-fetch does, and whose answer has no `Content-Length`, reserves each byte as it
+    /// arrives and releases them when the collection returns, as a declared length is. The
+    /// upstream answers with a chunked `200` of 2 MiB. Under a 4 MiB ceiling the body is
+    /// collected and the ledger grants at least its 2 MiB; under a 1 MiB ceiling the
+    /// collection is refused with `InflightCeilingExceeded` and the ledger counts one refusal.
+    /// Vacuity traps: the verdict reads the ledger's grant and refusal counters, not only the
+    /// outcome; the answer really has no `Content-Length`, the caller's flag is `None`, and both
+    /// cases run under a configured ceiling. Mutation that must break it: collect such a body
+    /// under the declared length's reservation, which is 0.
+    #[tokio::test]
+    async fn an_unreserved_body_with_no_content_length_is_counted_as_it_arrives() {
+        const BODY: usize = 2 * 1024 * 1024;
+        let (port, config) = chunked_upstream(BODY).await;
+        let get = S3RequestContext {
+            method: Method::GET,
+            uri: format!("http://127.0.0.1:{port}/bucket/key")
+                .parse()
+                .unwrap(),
+            headers: HashMap::from([("Range".to_string(), "bytes=0-99".to_string())]),
+            body: None,
+            host: format!("127.0.0.1:{port}"),
+            request_size: None,
+            operation_type: None,
+            allow_streaming: false,
+            body_reserved_by_caller: None,
+        };
+        for (ceiling, fits) in [(4 * 1024 * 1024, true), (1024 * 1024, false)] {
+            let ledger = Arc::new(crate::inflight_ledger::InflightLedger::new(ceiling));
+            let client = S3Client::new(&config, None)
+                .expect("client builds")
+                .with_inflight_ledger(Arc::clone(&ledger));
+            let result =
+                tokio::time::timeout(Duration::from_secs(10), client.try_forward_request(&get))
+                    .await
+                    .expect("one fetch is bounded");
+            if let Ok(response) = &result {
+                assert!(
+                    response.headers.keys().all(|k| k != "content-length"),
+                    "fixture: the answer carried a Content-Length"
+                );
+            }
+            let outcome = match &result {
+                Ok(_) => "collected",
+                Err(ProxyError::InflightCeilingExceeded { .. }) => "refused",
+                Err(_) => "failed otherwise",
+            };
+            let buffered = result
+                .as_ref()
+                .ok()
+                .and_then(|r| r.body.as_ref())
+                .and_then(|b| b.as_bytes())
+                .map_or(0, |b| b.len());
+            let verdict = (
+                outcome,
+                buffered,
+                ledger.granted_bytes_total() >= BODY as u64,
+                ledger.rejected_total(),
+            );
+            let want = if fits {
+                ("collected", BODY, true, 0)
+            } else {
+                ("refused", 0, false, 1)
+            };
+            assert_eq!(
+                verdict,
+                want,
+                "(outcome, bytes buffered, ledger granted the whole body, ledger refusals) FOR A {BODY}-BYTE ANSWER WITH NO Content-Length AND NO CALLER RESERVATION UNDER A {ceiling}-BYTE CEILING; granted_bytes_total {}",
+                ledger.granted_bytes_total()
+            );
+            assert_eq!(
+                ledger.reserved_bytes(),
+                0,
+                "the collection's reservation ends when it returns"
+            );
         }
     }
 }

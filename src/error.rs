@@ -62,9 +62,6 @@ pub enum ProxyError {
     #[error("Serialization error: {0}")]
     SerializationError(String),
 
-    #[error("Lock error: {0}")]
-    LockError(String),
-
     #[error("Lock contention: {0}")]
     LockContention(String),
 
@@ -73,9 +70,6 @@ pub enum ProxyError {
 
     #[error("S3 error: {0}")]
     S3Error(String),
-
-    #[error("Internal error: {0}")]
-    InternalError(String),
 
     #[error("Invalid range: {0}")]
     InvalidRange(String),

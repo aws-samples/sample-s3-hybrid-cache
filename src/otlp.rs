@@ -117,6 +117,9 @@ struct Instruments {
     cache_capacity_guard_last_free_bytes: Gauge<u64>,
     cache_capacity_guard_floor_bytes: Gauge<u64>,
     cache_read_fills_declined_max_cache_size_total: Gauge<u64>,
+    cache_read_fills_declined_unpublished_record_full_total: Gauge<u64>,
+    cache_origin_answer_unread_document_total: Gauge<u64>,
+    cache_origin_answer_deferred_total: Gauge<u64>,
     cache_eviction_demand_passes_total: Gauge<u64>,
     cache_eviction_lock_not_taken_passes_total: Gauge<u64>,
     cache_eviction_demand_refusals_over_cap_total: Gauge<u64>,
@@ -788,6 +791,13 @@ impl OtlpExporter {
             cache_read_fills_declined_max_cache_size_total: g_u64!(
                 "cache.read_fills_declined_max_cache_size_total"
             ),
+            cache_read_fills_declined_unpublished_record_full_total: g_u64!(
+                "cache.read_fills_declined_unpublished_record_full_total"
+            ),
+            cache_origin_answer_unread_document_total: g_u64!(
+                "cache.origin_answer_unread_document_total"
+            ),
+            cache_origin_answer_deferred_total: g_u64!("cache.origin_answer_deferred_total"),
             cache_eviction_demand_passes_total: g_u64!("cache.eviction_demand_passes_total"),
             cache_eviction_lock_not_taken_passes_total: g_u64!(
                 "cache.eviction_lock_not_taken_passes_total"
@@ -1429,6 +1439,34 @@ impl OtlpExporter {
             // real reading here, unlike the guard's free-space one.
             i.cache_read_fills_declined_max_cache_size_total
                 .record(c.read_fills_declined_max_cache_size_total, a);
+            // Always recorded: zero is a real reading.
+            i.cache_read_fills_declined_unpublished_record_full_total
+                .record(c.read_fills_declined_unpublished_record_full_total, a);
+            // Every outcome, every export: zero is a real reading.
+            let u = &c.origin_answer_unread_document_total;
+            for (outcome, count) in [
+                ("reread", u.reread),
+                ("pending", u.pending),
+                ("removed", u.removed),
+                ("unjudged", u.unjudged),
+                ("kept", u.kept),
+                ("retry_removed", u.retry_removed),
+                ("corrupt", u.corrupt),
+            ] {
+                i.cache_origin_answer_unread_document_total
+                    .record(count, &[KeyValue::new("outcome", outcome)]);
+            }
+            let d = &c.origin_answer_deferred_total;
+            for (outcome, count) in [
+                ("step_timeout", d.step_timeout),
+                ("stamp_pending", d.stamp_pending),
+                ("dropped", d.dropped),
+                ("kept", d.kept),
+                ("retry_removed", d.retry_removed),
+            ] {
+                i.cache_origin_answer_deferred_total
+                    .record(count, &[KeyValue::new("outcome", outcome)]);
+            }
             // The size refusals' eviction demand. Always recorded: zero is a real reading.
             i.cache_eviction_demand_passes_total
                 .record(c.eviction_demand_passes_total, a);
@@ -3429,6 +3467,9 @@ mod tests {
                 max_cache_size_limit: 8192,
                 consumed_bytes: 4096,
                 read_fills_declined_max_cache_size_total: 0,
+                read_fills_declined_unpublished_record_full_total: 0,
+                origin_answer_unread_document_total: Default::default(),
+                origin_answer_deferred_total: Default::default(),
                 eviction_demand_passes_total: 0,
                 eviction_lock_not_taken_passes_total: 0,
                 eviction_demand_refusals_over_cap_total: 0,
@@ -3532,6 +3573,7 @@ mod tests {
                 write_stamp_retry_overflow_keys: 0,
                 write_stamp_retry_active_keys: 0,
                 write_stamp_retry_abandoned_total: 0,
+                origin_change_stamp_deferred_total: 0,
                 write_stamp_log_pending_keys: 0,
                 write_stamp_log_replayed_total: 0,
                 write_stamp_log_torn_records_total: 0,

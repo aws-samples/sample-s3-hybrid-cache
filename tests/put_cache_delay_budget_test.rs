@@ -284,6 +284,33 @@ async fn start_proxy(
     let local_state = TempDir::new().unwrap();
     cache_manager.open_stamp_backlog(local_state.path());
     cache_manager.initialize().await.expect("cache init");
+    // A signed write waits at most `PUT_ROUTER_READ_BOUND` (250 ms) for its bucket's origin-marker
+    // claim, the bucket rules and the first PUT capacity snapshot, and past any of them it is
+    // forwarded uncached, which skips the write-cache arm the cached-PUT tests time. Settle all
+    // three before serving, as `HttpProxy` startup takes the snapshot before it serves.
+    if write_cache_enabled {
+        let warm_up_bound = std::time::Duration::from_secs(30);
+        for key in ["scn2-same/object.bin", "scn2-budget/warm-up.bin"] {
+            assert_eq!(
+                cache_manager
+                    .origin_verdict_within(key, mock_host, warm_up_bound)
+                    .await,
+                s3_proxy::origin_identity::OriginVerdict::Matches,
+                "fixture: the origin-marker claim for {key} settles as this origin's within \
+                 {warm_up_bound:?}"
+            );
+            cache_manager.resolve_settings(key).await;
+        }
+        cache_manager.start_put_usage_refresher().await;
+        let warm_up_deadline = std::time::Instant::now() + warm_up_bound;
+        while cache_manager.put_capacity_usage().await.is_none() {
+            assert!(
+                std::time::Instant::now() < warm_up_deadline,
+                "fixture: no PUT capacity snapshot within {warm_up_bound:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
     cache_manager.start_stamp_backlog_retries();
     disk_cache_manager
         .write()

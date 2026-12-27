@@ -6,12 +6,7 @@
 //!
 //! Validates Requirements 1.1, 1.2 from legacy-write-cache-removal spec
 
-#[path = "common/common.rs"]
-mod common;
-
-use s3_proxy::{
-    cache::CacheManager, cache_types::CacheMetadata, config::SharedStorageConfig, Result,
-};
+use crate::{cache::CacheManager, cache_types::CacheMetadata, config::SharedStorageConfig, Result};
 use std::time::Duration;
 use tempfile::TempDir;
 
@@ -20,7 +15,7 @@ fn create_test_cache_manager(temp_dir: &TempDir) -> CacheManager {
     CacheManager::new_with_shared_storage(
         temp_dir.path().to_path_buf(),
         1024 * 1024 * 1024, // 1GB max cache size
-        s3_proxy::cache::CacheEvictionAlgorithm::TinyLFU,
+        crate::cache::CacheEvictionAlgorithm::TinyLFU,
         1024,
         true,
         Duration::from_secs(3600), // GET_TTL: 1 hour
@@ -31,7 +26,7 @@ fn create_test_cache_manager(temp_dir: &TempDir) -> CacheManager {
         10.0,
         true,                       // write_cache_enabled: true - required for write cache tests
         Duration::from_secs(86400), // 1 day incomplete_upload_ttl
-        s3_proxy::config::MetadataCacheConfig::default(),
+        crate::config::MetadataCacheConfig::default(),
         95,                                 // eviction_trigger_percent
         80,                                 // eviction_target_percent
         true,                               // read_cache_enabled
@@ -57,7 +52,7 @@ fn create_test_metadata(etag: &str, content_length: u64) -> CacheMetadata {
 }
 
 /// Helper function to store write cache entry using unified storage format
-/// Routes through `common::put_through_write_cache`, which mirrors the production
+/// Routes through `super::support::put_through_write_cache`, which mirrors the production
 /// signed-PUT write-through path, to store data in metadata/ + ranges/ directories
 async fn store_write_cache_entry_unified(
     cache_manager: &CacheManager,
@@ -65,7 +60,7 @@ async fn store_write_cache_entry_unified(
     data: &[u8],
     metadata: &CacheMetadata,
 ) -> Result<()> {
-    common::put_through_write_cache(
+    super::support::put_through_write_cache(
         cache_manager,
         cache_key,
         data,

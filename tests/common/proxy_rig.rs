@@ -85,10 +85,24 @@ struct MockState {
     /// The status and body every request other than GET and HEAD is answered with; `None`
     /// answers them `501`.
     write_reply: Option<(u16, String)>,
+    /// The `ETag` header `write_reply`'s response carries, when set, as S3's answer to a PUT does.
+    write_etag: Option<String>,
     /// Every request other than GET and HEAD that reached the origin: method and path.
     writes: Vec<(String, String)>,
+    /// The `Referer` of each request in `writes`, in order.
+    write_referers: Vec<Option<String>>,
+    /// Add `x-amz-request-id` and `x-amz-id-2` to every GET and HEAD answer, as S3 does.
+    request_ids: bool,
     /// Answer a GET or HEAD whose `If-None-Match` names the current ETag `304`.
     honour_if_none_match: bool,
+    /// Evaluate a GET's or HEAD's `If-Match` as S3 does, before `If-None-Match`: `*` holds for
+    /// any object, a list holds when one strong member is the current ETag, and a weak member
+    /// never holds. One that fails is answered `412 PreconditionFailed`, with no `ETag`.
+    honour_if_match: bool,
+    /// The status and body every GET and HEAD is answered with, when set.
+    get_reply: Option<(u16, String)>,
+    /// Hold the next GET or HEAD answer to this path, once computed, until the gate resumes.
+    hold: Option<(String, Arc<HoldGate>)>,
     /// The `If-None-Match` of each GET and HEAD that reached the origin, per path, in order
     /// (`None` for a request without one).
     if_none_match: HashMap<String, Vec<Option<String>>>,
@@ -101,10 +115,40 @@ struct MockState {
     /// Cut the body of a `200` to a GET with no `Range` and no `partNumber` after this many
     /// bytes, then fail it, as an upstream break mid-body does.
     cut_whole_get: Option<usize>,
+    /// The same for a `206` (a ranged or `partNumber` GET).
+    cut_partial_get: Option<usize>,
+    /// The `Last-Modified` every GET and HEAD answer carries; `None` sends
+    /// [`DEFAULT_LAST_MODIFIED`].
+    last_modified: Option<String>,
+    /// Answer a `partNumber` GET with no `Content-Range`.
+    part_without_content_range: bool,
+    /// The `Last-Modified` header `write_reply`'s response carries, when set.
+    write_last_modified: Option<String>,
 }
+
+/// The `Last-Modified` the origin sends unless a test sets another.
+pub const DEFAULT_LAST_MODIFIED: &str = "Wed, 01 Jan 2025 00:00:00 GMT";
 
 /// The upload ID the origin gives every CreateMultipartUpload while it stages uploads.
 pub const UPLOAD_ID: &str = "upload-1";
+
+/// A held answer ([`MockOrigin::hold_next`]): `reached` fires once the answer is computed, and
+/// the answer is sent once `resume` is notified.
+#[derive(Default)]
+pub struct HoldGate {
+    pub reached: tokio::sync::Notify,
+    pub resume: tokio::sync::Notify,
+}
+
+/// Whether an `If-Match` value holds for an object whose ETag is `etag`, as S3 evaluates it.
+fn if_match_holds(value: &str, etag: &str) -> bool {
+    let value = value.trim();
+    value == "*"
+        || value
+            .split(',')
+            .map(str::trim)
+            .any(|tag| !tag.starts_with("W/") && tag == etag)
+}
 
 /// The origin. Clone shares state.
 #[derive(Clone, Default)]
@@ -171,12 +215,40 @@ impl MockOrigin {
         self.state.lock().unwrap().write_reply = reply.map(|(s, b)| (s, b.to_string()));
     }
 
+    /// Add an `ETag` header to the reply [`Self::set_write_reply`] sets, as S3 does to a PUT's
+    /// `200`: without one the proxy does not cache the PUT (`None` removes it).
+    pub fn set_write_etag(&self, etag: Option<&str>) {
+        self.state.lock().unwrap().write_etag = etag.map(str::to_string);
+    }
     /// Requests other than GET and HEAD that reached the origin, as `(method, path)`.
     pub fn writes(&self) -> Vec<(String, String)> {
         self.state.lock().unwrap().writes.clone()
     }
+    /// The `Referer` of each request [`Self::writes`] lists, in the same order.
+    pub fn write_referers(&self) -> Vec<Option<String>> {
+        self.state.lock().unwrap().write_referers.clone()
+    }
+    /// Add `x-amz-request-id` and `x-amz-id-2` to every GET and HEAD answer from now on.
+    pub fn set_request_ids(&self, on: bool) {
+        self.state.lock().unwrap().request_ids = on;
+    }
 
     /// Answer a GET or HEAD whose `If-None-Match` names the current ETag `304`, from now on.
+    /// Evaluate `If-Match` as S3 does from now on ([`MockState::honour_if_match`]).
+    pub fn set_honour_if_match(&self, on: bool) {
+        self.state.lock().unwrap().honour_if_match = on;
+    }
+    /// Answer every GET and HEAD with `status` and `body` from now on, or as usual for `None`.
+    pub fn set_get_reply(&self, reply: Option<(u16, &str)>) {
+        self.state.lock().unwrap().get_reply = reply.map(|(s, b)| (s, b.to_string()));
+    }
+    /// Hold the next GET or HEAD answer to `raw_path`, computed from the object as it is when
+    /// the request arrives, until the returned gate resumes.
+    pub fn hold_next(&self, raw_path: &str) -> Arc<HoldGate> {
+        let gate = Arc::new(HoldGate::default());
+        self.state.lock().unwrap().hold = Some((raw_path.to_string(), Arc::clone(&gate)));
+        gate
+    }
     pub fn set_honour_if_none_match(&self, on: bool) {
         self.state.lock().unwrap().honour_if_none_match = on;
     }
@@ -218,27 +290,73 @@ impl MockOrigin {
     pub fn set_cut_whole_get(&self, cut: Option<usize>) {
         self.state.lock().unwrap().cut_whole_get = cut;
     }
-    /// [`Self::handle`], with the body cut when `MockState::cut_whole_get` applies.
+    /// Cut every `206` GET body after `cut` bytes from now on; `None` sends bodies whole.
+    pub fn set_cut_partial_get(&self, cut: Option<usize>) {
+        self.state.lock().unwrap().cut_partial_get = cut;
+    }
+    /// Answer every GET and HEAD with this `Last-Modified` from now on.
+    pub fn set_last_modified(&self, last_modified: &str) {
+        self.state.lock().unwrap().last_modified = Some(last_modified.to_string());
+    }
+    /// Answer `partNumber` GETs with no `Content-Range` from now on.
+    pub fn set_part_without_content_range(&self, on: bool) {
+        self.state.lock().unwrap().part_without_content_range = on;
+    }
+    /// Add a `Last-Modified` header to the reply [`Self::set_write_reply`] sets.
+    pub fn set_write_last_modified(&self, last_modified: Option<&str>) {
+        self.state.lock().unwrap().write_last_modified = last_modified.map(str::to_string);
+    }
+    /// [`Self::handle`], with the body cut when `MockState::cut_whole_get` or
+    /// `MockState::cut_partial_get` applies.
     async fn handle_cut(
         self,
         req: Request<Incoming>,
     ) -> Result<Response<BoxBody<Bytes, std::io::Error>>, hyper::Error> {
-        let cut = self.state.lock().unwrap().cut_whole_get;
-        let whole_get = req.method() == Method::GET
+        let (cut_whole, cut_partial) = {
+            let st = self.state.lock().unwrap();
+            (st.cut_whole_get, st.cut_partial_get)
+        };
+        let is_get = req.method() == Method::GET;
+        let whole_get = is_get
             && req.headers().get("range").is_none()
             && !req.uri().query().unwrap_or("").contains("partNumber=");
         let (parts, body) = self.handle(req).await?.into_parts();
+        let cut = match parts.status {
+            StatusCode::OK if whole_get => cut_whole,
+            StatusCode::PARTIAL_CONTENT if is_get => cut_partial,
+            _ => None,
+        };
         let body = match cut {
-            Some(cut) if whole_get && parts.status == StatusCode::OK => {
+            Some(cut) => {
                 let bytes = match body.collect().await {
                     Ok(collected) => collected.to_bytes(),
                     Err(never) => match never {},
                 };
-                let frames: Vec<Result<Frame<Bytes>, std::io::Error>> = vec![
-                    Ok(Frame::data(bytes.slice(..cut.min(bytes.len())))),
-                    Err(std::io::Error::other("the mock cut the body")),
-                ];
-                StreamBody::new(futures::stream::iter(frames)).boxed()
+                let head = bytes.slice(..cut.min(bytes.len()));
+                if parts.status == StatusCode::PARTIAL_CONTENT {
+                    // The break comes after the head and the first bytes are on the wire, so
+                    // the proxy has S3's headers before the body fails.
+                    let frames = futures::stream::unfold(0u8, move |step| {
+                        let head = head.clone();
+                        async move {
+                            match step {
+                                0 => Some((Ok(Frame::data(head)), 1)),
+                                1 => {
+                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                    Some((Err(std::io::Error::other("the mock cut the body")), 2))
+                                }
+                                _ => None,
+                            }
+                        }
+                    });
+                    StreamBody::new(frames).boxed()
+                } else {
+                    let frames: Vec<Result<Frame<Bytes>, std::io::Error>> = vec![
+                        Ok(Frame::data(head)),
+                        Err(std::io::Error::other("the mock cut the body")),
+                    ];
+                    StreamBody::new(futures::stream::iter(frames)).boxed()
+                }
             }
             _ => body.map_err(|never| match never {}).boxed(),
         };
@@ -276,12 +394,22 @@ impl MockOrigin {
             .get("if-none-match")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
+        let if_match = req
+            .headers()
+            .get("if-match")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
         let _body = req.into_body().collect().await?.to_bytes();
         if method != Method::GET && method != Method::HEAD {
-            let (reply, stage_uploads) = {
+            let (reply, stage_uploads, write_etag) = {
                 let mut st = self.state.lock().unwrap();
                 st.writes.push((method.to_string(), path.clone()));
-                (st.write_reply.clone(), st.stage_uploads)
+                st.write_referers.push(referer.clone());
+                (
+                    st.write_reply.clone(),
+                    st.stage_uploads,
+                    st.write_etag.clone(),
+                )
             };
             let has = |name: &str| query.split('&').any(|p| p.split('=').next() == Some(name));
             if stage_uploads && method == Method::POST && has("uploads") {
@@ -307,20 +435,31 @@ impl MockOrigin {
                 }
             }
             return Ok(match reply {
-                Some((status, body)) => Response::builder()
-                    .status(status)
-                    .header("content-type", "application/xml")
-                    .header("content-length", body.len().to_string())
-                    .body(Full::new(Bytes::from(body)))
-                    .unwrap(),
+                Some((status, body)) => {
+                    let mut reply = Response::builder()
+                        .status(status)
+                        .header("content-type", "application/xml")
+                        .header("content-length", body.len().to_string());
+                    if let Some(etag) = write_etag {
+                        reply = reply.header("etag", etag);
+                    }
+                    if let Some(lm) = self.state.lock().unwrap().write_last_modified.clone() {
+                        reply = reply.header("last-modified", lm);
+                    }
+                    reply.body(Full::new(Bytes::from(body))).unwrap()
+                }
                 None => Response::builder()
                     .status(StatusCode::NOT_IMPLEMENTED)
                     .body(Full::new(Bytes::new()))
                     .unwrap(),
             });
         }
-        let (data, etag, corrupt_trailer, honour_if_none_match) = {
+        let (data, etag, corrupt_trailer, honour_if_none_match, honour_if_match, get_reply, hold) = {
             let mut st = self.state.lock().unwrap();
+            let hold = match &st.hold {
+                Some((held, _)) if *held == path => st.hold.take().map(|(_, gate)| gate),
+                _ => None,
+            };
             *st.hits.entry(path.clone()).or_insert(0) += 1;
             st.if_none_match
                 .entry(path.clone())
@@ -335,8 +474,23 @@ impl MockOrigin {
                 st.etag.clone().unwrap_or_else(|| etag_of(&path)),
                 st.corrupt_trailer,
                 st.honour_if_none_match,
+                st.honour_if_match,
+                st.get_reply.clone(),
+                hold,
             )
         };
+        if let Some(gate) = hold {
+            gate.reached.notify_one();
+            gate.resume.notified().await;
+        }
+        if let Some((status, body)) = get_reply {
+            return Ok(Response::builder()
+                .status(status)
+                .header("content-type", "application/xml")
+                .header("content-length", body.len().to_string())
+                .body(Full::new(Bytes::from(body)))
+                .unwrap());
+        }
         let Some(data) = data else {
             let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NoSuchKey</Code><Message>gone</Message></Error>";
             return Ok(Response::builder()
@@ -346,6 +500,19 @@ impl MockOrigin {
                 .body(Full::new(Bytes::from_static(xml.as_bytes())))
                 .unwrap());
         };
+        if honour_if_match
+            && if_match
+                .as_deref()
+                .is_some_and(|v| !if_match_holds(v, &etag))
+        {
+            let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold</Message><Condition>If-Match</Condition></Error>";
+            return Ok(Response::builder()
+                .status(StatusCode::PRECONDITION_FAILED)
+                .header("content-type", "application/xml")
+                .header("content-length", xml.len().to_string())
+                .body(Full::new(Bytes::from_static(xml.as_bytes())))
+                .unwrap());
+        }
         if honour_if_none_match && if_none_match.as_deref() == Some(etag.as_str()) {
             return Ok(Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
@@ -397,15 +564,26 @@ impl MockOrigin {
             } else {
                 (status, body, content_range, None)
             };
+        let (last_modified, part_without_content_range) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.last_modified
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_LAST_MODIFIED.to_string()),
+                st.part_without_content_range,
+            )
+        };
         let mut builder = Response::builder()
             .status(status)
             .header("content-length", body.len().to_string())
             .header("etag", etag)
-            .header("last-modified", "Wed, 01 Jan 2025 00:00:00 GMT")
+            .header("last-modified", last_modified)
             .header("content-type", "application/octet-stream")
             .header("accept-ranges", "bytes");
         if let Some(cr) = content_range {
-            builder = builder.header("content-range", cr);
+            if !(part_number.is_some() && part_without_content_range) {
+                builder = builder.header("content-range", cr);
+            }
         }
         if let Some(cr) = amz_content_range {
             builder = builder.header("x-amz-content-range", cr);
@@ -430,6 +608,11 @@ impl MockOrigin {
                     .header("x-amz-checksum-crc32", value)
                     .header("x-amz-checksum-type", "COMPOSITE");
             }
+        }
+        if self.state.lock().unwrap().request_ids {
+            builder = builder
+                .header("x-amz-request-id", "FILLER-REQUEST-ID")
+                .header("x-amz-id-2", "FILLER-ID-2");
         }
         let body = if method == Method::HEAD {
             Bytes::new()
@@ -480,6 +663,12 @@ pub struct RigOptions {
     /// The Referer the proxy adds to the requests it sends (`server.add_referer_header`), or
     /// `None` for none.
     pub referer: Option<String>,
+    /// `cache.download_coordination.enabled`.
+    pub download_coordination: bool,
+    /// `cache.evaluate_conditions_from_cache`.
+    pub evaluate_conditions_from_cache: bool,
+    /// How long a cached HEAD entry stays fresh.
+    pub head_ttl: Duration,
 }
 impl Default for RigOptions {
     fn default() -> Self {
@@ -489,6 +678,9 @@ impl Default for RigOptions {
             get_ttl: Duration::from_secs(3600),
             referer: None,
             write_cache: true,
+            download_coordination: false,
+            evaluate_conditions_from_cache: true,
+            head_ttl: Duration::from_secs(3600),
         }
     }
 }
@@ -520,9 +712,10 @@ impl Rig {
         config.cache.cache_dir = dir.path().to_path_buf();
         config.cache.write_cache_enabled = options.write_cache;
         config.cache.read_cache_enabled = true;
-        config.cache.download_coordination.enabled = false;
+        config.cache.download_coordination.enabled = options.download_coordination;
+        config.cache.evaluate_conditions_from_cache = options.evaluate_conditions_from_cache;
         config.cache.get_ttl = options.get_ttl;
-        config.cache.head_ttl = Duration::from_secs(3600);
+        config.cache.head_ttl = options.head_ttl;
         config.cache.bucket_settings_staleness_threshold = Duration::ZERO;
         config.connection_pool.upstream_overrides.insert(
             mock_host.clone(),
@@ -568,6 +761,21 @@ impl Rig {
             cache_manager.create_configured_disk_cache_manager(),
         ));
         cache_manager.initialize().await.expect("cache init");
+        // A signed write waits at most `PUT_ROUTER_READ_BOUND` (250 ms) for the first PUT
+        // capacity snapshot and its bucket's origin-marker claim, and past either it is forwarded
+        // uncached, skipping the write-cache arm. The snapshot is taken here; each write's claim
+        // is settled in `send_to_host`.
+        if options.write_cache {
+            cache_manager.start_put_usage_refresher().await;
+            let warm_up_deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while cache_manager.put_capacity_usage().await.is_none() {
+                assert!(
+                    std::time::Instant::now() < warm_up_deadline,
+                    "fixture: no PUT capacity snapshot within 30 s"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
         disk.write().await.initialize().await.expect("disk init");
         let range_handler = Arc::new(RangeHandler::new(
             Arc::clone(&cache_manager),
@@ -672,6 +880,77 @@ impl Rig {
         headers: &[(&str, String)],
         body: Bytes,
     ) -> (StatusCode, Bytes) {
+        let (status, _, body) = self
+            .send_to_host(&self.mock_host, method, path_and_query, headers, body)
+            .await;
+        (status, body)
+    }
+    /// One request through the proxy with `host` as its `Host`, bounded by [`STEP`]; the
+    /// status, the response headers and the body.
+    pub async fn send_to_host(
+        &self,
+        host: &str,
+        method: &str,
+        path_and_query: &str,
+        headers: &[(&str, String)],
+        body: Bytes,
+    ) -> (StatusCode, hyper::HeaderMap, Bytes) {
+        // Settle a path-style write's bucket claim and rules first (see `Rig::new`). Not asserted
+        // to match: a test may seed another origin's marker on purpose. This claims the bucket
+        // for every path-style write to the mock host, whether or not `write_cache` is on,
+        // including the unshardable-key and uncacheable-spelling writes the router forwards
+        // before its own claim. So a rig test cannot assert that such a write leaves no origin
+        // marker.
+        if matches!(method, "PUT" | "POST" | "DELETE") && host == self.mock_host {
+            let key = path_and_query
+                .split('?')
+                .next()
+                .unwrap_or("")
+                .trim_start_matches('/');
+            if !key.is_empty() {
+                self.cache_manager
+                    .origin_verdict_within(key, host, Duration::from_secs(30))
+                    .await;
+                self.cache_manager.resolve_settings(key).await;
+            }
+        }
+        let fut = async {
+            let stream = TcpStream::connect(self.proxy).await.expect("connect");
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .expect("handshake");
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(path_and_query)
+                .header("host", host)
+                .header("content-length", body.len().to_string());
+            for (k, v) in headers {
+                builder = builder.header(*k, v.as_str());
+            }
+            let resp = sender
+                .send_request(builder.body(Full::new(body)).unwrap())
+                .await
+                .expect("proxy request");
+            let status = resp.status();
+            let response_headers = resp.headers().clone();
+            let body = resp.into_body().collect().await.expect("body").to_bytes();
+            (status, response_headers, body)
+        };
+        tokio::time::timeout(STEP, fut)
+            .await
+            .unwrap_or_else(|_| panic!("{} {} timed out", method, path_and_query))
+    }
+    /// [`Self::send`] that keeps going when the response body fails part-way (an upstream
+    /// break the proxy relays): the status, and the body or `None`.
+    pub async fn send_lossy(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        headers: &[(&str, String)],
+    ) -> (StatusCode, Option<Bytes>) {
         let fut = async {
             let stream = TcpStream::connect(self.proxy).await.expect("connect");
             let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
@@ -684,23 +963,22 @@ impl Rig {
                 .method(method)
                 .uri(path_and_query)
                 .header("host", self.mock_host.as_str())
-                .header("content-length", body.len().to_string());
+                .header("content-length", "0");
             for (k, v) in headers {
                 builder = builder.header(*k, v.as_str());
             }
             let resp = sender
-                .send_request(builder.body(Full::new(body)).unwrap())
+                .send_request(builder.body(Full::new(Bytes::new())).unwrap())
                 .await
                 .expect("proxy request");
             let status = resp.status();
-            let body = resp.into_body().collect().await.expect("body").to_bytes();
+            let body = resp.into_body().collect().await.ok().map(|c| c.to_bytes());
             (status, body)
         };
         tokio::time::timeout(STEP, fut)
             .await
             .unwrap_or_else(|_| panic!("{} {} timed out", method, path_and_query))
     }
-
     /// A signed GET with the given extra headers.
     pub async fn get(&self, raw_path: &str, extra: &[(&str, String)]) -> (StatusCode, Bytes) {
         let mut headers = vec![("authorization", AUTH.to_string())];

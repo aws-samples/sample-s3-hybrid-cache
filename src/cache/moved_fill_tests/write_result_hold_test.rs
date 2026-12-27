@@ -27,15 +27,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex, Semaphore};
 
-use s3_proxy::cache::{CacheEvictionAlgorithm, CacheManager};
-use s3_proxy::config::{Config, UpstreamOverrideConfig, UpstreamScheme};
-use s3_proxy::http_proxy::HttpProxy;
-use s3_proxy::inflight_ledger::InflightLedger;
-use s3_proxy::inflight_tracker::InFlightTracker;
-use s3_proxy::logging::LoggerManager;
-use s3_proxy::range_handler::RangeHandler;
-use s3_proxy::s3_client::S3Client;
-use s3_proxy::S3ClientApi;
+use crate::cache::{CacheEvictionAlgorithm, CacheManager};
+use crate::config::{Config, UpstreamOverrideConfig, UpstreamScheme};
+use crate::http_proxy::HttpProxy;
+use crate::inflight_ledger::InflightLedger;
+use crate::inflight_tracker::InFlightTracker;
+use crate::logging::LoggerManager;
+use crate::range_handler::RangeHandler;
+use crate::s3_client::S3Client;
+use crate::S3ClientApi;
 
 const AUTH: &str = "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260101/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=0000"; // gitleaks:allow
 const TEST_BOUND: Duration = Duration::from_secs(60);
@@ -773,7 +773,7 @@ async fn assert_spelling_settled(write: Write<'_>) {
         send_streaming(&p, write.method, &write.uri, &extra, write.body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{}: status", write.label);
     p.cache
-        .store_put_as_write_cached_range(
+        .put_guarded_for_test(
             &spelling,
             OLD_BODY,
             OLD_ETAG.to_string(),
@@ -896,7 +896,7 @@ async fn a_copy_whose_result_stamp_runs_out_of_budget_is_not_followed_by_the_rep
         String::from_utf8_lossy(OLD_BODY),
         "{label}: precondition: the window GET caches the replaced version"
     );
-    let held = s3_proxy::metadata_lock_manager::try_acquire_slot_lock(p.dir.path(), &cache_key)
+    let held = crate::metadata_lock_manager::try_acquire_slot_lock(p.dir.path(), &cache_key)
         .expect("fixture: hold the key's slot lock");
     assert!(
         !p.origin.committed.load(Ordering::SeqCst),
@@ -935,7 +935,7 @@ async fn a_copy_whose_result_stamp_runs_out_of_budget_is_not_followed_by_the_rep
 async fn a_complete_with_no_recorded_headers_is_not_followed_by_the_replaced_version() {
     let label = "signed CompleteMultipartUpload, no recorded representation headers";
     let p = proxy(PATIENT_IDLE, true, None).await;
-    let staged = s3_proxy::signed_put_handler::mpu_upload_dir(p.dir.path(), UPLOAD);
+    let staged = crate::signed_put_handler::mpu_upload_dir(p.dir.path(), UPLOAD);
     std::fs::create_dir_all(&staged).expect("fixture: the staged upload");
     std::fs::write(staged.join("upload.meta"), "{}")
         .expect("fixture: a tracker that records no representation headers");

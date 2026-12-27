@@ -117,6 +117,11 @@ fn one_unreadable_document_makes_the_gauge_absent_not_partial() {
 ///
 /// Red sides: subtract `sizes.total_cache_size` at the call site in `collect_cache_metrics` (the drift
 /// then reads 1,000,000 - 7,000 - 4,096), or subtract `0` there (it then reads 1,000,000).
+///
+/// The seeded state carries an object count and a fresh `size_tracking/validation.json`, so
+/// `initialize` requests no startup validation. Without them it requests one at once, and its census
+/// of the empty `metadata/` re-grounds `total_size` to 0; when that installs before the scrape, the
+/// `total_cache_size` precondition reads 4,096.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_drift_ignores_in_progress_part_bytes() {
     use s3_proxy::cache::{CacheEvictionAlgorithm, CacheManager};
@@ -133,11 +138,24 @@ async fn the_drift_ignores_in_progress_part_bytes() {
     std::fs::create_dir_all(dir.join("size_tracking")).unwrap();
     let previous = s3_proxy::journal_consolidator::SizeState {
         total_size: TOTAL_SIZE,
+        cached_objects: 1,
         ..Default::default()
     };
     std::fs::write(
         dir.join("size_tracking").join("size_state.json"),
         serde_json::to_string_pretty(&previous).unwrap(),
+    )
+    .unwrap();
+    // A validation that agreed with that total, just now: no startup validation is requested.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    std::fs::write(
+        dir.join("size_tracking").join("validation.json"),
+        format!(
+            r#"{{"last_validation":{now},"scanned_size":{TOTAL_SIZE},"tracked_size":{TOTAL_SIZE},"drift_bytes":0,"scan_duration_ms":0,"metadata_files_scanned":1}}"#
+        ),
     )
     .unwrap();
     // The fold epoch, before the first read of it.

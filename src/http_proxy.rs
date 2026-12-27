@@ -642,6 +642,14 @@ pub(crate) fn add_proxy_referer(
         .map(|(_, v)| v.clone());
     maybe_add_referer(headers, proxy_referer, auth.as_deref());
 }
+/// The bucket and object key a GET is counted under in `bucket_traffic`: the ones its cache
+/// entry is filed under for this `host` ([`CacheManager::request_bucket_and_key`]), so a
+/// virtual-hosted request and a root-level key are counted under their own bucket. `None`
+/// for a request with no object (a bucket-level GET, such as ListObjects).
+pub(crate) fn bucket_traffic_target(path: &str, host: &str) -> Option<(String, String)> {
+    let (bucket, key) = CacheManager::request_bucket_and_key(path, Some(host));
+    (!bucket.is_empty() && !key.is_empty()).then_some((bucket, key))
+}
 /// What the proxy appends to its Referer on a revalidation it built: a request carrying an
 /// `If-None-Match` or `If-Modified-Since` the proxy supplied for its cached entry. S3 server
 /// access logs then show `Hybrid Cache for Amazon S3/<version> (<host>) revalidation`, so a
@@ -745,13 +753,17 @@ const RESPONSE_HEADER_OVERRIDE_PARAMS: [&str; 6] = [
 ///   bypass further down names it; it never reads or writes the cache either way.
 /// - `partNumber`: GetObject/HeadObject part selection. A GET is served from, and stored as,
 ///   the part's range; a part-scoped HEAD is bypassed before this check.
-/// - `x-id`: the operation name some AWS SDKs append (`x-id=GetObject`). S3 ignores it.
+/// - Custom access log parameters, which [`HttpProxy::is_s3_custom_log_param`] recognises
+///   (`x-corr=abc`), on a host that is Amazon S3. S3 ignores them and records them in its
+///   server access log. To any other host only `x-id`, which AWS SDKs append to every store
+///   (`x-id=GetObject`), is allowed: some S3-compatible stores act on `x-` names of their
+///   own (Alibaba OSS `x-oss-process` returns a processed image).
 /// - [`PRESIGNED_AUTH_QUERY_PARAMS`]: query-string authentication. These authenticate the
 ///   request and do not change what S3 returns.
 ///
 /// The `response-*` overrides are not here: they change the response's headers, so those
 /// requests are forwarded uncached before this check runs.
-const OBJECT_READ_QUERY_PARAMS: [&str; 3] = ["versionId", "partNumber", "x-id"];
+const OBJECT_READ_QUERY_PARAMS: [&str; 2] = ["versionId", "partNumber"];
 /// Query-string authentication parameters: SigV4 and SigV4a presigned URLs (`X-Amz-*`) and
 /// SigV2 (`AWSAccessKeyId`, `Signature`, `Expires`, plus `x-amz-security-token`, which the
 /// case-insensitive match of `X-Amz-Security-Token` covers). Matched ignoring ASCII case,
@@ -777,6 +789,9 @@ const WRITE_STAMP_PENDING_BYPASS_REASON: &str = "write_stamp_pending";
 /// The `cache_bypasses_by_reason` and `skipped_puts_total` key for a request this proxy forwarded
 /// uncached because its volume-stall breaker was open.
 const VOLUME_STALLED_REASON: &str = "volume_stalled";
+/// `cache_bypasses_by_reason` key for a GET, HEAD or PUT sent to S3 uncached because of how
+/// its path is spelled ([`CacheManager::is_uncacheable_request_spelling`]).
+const UNCACHEABLE_PATH_SPELLING_REASON: &str = "uncacheable_path_spelling";
 /// `cache_bypasses_by_reason` key for a GET whose `Range` names more than one range.
 const MULTI_RANGE_BYPASS_REASON: &str = "multi_range";
 /// The operation a GET is forwarded under, uncached, when its `.meta` exists and could not be
@@ -793,8 +808,133 @@ const APPEND_MD5_RESPONSE_NOT_STORED: &str = "append-md5 response not stored";
 /// `forward_get_head_to_s3_and_cache` gets a buffered body from S3, which it forwards unstored.
 const BUFFERED_RESPONSE_NOT_STORED: &str = "a buffered response from S3 is not stored";
 /// `cache_bypasses_by_reason` key for a GET or HEAD forwarded uncached because a query
-/// parameter is outside the object-read allowlist.
+/// parameter is outside the object-read allowlist and the `x-` family.
 const UNRECOGNISED_QUERY_BYPASS_REASON: &str = "unrecognised_query";
+/// `cache_bypasses_by_reason` key for a GET or HEAD to a host that is not Amazon S3 carrying a
+/// request header outside [`NON_AWS_CACHEABLE_REQUEST_HEADERS`], or an `Accept-Encoding` that
+/// admits a coding other than `identity` ([`HttpProxy::has_nonstandard_request_headers`]).
+const NONSTANDARD_HEADER_BYPASS_REASON: &str = "nonstandard_header";
+/// Request header names, lowercase, that a GET or HEAD to a host other than Amazon S3 may carry
+/// and still read or fill the cache. `accept-encoding` is admitted by its value
+/// ([`accept_encoding_admits_only_identity`]). No `x-amz-` or `x-forwarded-` name is admitted by
+/// prefix: a store can read one it does not list (`x-forwarded-host` can pick the bucket), so
+/// only the names below pass.
+///
+/// - S3's GetObject and HeadObject request headers, and `if-range`, which the proxy handles.
+/// - The `x-amz-` authentication and SDK names the clients checked send (`x-amz-date`,
+///   `x-amz-content-sha256`, `x-amz-security-token`, `x-amz-user-agent`, `x-amz-checksum-mode`,
+///   `x-amz-request-payer`, `x-amz-expected-bucket-owner`, `x-amz-te`), and `x-forwarded-for` and
+///   `x-forwarded-proto`. The SSE-C names are not listed and `has_sse_c_headers` catches them
+///   first.
+/// - Transport and authentication, `proxy-connection` included: curl and other clients add it
+///   to a request sent through `HTTP_PROXY`.
+/// - SDK and tracing metadata.
+/// - Content negotiation and browser fetch metadata, which S3 does not act on.
+///
+/// Any other name is outside what S3 defines for an object read, and some S3-compatible stores
+/// change their answer by one: MinIO's `x-minio-extract` returns an archive member, and Huawei
+/// OBS, Tencent COS, Volcengine TOS and Google Cloud Storage take SSE-C keys under names of
+/// their own. `origin` is left out, because a CORS answer depends on it.
+const NON_AWS_CACHEABLE_REQUEST_HEADERS: &[&str] = &[
+    "if-match",
+    "if-none-match",
+    "if-modified-since",
+    "if-unmodified-since",
+    "if-range",
+    "range",
+    "host",
+    "authorization",
+    "date",
+    "content-length",
+    "content-type",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "expect",
+    "via",
+    "x-amz-date",
+    "x-amz-content-sha256",
+    "x-amz-security-token",
+    "x-amz-user-agent",
+    "x-amz-checksum-mode",
+    "x-amz-request-payer",
+    "x-amz-expected-bucket-owner",
+    "x-amz-te",
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "user-agent",
+    "amz-sdk-invocation-id",
+    "amz-sdk-request",
+    "x-amzn-trace-id",
+    "traceparent",
+    "tracestate",
+    "accept",
+    "accept-language",
+    "cache-control",
+    "pragma",
+    "referer",
+    "sec-fetch-site",
+    "sec-fetch-mode",
+    "sec-fetch-dest",
+    "sec-fetch-user",
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "sec-ch-ua-platform",
+    "priority",
+    "dnt",
+];
+
+/// Whether an `Accept-Encoding` value admits no content coding other than `identity`
+/// (RFC 9110 section 12.5.3): it is empty, or every listed coding other than `identity`, `*`
+/// included, carries `q=0`. Codings and the `q` name compare ignoring ASCII case. A value that
+/// does not parse as the RFC's grammar counts as admitting another coding.
+pub(crate) fn accept_encoding_admits_only_identity(value: &str) -> bool {
+    fn ows(c: char) -> bool {
+        c == ' ' || c == '\t'
+    }
+    fn tchar(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+    }
+    // `Some(true)` for a weight of zero, `None` for a value outside the qvalue grammar.
+    fn qvalue_is_zero(q: &str) -> Option<bool> {
+        let (int, frac) = q.split_once('.').unwrap_or((q, ""));
+        if frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let zero_frac = frac.bytes().all(|b| b == b'0');
+        match int {
+            "0" => Some(zero_frac),
+            "1" if zero_frac => Some(false),
+            _ => None,
+        }
+    }
+    value.split(',').all(|member| {
+        let mut parts = member.split(';');
+        let coding = parts.next().unwrap_or("").trim_matches(ows);
+        if coding.is_empty() {
+            // An empty list element carries nothing; a weight without a coding is malformed.
+            return parts.next().is_none();
+        }
+        if !coding.bytes().all(tchar) {
+            return false;
+        }
+        let mut weight_is_zero = None;
+        for param in parts {
+            let Some((name, q)) = param.trim_matches(ows).split_once('=') else {
+                return false;
+            };
+            if weight_is_zero.is_some() || !name.eq_ignore_ascii_case("q") {
+                return false;
+            }
+            match qvalue_is_zero(q) {
+                Some(zero) => weight_is_zero = Some(zero),
+                None => return false,
+            }
+        }
+        coding.eq_ignore_ascii_case("identity") || weight_is_zero == Some(true)
+    })
+}
 /// `cache_bypasses_by_reason` key for a `partNumber` that is not an integer in S3's
 /// range (1 to 10,000), forwarded uncached so S3 returns its own error.
 const INVALID_PART_NUMBER_BYPASS_REASON: &str = "invalid_part_number";
@@ -1102,6 +1242,20 @@ pub(crate) fn may_materialise(range_size: u64, extents: &[crate::cache::Range]) 
             .all(|e| e.end - e.start < BUFFERED_OPERATION_BOUND)
 }
 
+/// The parts of `span` that fall in `missing`, in ascending order: what a hole fetch of a
+/// consolidated span stores, so the cached bytes between two holes are not stored again.
+fn holes_within_span(missing: &[RangeSpec], span: &RangeSpec) -> Vec<(u64, u64)> {
+    let mut holes: Vec<(u64, u64)> = missing
+        .iter()
+        .filter_map(|m| {
+            let start = m.start.max(span.start);
+            let end = m.end.min(span.end);
+            (start <= end).then_some((start, end))
+        })
+        .collect();
+    holes.sort_unstable();
+    holes
+}
 /// Plan a chained serve: for extents whose union covers `[start, end]` with no gap,
 /// return `(extent index, skip, take)` per extent in ascending order. `None` on a gap.
 pub(crate) fn plan_chained_slices(
@@ -1828,6 +1982,8 @@ impl HttpProxy {
         // Pinned by `tests::ready_signal_fires_only_after_initialize_and_wiring`.
         self.ready_tx.send_replace(true);
 
+        // Tells the open connections to stop taking requests once the accept loop has stopped.
+        let (draining_tx, draining_rx) = tokio::sync::watch::channel(false);
         let mut accept_errors = crate::accept_policy::AcceptErrorLog::new();
         loop {
             tokio::select! {
@@ -1866,6 +2022,7 @@ impl HttpProxy {
                             let destination_policy = self.destination_policy.clone();
                             let policy_resolver = self.policy_resolver.clone();
                             let inflight_ledger = Arc::clone(&self.inflight_ledger);
+                            let draining = draining_rx.clone();
 
                             tokio::spawn(async move {
                                 if let Err(e) = Self::serve_connection(
@@ -1885,6 +2042,7 @@ impl HttpProxy {
                                     policy_resolver,
                                     inflight_ledger,
                                     connection_permit,
+                                    draining,
                                 )
                                 .await
                                 {
@@ -1904,6 +2062,9 @@ impl HttpProxy {
             }
         }
 
+        // Stop taking requests on the open connections: each finishes the request in flight and
+        // closes, so graceful shutdown's wait for size-changing work can end.
+        let _ = draining_tx.send(true);
         // Drain period: wait for in-flight connections to complete
         let drain_timeout = Duration::from_secs(5);
         let drain_start = std::time::Instant::now();
@@ -1951,6 +2112,7 @@ impl HttpProxy {
         policy_resolver: Option<Arc<TokioResolver>>,
         inflight_ledger: Arc<crate::inflight_ledger::InflightLedger>,
         connection_permit: crate::accept_policy::ConnectionPermit,
+        mut draining: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
         let io = TokioIo::new(stream);
         let requests_started = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1958,6 +2120,8 @@ impl HttpProxy {
 
         // Track active connection
         active_connections.fetch_add(1, Ordering::Relaxed);
+        // Its requests can credit or debit the size figure until it closes.
+        let _cache_work = crate::shutdown::CacheWorkGuard::begin();
 
         let service = service_fn(move |req| {
             requests_seen.fetch_add(1, Ordering::Relaxed);
@@ -1996,9 +2160,21 @@ impl HttpProxy {
         });
 
         let limiter = connection_permit.limiter();
-        let result = crate::accept_policy::http1_builder(limiter.header_read_timeout())
-            .serve_connection(io, service)
-            .await;
+        let connection = crate::accept_policy::http1_builder(limiter.header_read_timeout())
+            .serve_connection(io, service);
+        tokio::pin!(connection);
+        // At graceful shutdown the connection stops taking requests: the one in flight finishes
+        // and its response is sent, then the connection closes instead of reading another.
+        let mut drain_started = false;
+        let result = loop {
+            tokio::select! {
+                result = connection.as_mut() => break result,
+                _ = crate::shutdown::connection_drain_requested(&mut draining), if !drain_started => {
+                    drain_started = true;
+                    connection.as_mut().graceful_shutdown();
+                }
+            }
+        };
         if result.as_ref().is_err_and(|err| err.is_timeout()) {
             limiter.on_header_read_timeout(requests_started.load(Ordering::Relaxed), addr);
         } else if let Err(err) = result {
@@ -2364,6 +2540,7 @@ impl HttpProxy {
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
         let host_header = Some(host.clone());
+        let traffic_host = host.clone();
 
         debug!(
             "Processing {} {} from host: {}",
@@ -2378,7 +2555,9 @@ impl HttpProxy {
         // Handle the request based on method
         let (response, served_from_cache) = match method {
             Method::GET | Method::HEAD => {
-                let resp = Self::handle_get_head_request(
+                // The documents the request's lookups load, for the fills' header-time step
+                // (`CacheManager::act_on_origin_answer`).
+                let resp = crate::cache::with_request_documents(Self::handle_get_head_request(
                     req,
                     host,
                     config.clone(),
@@ -2389,7 +2568,7 @@ impl HttpProxy {
                     inflight_tracker,
                     &proxy_referer,
                     Some(permit),
-                )
+                ))
                 .await?;
                 // Check if response has cache hit header
                 let from_cache =
@@ -2401,7 +2580,9 @@ impl HttpProxy {
                 // closes the connection while the response is pending, and a write S3 may
                 // have executed must still reach its invalidation.
                 let config = config.clone();
+                let cache_work = crate::shutdown::CacheWorkGuard::begin();
                 let task = tokio::spawn(async move {
+                    let _cache_work = cache_work;
                     Self::handle_put_request(
                         req,
                         host,
@@ -2429,7 +2610,9 @@ impl HttpProxy {
             Method::POST | Method::DELETE => {
                 // In its own task, as the PUT arm, for the same reason.
                 let config = config.clone();
+                let cache_work = crate::shutdown::CacheWorkGuard::begin();
                 let task = tokio::spawn(async move {
+                    let _cache_work = cache_work;
                     Self::handle_other_request(
                         req,
                         host,
@@ -2544,20 +2727,15 @@ impl HttpProxy {
             // request-body byte count is available (signed_put_handler.rs and
             // handle_unsigned_put_request); recording them here too would double-count.
             if method == Method::GET {
-                // Derive bucket + object_key from the request URI (path-only).
-                let uri_path = uri.path();
-                let stripped = uri_path.strip_prefix('/').unwrap_or(uri_path);
-                let (bucket, object_key) = if let Some(slash_pos) = stripped.find('/') {
-                    (&stripped[..slash_pos], &stripped[slash_pos + 1..])
-                } else {
-                    (stripped, "")
-                };
-
-                // Only object GETs (non-empty key). Bucket-level GETs with no key
-                // (list-objects) are out of scope (GET object / PUT object|part only).
-                if !bucket.is_empty() && !object_key.is_empty() {
-                    let configured_prefixes = mm_guard.bucket_prefixes_for(bucket);
-                    let traffic_key = resolve_traffic_key(bucket, object_key, configured_prefixes);
+                // The bucket and object key come from the request's host and path as the
+                // cache key takes them. Only object GETs (non-empty key): bucket-level GETs
+                // with no key (list-objects) are out of scope (GET object / PUT object|part
+                // only).
+                if let Some((bucket, object_key)) = bucket_traffic_target(uri.path(), &traffic_host)
+                {
+                    let configured_prefixes = mm_guard.bucket_prefixes_for(&bucket);
+                    let traffic_key =
+                        resolve_traffic_key(&bucket, &object_key, configured_prefixes);
 
                     let bytes_sent = response
                         .headers()
@@ -2588,6 +2766,8 @@ impl HttpProxy {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
+            // A HEAD hit sends no body, so it adds nothing to `bytes_served_from_cache`.
+            let bytes = if method == Method::HEAD { 0 } else { bytes };
             cache_manager_for_stats.update_statistics(
                 served_from_cache,
                 bytes,
@@ -2991,6 +3171,19 @@ impl HttpProxy {
             });
         }
     }
+    /// Count one request sent to S3 uncached because of how its path is spelled, under the
+    /// `uncacheable_path_spelling` cache-bypass reason.
+    fn record_uncacheable_spelling_bypass(
+        metrics_manager: &Option<Arc<tokio::sync::RwLock<crate::metrics::MetricsManager>>>,
+    ) {
+        if let Some(metrics_mgr) = metrics_manager.clone() {
+            tokio::spawn(async move {
+                let mgr = metrics_mgr.read().await;
+                mgr.record_cache_bypass(UNCACHEABLE_PATH_SPELLING_REASON)
+                    .await;
+            });
+        }
+    }
 
     pub(crate) fn has_sse_c_headers(headers: &HashMap<String, String>) -> bool {
         headers.keys().any(|k| {
@@ -2998,6 +3191,36 @@ impl HttpProxy {
             k_lower == "x-amz-server-side-encryption-customer-algorithm"
                 || k_lower == "x-amz-server-side-encryption-customer-key"
                 || k_lower == "x-amz-server-side-encryption-customer-key-md5"
+        })
+    }
+
+    /// Whether a GET or HEAD to `host` carries a request header that keeps it out of the cache
+    /// because `host` is not Amazon S3: a name outside [`NON_AWS_CACHEABLE_REQUEST_HEADERS`], or an
+    /// `Accept-Encoding` that admits a coding
+    /// other than `identity` ([`accept_encoding_admits_only_identity`]).
+    ///
+    /// Amazon S3 answers an object read by the headers its GetObject and HeadObject syntax
+    /// lists, so a request to it is never judged here. Other stores act on headers of their
+    /// own, and Google Cloud Storage and Alibaba OSS send a different body by
+    /// `Accept-Encoding`. The cache key is the path, so such an answer would be served to every
+    /// reader of the key.
+    ///
+    /// Judged on the request's own headers, a value that is not text included, because the
+    /// range path forwards such a header with an empty value. `handle_request` removes the
+    /// proxy's internal headers before any handler runs, so none of them is judged.
+    pub(crate) fn has_nonstandard_request_headers(headers: &HeaderMap, host: &str) -> bool {
+        if crate::origin_identity::is_aws_s3_endpoint(host) {
+            return false;
+        }
+        headers.keys().any(|name| {
+            let name = name.as_str();
+            if name == "accept-encoding" {
+                return !headers
+                    .get_all(name)
+                    .iter()
+                    .all(|v| v.to_str().is_ok_and(accept_encoding_admits_only_identity));
+            }
+            !NON_AWS_CACHEABLE_REQUEST_HEADERS.contains(&name)
         })
     }
 
@@ -3009,9 +3232,13 @@ impl HttpProxy {
     /// operations that should never be cached regardless of cache bypass headers.
     ///
     /// Requirements: 1.1, 1.2, 2.1, 3.1, 4.1, 5.1, 6.1-6.7, 7.1-7.5
+    ///
+    /// `host` is the request's host: an `x-` query name other than `x-id` is an object read
+    /// only on Amazon S3 ([`OBJECT_READ_QUERY_PARAMS`]).
     pub fn should_bypass_cache(
         path: &str,
         query_params: &HashMap<String, String>,
+        host: Option<&str>,
     ) -> (bool, Option<String>, Option<String>) {
         // Requirement 4.1: Check for root path "/" - ListBuckets operation
         if path == "/" {
@@ -3133,10 +3360,11 @@ impl HttpProxy {
             );
         }
 
-        // Anything not known to be part of an object read fails closed.
+        // Anything outside the object-read allowlist and, on Amazon S3, the `x-` family fails
+        // closed.
         if let Some(name) = query_params
             .keys()
-            .find(|name| !Self::is_object_read_query_param(name))
+            .find(|name| !Self::is_object_read_query_param(name, host))
         {
             debug!(
                 "Query parameter {:?} is not part of an object read: forwarding uncached",
@@ -3154,17 +3382,42 @@ impl HttpProxy {
         (false, None, None)
     }
 
-    /// Whether a query parameter name may appear on an object read that reads or fills the
-    /// cache. See [`OBJECT_READ_QUERY_PARAMS`]. An empty name (`/k?` or `/k?a&&b`) carries
-    /// nothing and is allowed.
-    fn is_object_read_query_param(name: &str) -> bool {
+    /// Whether a query parameter name may appear on an object read to `host` that reads or
+    /// fills the cache. See [`OBJECT_READ_QUERY_PARAMS`]. An empty name (`/k?` or `/k?a&&b`)
+    /// carries nothing and is allowed. A custom access log parameter is allowed when `host` is
+    /// Amazon S3; to any other host only `x-id` is.
+    fn is_object_read_query_param(name: &str, host: Option<&str>) -> bool {
         name.is_empty()
             || OBJECT_READ_QUERY_PARAMS.contains(&name)
+            || (Self::is_s3_custom_log_param(name)
+                && (name == "x-id" || host.is_some_and(crate::origin_identity::is_aws_s3_endpoint)))
             || PRESIGNED_AUTH_QUERY_PARAMS
                 .iter()
                 .any(|p| p.eq_ignore_ascii_case(name))
     }
 
+    /// Whether `name` is a custom access log parameter: S3 ignores a query parameter whose
+    /// name starts with `x-` and records it in its server access log, so the request is
+    /// answered as it is without the parameter.
+    ///
+    /// Only the shape S3 documents is accepted. The prefix is lowercase `x-`, the rest is one
+    /// or more letters, digits, `-`, `.`, `_` or `~` (so the name equals its percent-decoded
+    /// form), and the rest does not start with `amz` in any letter case. S3 acts on
+    /// `x-amz-*` names (presigners hoist request headers into the query under them, and some
+    /// change the response or carry an SSE-C key), so those stay outside.
+    fn is_s3_custom_log_param(name: &str) -> bool {
+        let Some(rest) = name.strip_prefix("x-") else {
+            return false;
+        };
+        !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+            && !rest
+                .as_bytes()
+                .get(..3)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"amz"))
+    }
     /// Whether `query_params` carries an S3 response-header override
     /// (`response-content-type` and the five others GetObject and HeadObject accept),
     /// matched on the percent-decoded parameter name, ignoring ASCII case.
@@ -3382,6 +3635,18 @@ impl HttpProxy {
                 .is_some_and(|n| n > 0)
     }
 
+    /// Whether the request names an object version: a `versionId` query parameter, matched on
+    /// its percent-decoded name ignoring ASCII case, so every spelling S3 could read as
+    /// `versionId` counts. S3's answer to it is about the version it names, not the cached
+    /// current object, so the answer step never acts on it (R5's `versionId` exemption).
+    pub(crate) fn names_a_version(query_params: &HashMap<String, String>) -> bool {
+        query_params.keys().any(|name| {
+            percent_encoding::percent_decode_str(name)
+                .decode_utf8_lossy()
+                .eq_ignore_ascii_case("versionId")
+        })
+    }
+
     /// Parse a URI's query string into a parameter map.
     ///
     /// Extracted so the early part-scoped-HEAD bypass can ask about query
@@ -3433,7 +3698,9 @@ impl HttpProxy {
     /// length, so a CRT client sized the object from it and read
     /// exactly that many bytes. The full-object and buffered-range
     /// serves have always filtered both headers; this is matching
-    /// them, not inventing a third convention.
+    /// them, not inventing a third convention. `x-amz-request-id` and `x-amz-id-2` are not
+    /// replayed either: they identify the request that filled the entry, and the GET store
+    /// drops them for the same reason.
     fn head_hit_response(
         head_entry: &crate::cache::HeadCacheEntry,
     ) -> Response<BoxBody<Bytes, hyper::Error>> {
@@ -3450,6 +3717,8 @@ impl HttpProxy {
             let key_lower = key.to_ascii_lowercase();
             if key_lower == "content-length"
                 || key_lower == "content-range"
+                || key_lower == "x-amz-request-id"
+                || key_lower == "x-amz-id-2"
                 || is_request_only_header(key)
             {
                 continue;
@@ -3551,7 +3820,7 @@ impl HttpProxy {
         // and the cache key is path-only — caching plaintext obtained under one key and
         // serving it under a different (or missing) key would leak data. S3 enforces
         // the key end-to-end because SSE-C headers are in SignedHeaders. Forward
-        // verbatim to S3 with no cache lookup, no cache write, no merge.
+        // verbatim to S3: never answered from the cache, no cache write, no merge.
         if Self::has_sse_c_headers(&header_map) {
             debug!(
                 "Cache bypass: SSE-C request forwarded to S3 without caching: method={} path={}",
@@ -3564,12 +3833,16 @@ impl HttpProxy {
                     mgr.record_cache_bypass(&reason).await;
                 });
             }
-            return Self::forward_get_head_to_s3_without_caching(
+            // The proxy never caches an SSE-C object, so a version cached at this key is
+            // another one: S3's answer naming its ETag, or a `404`, is acted on (R5).
+            let act_key = Self::uncached_answer_key(&cache_manager, &uri, path, &host).await;
+            return Self::forward_uncached_then_act(
                 method,
                 uri,
                 host,
                 header_map,
                 s3_client,
+                act_key.as_deref().map(|key| (&cache_manager, key)),
                 Some("SSE-C"),
                 proxy_referer,
                 permit,
@@ -3577,6 +3850,59 @@ impl HttpProxy {
             .await;
         }
 
+        // REQUEST VOCABULARY BYPASS. To a host that is not Amazon S3, a GET or HEAD carrying a
+        // header S3 does not define for an object read, or an `Accept-Encoding` that admits a
+        // compressed coding, is neither read from nor filled into the cache
+        // ([`Self::has_nonstandard_request_headers`]). It sits ahead of the `no-cache` arm and of
+        // every key, range, part and coalescing path, so no lookup and no store sees it.
+        if Self::has_nonstandard_request_headers(headers, &host) {
+            debug!(
+                "Cache bypass ({}): forwarding without caching: method={} path={}",
+                NONSTANDARD_HEADER_BYPASS_REASON, method, path
+            );
+            if let Some(metrics_mgr) = metrics_manager.clone() {
+                tokio::spawn(async move {
+                    let mgr = metrics_mgr.read().await;
+                    mgr.record_cache_bypass(NONSTANDARD_HEADER_BYPASS_REASON)
+                        .await;
+                });
+            }
+            return Self::forward_get_head_to_s3_without_caching(
+                method,
+                uri,
+                host,
+                header_map,
+                s3_client,
+                Some(NONSTANDARD_HEADER_BYPASS_REASON),
+                proxy_referer,
+                permit,
+            )
+            .await;
+        }
+
+        // SPELLING BYPASS. A path that does not name one object for every store behind this
+        // host (a raw non-ASCII byte or `\`, a malformed `%`, a path-style `//bkt/k` or
+        // `/bkt%2Fk`, or, to a host that is not Amazon S3, a literal `+`, a `.` or `..`
+        // segment or `%5C`) is neither read from nor filled into the cache
+        // ([`CacheManager::is_uncacheable_request_spelling`]).
+        if CacheManager::is_uncacheable_request_spelling(path, Some(&host)) {
+            debug!(
+                "Cache bypass ({}): forwarding without caching: method={} path={}",
+                UNCACHEABLE_PATH_SPELLING_REASON, method, path
+            );
+            Self::record_uncacheable_spelling_bypass(&metrics_manager);
+            return Self::forward_get_head_to_s3_without_caching(
+                method,
+                uri,
+                host,
+                header_map,
+                s3_client,
+                Some(UNCACHEABLE_PATH_SPELLING_REASON),
+                proxy_referer,
+                permit,
+            )
+            .await;
+        }
         // Part-scoped HEAD bypass: a `HEAD ?partNumber=N` must neither read from
         // nor write to the whole-object cache entry.
         //
@@ -3598,10 +3924,10 @@ impl HttpProxy {
         // being fixed, to serve a request type that is rare and cheap.
         //
         // Placement is load-bearing: this sits with the SSE-C bypass, which is
-        // already ahead of `generate_cache_key` and `resolve_settings`, so no
-        // lookup and no store can happen. It parses the query itself because the
-        // main path's `query_params` is not built until well after the cache key
-        // exists.
+        // already ahead of `generate_cache_key` and `resolve_settings`, so it is
+        // never answered from the cache and nothing is stored. It parses the query
+        // itself because the main path's `query_params` is not built until well
+        // after the cache key exists.
         if method == Method::HEAD && Self::is_part_scoped_request(&Self::parse_query_params(&uri)) {
             debug!(
                 "Cache bypass: part-scoped HEAD forwarded to S3 without caching: path={} query={:?}",
@@ -3615,12 +3941,18 @@ impl HttpProxy {
                     mgr.record_cache_bypass(&reason).await;
                 });
             }
-            return Self::forward_get_head_to_s3_without_caching(
+            // S3's answer carries the whole object's ETag and Last-Modified and the part's
+            // length (`Content-Length`, `Content-Range`). It is acted on by its ETag and
+            // Last-Modified only (the step reads no length) and nothing is stored, so the part's
+            // length never becomes the object's.
+            let act_key = Self::uncached_answer_key(&cache_manager, &uri, path, &host).await;
+            return Self::forward_uncached_then_act(
                 method,
                 uri,
                 host,
                 header_map,
                 s3_client,
+                act_key.as_deref().map(|key| (&cache_manager, key)),
                 Some("part-scoped-head"),
                 proxy_referer,
                 permit,
@@ -3692,16 +4024,16 @@ impl HttpProxy {
             // Check if this operation is normally cacheable
             // LIST operations, metadata operations, etc. should never be cached
             // Requirements: 1.4, 3.4
-            let (is_non_cacheable_op, _, _) = Self::should_bypass_cache(path, &query_params);
+            let (bypassed_op, _, _) = Self::should_bypass_cache(path, &query_params, Some(&host));
+            let versioned_read = Self::names_a_version(&query_params);
             // A response-header override is never cached (see the main path's bypass below).
             // A `versionId` read is never cached either. `should_bypass_cache` allows the
             // parameter through (it is in `OBJECT_READ_QUERY_PARAMS`) because the mainline
             // bypass below handles it, and this arm returns before reaching it: without the
             // term here, a versioned read fills the *unversioned* key, so a later plain GET
             // of the same key is served the named version's bytes and ETag as a hit.
-            let is_non_cacheable_op = is_non_cacheable_op
-                || Self::has_response_header_overrides(&query_params)
-                || query_params.contains_key("versionId");
+            let is_non_cacheable_op =
+                bypassed_op || Self::has_response_header_overrides(&query_params) || versioned_read;
 
             // Determine if we should cache the response:
             // - NoStore mode: never cache (Requirement 2.3)
@@ -3750,14 +4082,29 @@ impl HttpProxy {
                 // A key whose resolved settings turn read caching off, by a rule or by
                 // the global default, is never filled: forward and stream it. The main
                 // gate does the same; this arm returned before reaching it, so a
-                // `no-cache` request stored what the rules exclude. Nothing is stored
-                // or invalidated here, and no origin marker is read or claimed.
+                // `no-cache` request stored what the rules exclude. Nothing is stored here
+                // and no origin marker is claimed. A cached copy is removed first, as the main
+                // gate removes it, when the bucket's recorded origin is this request's (its
+                // marker is read, never claimed). The main gate's origin guard runs before its
+                // removal, so another origin's read never removes the recorded origin's copy.
                 if !resolved_settings.read_cache_enabled {
                     debug!(
                         "Read caching disabled for path={}, source={:?}: forwarding the \
                          no-cache request without filling the cache",
                         path, resolved_settings.source
                     );
+                    let recorded_origin = cache_manager
+                        .origin_verdict_without_claim(&cache_key, &host)
+                        .await
+                        .is_some_and(|verdict| verdict.permits_cache());
+                    if recorded_origin {
+                        Self::invalidate_read_disabled_copy(
+                            &cache_manager,
+                            &cache_key,
+                            &metrics_manager,
+                        )
+                        .await;
+                    }
                     return Self::forward_get_head_to_s3_without_caching(
                         method,
                         uri,
@@ -3817,13 +4164,37 @@ impl HttpProxy {
                 )
                 .await;
             } else {
-                // Forward to S3 without caching (Requirement 2.3)
-                return Self::forward_get_head_to_s3_without_caching(
+                // Forward to S3 without caching (Requirement 2.3). A `no-store` read and a
+                // response-header override ask S3 about the object a cached version may hold,
+                // so S3's answer is acted on (R5) and nothing is stored. Not a `versionId` read,
+                // whose answer is about the version it names, nor an operation
+                // `should_bypass_cache` sends uncached. A key whose rules turn read caching off
+                // has its cached copy removed, as the main gate does.
+                let act_key = if bypassed_op || versioned_read {
+                    None
+                } else {
+                    Self::uncached_answer_key(&cache_manager, &uri, path, &host).await
+                };
+                let act_key = match act_key {
+                    Some(key)
+                        if !cache_manager
+                            .resolve_settings(&key)
+                            .await
+                            .read_cache_enabled =>
+                    {
+                        Self::invalidate_read_disabled_copy(&cache_manager, &key, &metrics_manager)
+                            .await;
+                        None
+                    }
+                    other => other,
+                };
+                return Self::forward_uncached_then_act(
                     method,
                     uri,
                     host,
                     forwarded_headers,
                     s3_client,
+                    act_key.as_deref().map(|key| (&cache_manager, key)),
                     None,
                     proxy_referer,
                     permit,
@@ -3947,12 +4318,16 @@ impl HttpProxy {
                         .await;
                 });
             }
-            return Self::forward_get_head_to_s3_without_caching(
+            // S3 answers an override with the plain read's ETag and Last-Modified, so its
+            // answer is about the cached object and is acted on (R5); nothing is stored.
+            let act_key = Self::uncached_answer_key(&cache_manager, &uri, path, &host).await;
+            return Self::forward_uncached_then_act(
                 method,
                 uri,
                 host,
                 header_map,
                 s3_client,
+                act_key.as_deref().map(|key| (&cache_manager, key)),
                 Some(RESPONSE_HEADER_OVERRIDE_BYPASS_REASON),
                 proxy_referer,
                 permit,
@@ -3962,10 +4337,11 @@ impl HttpProxy {
 
         // Check if this request should bypass cache - Requirement 7.1
         // GET and HEAD take the same rule: a HEAD naming a subresource (`?tagging`, `?acl`,
-        // `?uploadId`) or any query parameter outside `OBJECT_READ_QUERY_PARAMS` is not a
-        // HeadObject of the key, so it neither reads nor writes the key's HEAD entry.
+        // `?uploadId`) or any query parameter outside `OBJECT_READ_QUERY_PARAMS` (on Amazon S3,
+        // and the `x-` family) is not a HeadObject of the key, so it neither reads nor writes
+        // the key's HEAD entry.
         let (should_bypass, operation_type, reason) =
-            Self::should_bypass_cache(path, &query_params);
+            Self::should_bypass_cache(path, &query_params, Some(&host));
 
         // If bypass is needed, skip cache and forward directly to S3 - Requirement 7.4
         if should_bypass {
@@ -4094,12 +4470,38 @@ impl HttpProxy {
                         .await;
                 });
             }
-            return Self::forward_get_head_to_s3_without_caching(
+            // S3's answer goes to the key's pending retry in memory, with no volume read or
+            // lock before or after the forward (`CacheManager::note_origin_answer_while_pending`,
+            // which the step runs first): a pending removal removes what it finds when it lands,
+            // and a pending comparison of an unread document is told of this answer. Not while
+            // the volume is stalled, nor for a bucket whose origin marker names another origin,
+            // does not parse or was not read in time. A bucket this process has not judged is
+            // judged beside the forward, off the response path (`Self::uncached_answer_key`,
+            // which claims a bucket with no marker), and the answer is acted on once that
+            // judgement lands: inline if it has by the time S3's headers arrive, in the
+            // background otherwise. No response waits on it, and a late judgement still acts.
+            // The key stays pending on this proxy until then, so a retry of it that lands
+            // meanwhile does not leave the cached copy servable before the answer is acted on.
+            let stalled = cache_manager.volume_stalled();
+            let memoised = cache_manager.origin_verdict_memoised(&cache_key, &host);
+            let act = !stalled && memoised.is_some_and(|verdict| verdict.permits_cache());
+            let judgement = (!stalled && memoised.is_none()).then(|| {
+                let held = cache_manager.hold_pending_while_judged(&cache_key);
+                let manager = Arc::clone(&cache_manager);
+                let (uri, path, host) = (uri.clone(), path.to_string(), host.clone());
+                let judgement = tokio::spawn(async move {
+                    Self::uncached_answer_key(&manager, &uri, &path, &host).await
+                });
+                (Arc::clone(&cache_manager), held, judgement)
+            });
+            return Self::forward_uncached_then_act_judged(
                 method,
                 uri,
                 host,
                 header_map,
                 s3_client,
+                act.then_some((&cache_manager, cache_key.as_str())),
+                judgement,
                 Some(WRITE_STAMP_PENDING_BYPASS_REASON),
                 proxy_referer,
                 permit,
@@ -4223,7 +4625,7 @@ impl HttpProxy {
         // separately) so it disqualifies the Mode B pure-If-Match cache-serve fast path,
         // which likewise cannot evaluate it locally.
         //
-        // Dispatch rules:
+        // Dispatch rules (Mode B is the default, `evaluate_conditions_from_cache: true`):
         //   Mode B + pure If-Match (no other_conditional):
         //     → forward_to_s3 = false  only when the cached ETag matches the If-Match list
         //       (CRT fast path: serve from cache while the entry is fresh under get_ttl; the TTL is
@@ -4242,7 +4644,8 @@ impl HttpProxy {
         //       validator (Range honoured from cache; no TTL bypass — see the branch).
         //     → forward_to_s3 = true   otherwise, including every mismatch, because
         //       RFC 7233 §3.2 then requires the FULL current body with 200.
-        //   Mode A (default), Mode B non-If-Match/If-Range, or mixed conditional:
+        //   Mode A (`evaluate_conditions_from_cache: false`), Mode B non-If-Match/If-Range,
+        //   or mixed conditional:
         //     → forward_to_s3 = true   (S3 evaluates the precondition; fixes T6 and T8).
         //   Non-conditional:
         //     → forward_to_s3 = false  (normal cache-hit logic unchanged).
@@ -4483,7 +4886,8 @@ impl HttpProxy {
                 forward_to_s3 = false;
                 mode_b_if_match_serve = false;
             } else {
-                // Mode A (default) OR Mode B with If-None-Match / If-Modified-Since /
+                // Mode A (`evaluate_conditions_from_cache: false`) OR Mode B (the default)
+                // with If-None-Match / If-Modified-Since /
                 // If-Unmodified-Since OR mixed conditional (If-Match + other) OR a pure
                 // If-Match on a key whose resolved `get_ttl` is 0 that names another
                 // version than the cached one (see `mode_b_if_match_eligible` and
@@ -4525,44 +4929,7 @@ impl HttpProxy {
         // first GET/HEAD per key after the rule takes effect purges stale bytes.
         // Requirements: 2.3, 2.5
         if !resolved_settings.read_cache_enabled {
-            // Cheap existence probe: check if a cached copy exists before attempting
-            // deletion. Keeps the common case (a no-cache key never cached) free of
-            // a delete attempt and lock acquisition. Unjudged: an append-md5 entry, which the
-            // judged read reports absent, is a cached copy to purge too.
-            let has_cached_copy = cache_manager
-                .metadata_cached_unjudged(&cache_key)
-                .await
-                .ok()
-                .flatten()
-                .is_some();
-            if has_cached_copy {
-                // Eagerly invalidate: mirrors invalidate_all_ranges on DELETE.
-                // Log-and-continue on failure — never fail the client request because
-                // a delete failed.
-                if let Err(e) = cache_manager
-                    .invalidate_cache_unified_for_operation(&cache_key, "read_cache_disabled_eager")
-                    .await
-                {
-                    warn!(
-                        "Eager invalidation failed on read_cache_enabled=false gate: cache_key={}, error={}",
-                        cache_key, e
-                    );
-                } else {
-                    debug!(
-                        "Eagerly invalidated cached copy (read_cache_enabled=false): cache_key={}, source={:?}",
-                        cache_key, resolved_settings.source
-                    );
-                    if let Some(ref mm) = metrics_manager {
-                        let mm = mm.clone();
-                        tokio::spawn(async move {
-                            mm.read()
-                                .await
-                                .record_read_cache_disabled_invalidation()
-                                .await;
-                        });
-                    }
-                }
-            }
+            Self::invalidate_read_disabled_copy(&cache_manager, &cache_key, &metrics_manager).await;
 
             debug!(
                 "Read caching disabled for path={}, source={:?} — streaming directly from S3",
@@ -4596,7 +4963,7 @@ impl HttpProxy {
         // a corrupt one is left in place and the request continues as a miss whose fill
         // overwrites it, one that reads on the second attempt is judged like any other, and one
         // that stays unreadable is forwarded uncached, since a later read on the serve path
-        // could succeed.
+        // could succeed, with S3's answer acted on.
         // An entry an older proxy publishes after this probe is refused by the serve path's own
         // reads (`CacheManager::get_metadata_cached`, `reread_extent_spec`).
         if method == Method::GET {
@@ -4613,12 +4980,18 @@ impl HttpProxy {
                             mgr.record_cache_bypass(METADATA_UNREADABLE_OPERATION).await;
                         });
                     }
-                    return Self::forward_get_head_to_s3_without_caching(
+                    // S3's answer is acted on. The step cannot read the cached version either,
+                    // so a `404` removes the key, and an answer naming a version leaves the key
+                    // pending on this proxy until a retry reads the document and keeps it when
+                    // it names that version, or removes it (`act_on_unread_document`).
+                    return Self::forward_uncached_acting_on_answer(
                         method,
                         uri,
                         host,
                         header_map,
                         s3_client,
+                        &cache_manager,
+                        &cache_key,
                         Some(METADATA_UNREADABLE_OPERATION),
                         proxy_referer,
                         permit,
@@ -4638,12 +5011,14 @@ impl HttpProxy {
                             "Invalidating an append-md5 cache entry failed: cache_key={}, error={}; forwarding uncached",
                             cache_key, e
                         );
-                        return Self::forward_get_head_to_s3_without_caching(
+                        return Self::forward_uncached_acting_on_answer(
                             method,
                             uri,
                             host,
                             header_map,
                             s3_client,
+                            &cache_manager,
+                            &cache_key,
                             Some("append_md5_entry"),
                             proxy_referer,
                             permit,
@@ -4760,6 +5135,7 @@ impl HttpProxy {
                                 config,
                                 &resolved_settings,
                                 proxy_referer,
+                                &metrics_manager,
                                 permit,
                             )
                             .await;
@@ -4884,12 +5260,14 @@ impl HttpProxy {
                     "HEAD with Range past head_ttl: forwarding to S3: cache_key={}",
                     cache_key
                 );
-                return Self::forward_get_head_to_s3_without_caching(
+                return Self::forward_uncached_acting_on_answer(
                     method,
                     uri,
                     host,
                     header_map,
                     s3_client,
+                    &cache_manager,
+                    &cache_key,
                     Some("head_range_not_fresh"),
                     proxy_referer,
                     permit,
@@ -4939,6 +5317,7 @@ impl HttpProxy {
                     &range_handler,
                     resolved_settings.get_ttl,
                     proxy_referer,
+                    &metrics_manager,
                     permit.clone(),
                 )
                 .await
@@ -5487,6 +5866,20 @@ impl HttpProxy {
                                                 );
                                                 let full_object_cache_is_current = verdict
                                                     == crate::revalidation::CacheVerdict::Current;
+                                                // One rule for every revalidation answer, through
+                                                // the one answer step: one that proves the cached
+                                                // version superseded removes the whole object,
+                                                // and one that proves nothing removes nothing.
+                                                let full_object_superseded =
+                                                    Self::act_on_revalidation_answer(
+                                                        &cache_manager,
+                                                        &cache_key,
+                                                        response.status,
+                                                        &response.headers,
+                                                        etag.as_deref(),
+                                                        &header_map,
+                                                    )
+                                                    .await;
                                                 if verdict
                                                     == crate::revalidation::CacheVerdict::Stale
                                                 {
@@ -5671,6 +6064,13 @@ impl HttpProxy {
                                                         );
                                                     }
                                                     drop(disk_cache_guard);
+                                                    Self::graduate_after_origin_304(
+                                                        &cache_manager,
+                                                        &cache_key,
+                                                        preloaded_metadata.as_ref(),
+                                                        "full object",
+                                                    )
+                                                    .await;
 
                                                     // Notify any waiters on the flight key.
                                                     if let Some(g) = fetcher_guard.take() {
@@ -5755,17 +6155,12 @@ impl HttpProxy {
                                                     // which is exactly what was
                                                     // measured on the range path. See
                                                     // `tests/changed_range_revalidation_stale_serve_test.rs`.
-                                                    if let Err(e) = cache_manager
-                                                        .invalidate_after_origin_change(&cache_key)
-                                                        .await
-                                                    {
-                                                        warn!(
-                                                            "Failed to invalidate changed full object's cached coverage: cache_key={}, error={}",
-                                                            cache_key, e
-                                                        );
+                                                    // The answer step above removed it when the
+                                                    // `200` named another ETag.
+                                                    if full_object_superseded {
+                                                        cache_manager
+                                                            .invalidate_fill_visibility(&cache_key);
                                                     }
-                                                    cache_manager
-                                                        .invalidate_fill_visibility(&cache_key);
 
                                                     if let Some(g) = fetcher_guard.take() {
                                                         g.complete_success();
@@ -5809,37 +6204,12 @@ impl HttpProxy {
                                                     response.status, cache_key, cached_range.start, cached_range.end
                                                 );
 
-                                                    if response.status == StatusCode::NOT_FOUND {
-                                                        // S3 holds no object under the key: the whole entry goes, and the key's write
-                                                        // marker is stamped as an acknowledged DELETE stamps it, so a fill of the
-                                                        // deleted object still in flight cannot publish or be folded into a rebuilt
-                                                        // document.
-                                                        if let Err(e) = cache_manager
-                                                            .invalidate_after_origin_change(
-                                                                &cache_key,
-                                                            )
-                                                            .await
-                                                        {
-                                                            warn!(
-            "Failed to remove an entry S3 answered 404 for: cache_key={}, error={}",
-            cache_key, e
-        );
-                                                        }
-                                                    } else {
-                                                        let disk_cache_guard =
-                                                            disk_cache.read().await;
-                                                        if let Err(e) = disk_cache_guard
-                                                            .remove_invalidated_range(
-                                                                &cache_key,
-                                                                cached_range.start,
-                                                                cached_range.end,
-                                                            )
-                                                            .await
-                                                        {
-                                                            debug!("Failed to remove invalidated full object range: {}", e);
-                                                        }
-                                                        drop(disk_cache_guard);
-                                                    }
+                                                    // The answer step above removed the whole
+                                                    // entry, and stamped the key's write marker, for
+                                                    // a `404`, a `304` naming another ETag or a `412`
+                                                    // to an `If-Match` naming the cached one. Any
+                                                    // other status proves nothing and removes
+                                                    // nothing.
 
                                                     if let Some(g) = fetcher_guard.take() {
                                                         g.complete_error(format!(
@@ -5872,18 +6242,8 @@ impl HttpProxy {
                                                 e, cache_key, cached_range.start, cached_range.end
                                             );
 
-                                                let disk_cache_guard = disk_cache.read().await;
-                                                if let Err(e) = disk_cache_guard
-                                                    .remove_invalidated_range(
-                                                        &cache_key,
-                                                        cached_range.start,
-                                                        cached_range.end,
-                                                    )
-                                                    .await
-                                                {
-                                                    debug!("Failed to remove invalidated full object range: {}", e);
-                                                }
-                                                drop(disk_cache_guard);
+                                                // A request error proves nothing about the
+                                                // cached version: nothing is removed.
 
                                                 if let Some(g) = fetcher_guard.take() {
                                                     g.complete_error(format!(
@@ -6253,7 +6613,7 @@ impl HttpProxy {
                     mgr.record_cache_bypass(&reason).await;
                 });
             }
-            let host_for_cache = host.clone();
+            let host_for_cache = crate::origin_identity::write_invalidation_host(&host);
             let method = req.method().clone();
             let response = Self::forward_signed_request_streaming(
                 req,
@@ -6282,9 +6642,7 @@ impl HttpProxy {
                 let origin = cache_manager
                     .origin_verdict_budgeted(&cache_key, &host_for_cache, &budget)
                     .await;
-                if !origin.permits_cache()
-                    && origin != crate::origin_identity::OriginVerdict::Unresolved
-                {
+                if !origin.invalidates_writes() {
                     origin.record_bypass();
                     debug!(
                         "SSE-C PUT ({}): not invalidating — the cached entry for this key \
@@ -6323,12 +6681,70 @@ impl HttpProxy {
             return Ok(response);
         }
 
+        // SPELLING BYPASS, as on the read path. The write goes to S3 uncached, and one S3 may
+        // have applied invalidates every cache key a store's reading of the path gives
+        // (`request_spelling_write_key`). It sits above the unshardable-key guard because
+        // `/bkt%2Fk` to a store that is not Amazon S3 has a key that cannot be sharded and
+        // still names `k` in `bkt` as S3 reads it.
+        if CacheManager::is_uncacheable_request_spelling(path, Some(&host)) {
+            if !crate::signed_request_proxy::is_aws_sigv4_signed(&headers) {
+                return Self::handle_unsigned_put_request(
+                    req,
+                    host,
+                    path,
+                    config,
+                    cache_manager,
+                    s3_client,
+                    metrics_manager,
+                    proxy_referer,
+                    permit,
+                )
+                .await;
+            }
+            debug!(
+                "Cache bypass ({}): signed write forwarded without caching: path={}",
+                UNCACHEABLE_PATH_SPELLING_REASON, path
+            );
+            Self::record_uncacheable_spelling_bypass(&metrics_manager);
+            let host_for_cache = crate::origin_identity::write_invalidation_host(&host);
+            let cache_key =
+                CacheManager::uncacheable_spelling_settle_key(path, Some(&host_for_cache));
+            if !Self::spelling_bypass_may_settle(
+                &cache_manager,
+                &cache_key,
+                &host_for_cache,
+                &budget,
+            )
+            .await
+            {
+                return Self::forward_signed_request_streaming(
+                    req,
+                    host,
+                    s3_client,
+                    proxy_referer,
+                    config.server.max_buffered_request_body_bytes,
+                )
+                .await;
+            }
+            return Self::forward_signed_write_uncached(
+                req,
+                host,
+                &uri,
+                &cache_key,
+                &config,
+                &cache_manager,
+                s3_client,
+                proxy_referer,
+                &budget,
+            )
+            .await;
+        }
         // UNSHARDABLE-KEY GUARD. `PUT /bucket` is CreateBucket (or a PutBucket* call); its
         // key has no object part, cannot be sharded, and its body is a bucket
         // configuration, not an object. Forward verbatim; write and invalidate nothing.
         if !CacheManager::is_shardable_cache_key(&CacheManager::generate_cache_key(
             path,
-            Some(&host),
+            Some(&crate::origin_identity::write_invalidation_host(&host)),
         )) {
             debug!(
                 "Cache bypass (unshardable_cache_key): PUT forwarded without caching: path={}",
@@ -6349,7 +6765,8 @@ impl HttpProxy {
         if crate::signed_request_proxy::is_aws_sigv4_signed(&headers) {
             // Resolve write cache settings against the full cache key (bucket-inclusive).
             // Requirements 4.1, 4.2, 4.3, 4.4
-            let cache_key = CacheManager::generate_cache_key(path, Some(&host));
+            let host_for_cache = crate::origin_identity::write_invalidation_host(&host);
+            let cache_key = CacheManager::generate_cache_key(path, Some(&host_for_cache));
 
             // VOLUME-STALL BREAKER. While this proxy treats the shared cache volume as
             // stalled, the write skips every cache step: forwarded uncached, and its
@@ -6406,21 +6823,60 @@ impl HttpProxy {
             //
             // Spec: public-security-review-readiness R2.3, R2.4, R2.7.
             let origin = cache_manager
-                .origin_verdict_budgeted(&cache_key, &host, &budget)
+                .origin_verdict_budgeted(&cache_key, &host_for_cache, &budget)
                 .await;
-            if origin == crate::origin_identity::OriginVerdict::Unresolved {
+            if host_for_cache != host && origin.permits_cache() {
+                // A host S3 serves as the lowercase host it spells: forwarded uncached like
+                // every request through it, and invalidating the object the lowercase host
+                // caches, which this write replaced.
+                let uncacheable = crate::origin_identity::OriginVerdict::UncacheableHost;
+                uncacheable.record_bypass();
+                debug!(
+                    "Write-through bypass ({}): forwarding the signed write uncached and \
+                     invalidating the lowercase host's key: cache_key={}",
+                    uncacheable.bypass_reason(),
+                    cache_key
+                );
+                if let Some(metrics_mgr) = &metrics_manager {
+                    metrics_mgr
+                        .read()
+                        .await
+                        .record_skipped_put(uncacheable.bypass_reason())
+                        .await;
+                }
+                return Self::forward_signed_write_uncached(
+                    req,
+                    host,
+                    &uri,
+                    &cache_key,
+                    &config,
+                    &cache_manager,
+                    s3_client,
+                    proxy_referer,
+                    &budget,
+                )
+                .await;
+            }
+            if matches!(
+                origin,
+                crate::origin_identity::OriginVerdict::Unresolved
+                    | crate::origin_identity::OriginVerdict::RegionMismatch
+            ) {
                 // The marker read did not finish within `PUT_ROUTER_READ_BOUND`, so the
-                // bucket's binding is unknown, not different. Forward uncached AND invalidate on
-                // success, as the `write_cache_enabled: false` arm does. Skipping the invalidation
+                // bucket's binding is unknown, not different; or the key holds a same-named
+                // access point's entries from another Region, which proxies of a release
+                // that does not read the region marker also serve to this one's readers.
+                // Forward uncached AND invalidate on success, as the
+                // `write_cache_enabled: false` arm does. Skipping the invalidation
                 // here would let another proxy sharing the volume, or this one once its claim
                 // lands, keep serving the old object after S3 acknowledged this write. If the
                 // bucket turns out to belong to another origin, the cost is one miss on that
                 // origin's entry for this key.
                 origin.record_bypass();
                 debug!(
-                    "Write-through bypass ({}): the bucket's origin marker was not read within \
-                     {:?}; forwarding the signed write uncached and invalidating on success: \
-                     path={}",
+                    "Write-through bypass ({}): the bucket's marker was not read within {:?}, \
+                     or records another Region's access point; forwarding the signed write \
+                     uncached and invalidating on success: path={}",
                     origin.bypass_reason(),
                     crate::cache::PUT_ROUTER_READ_BOUND,
                     path
@@ -6747,6 +7203,15 @@ impl HttpProxy {
         budget: &crate::cache::CacheDelayBudget,
     ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
         let spelling = Self::request_spelling_write_key(req.method(), uri, &host, cache_key);
+        let spelling = Self::retain_spelling_keys_of_this_origin(
+            cache_manager,
+            spelling,
+            uri.path(),
+            &host,
+            cache_key,
+            budget,
+        )
+        .await;
         let response = Self::forward_signed_request_streaming(
             req,
             host,
@@ -6799,6 +7264,15 @@ impl HttpProxy {
         budget: &crate::cache::CacheDelayBudget,
     ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
         let spelling = Self::request_spelling_write_key(req.method(), uri, host, cache_key);
+        let spelling = Self::retain_spelling_keys_of_this_origin(
+            cache_manager,
+            spelling,
+            uri.path(),
+            host,
+            cache_key,
+            budget,
+        )
+        .await;
         let response = crate::signed_request_proxy::forward_signed_request_streaming_verbatim(
             req,
             host,
@@ -6894,8 +7368,56 @@ impl HttpProxy {
             }
         };
 
-        let cache_key = CacheManager::generate_cache_key(path, Some(&host));
+        let host_for_cache = crate::origin_identity::write_invalidation_host(&host);
+        let cache_key = CacheManager::generate_cache_key(path, Some(&host_for_cache));
 
+        // SPELLING BYPASS, as on the signed path.
+        if CacheManager::is_uncacheable_request_spelling(path, Some(&host)) {
+            debug!(
+                "Cache bypass ({}): unsigned write forwarded without caching: path={}",
+                UNCACHEABLE_PATH_SPELLING_REASON, path
+            );
+            Self::record_uncacheable_spelling_bypass(&metrics_manager);
+            let cache_key =
+                CacheManager::uncacheable_spelling_settle_key(path, Some(&host_for_cache));
+            if !Self::spelling_bypass_may_settle(
+                &cache_manager,
+                &cache_key,
+                &host_for_cache,
+                &budget,
+            )
+            .await
+            {
+                return match crate::signed_request_proxy::forward_signed_request_streaming_verbatim(
+                    req,
+                    &host,
+                    &transport,
+                    proxy_referer.as_deref(),
+                    crate::signed_request_proxy::STREAMED_BODY_CAP,
+                )
+                .await
+                {
+                    Ok(response) => Ok(response),
+                    Err(e) => Ok(Self::s3_forward_error_response(
+                        &uri,
+                        &Method::PUT,
+                        &e,
+                        "Failed to forward unsigned PUT request to S3",
+                    )),
+                };
+            }
+            return Self::forward_unsigned_write_uncached(
+                req,
+                &host,
+                &uri,
+                &cache_key,
+                &transport,
+                &cache_manager,
+                proxy_referer,
+                &budget,
+            )
+            .await;
+        }
         // VOLUME-STALL BREAKER, as on the signed path.
         if cache_manager.volume_stalled() {
             debug!(
@@ -6929,20 +7451,56 @@ impl HttpProxy {
         // delete the recorded origin's entry.
         // Spec: public-security-review-readiness R2.3, R2.4.
         let origin = cache_manager
-            .origin_verdict_budgeted(&cache_key, &host, &budget)
+            .origin_verdict_budgeted(&cache_key, &host_for_cache, &budget)
             .await;
-        if origin == crate::origin_identity::OriginVerdict::Unresolved {
+        if host_for_cache != host && origin.permits_cache() {
+            // As on the signed path: forwarded uncached, invalidating the lowercase host's key.
+            let uncacheable = crate::origin_identity::OriginVerdict::UncacheableHost;
+            uncacheable.record_bypass();
+            debug!(
+                "Write-through bypass ({}): streaming the unsigned PUT uncached and \
+                 invalidating the lowercase host's key: cache_key={}",
+                uncacheable.bypass_reason(),
+                cache_key
+            );
+            if let Some(metrics_mgr) = &metrics_manager {
+                metrics_mgr
+                    .read()
+                    .await
+                    .record_skipped_put(uncacheable.bypass_reason())
+                    .await;
+            }
+            return Self::forward_unsigned_write_uncached(
+                req,
+                &host,
+                &uri,
+                &cache_key,
+                &transport,
+                &cache_manager,
+                proxy_referer,
+                &budget,
+            )
+            .await;
+        }
+        if matches!(
+            origin,
+            crate::origin_identity::OriginVerdict::Unresolved
+                | crate::origin_identity::OriginVerdict::RegionMismatch
+        ) {
             // The marker read did not finish within `PUT_ROUTER_READ_BOUND`, so the
-            // bucket's binding is unknown, not different. Forward uncached AND invalidate on
-            // success, as the `write_cache_enabled: false` arm does. Skipping the invalidation
+            // bucket's binding is unknown, not different; or the key holds a same-named
+            // access point's entries from another Region, which proxies of a release that
+            // does not read the region marker also serve to this one's readers. Forward
+            // uncached AND invalidate on success, as the `write_cache_enabled: false` arm does. Skipping the invalidation
             // here would let another proxy sharing the volume, or this one once its claim
             // lands, keep serving the old object after S3 acknowledged this write. If the
             // bucket turns out to belong to another origin, the cost is one miss on that
             // origin's entry for this key.
             origin.record_bypass();
             debug!(
-                "Write-through bypass ({}): the bucket's origin marker was not read within \
-                 {:?}; streaming the unsigned PUT uncached and invalidating on success: path={}",
+                "Write-through bypass ({}): the bucket's marker was not read within {:?}, or \
+                 records another Region's access point; streaming the unsigned PUT uncached and \
+                 invalidating on success: path={}",
                 origin.bypass_reason(),
                 crate::cache::PUT_ROUTER_READ_BOUND,
                 path
@@ -7271,7 +7829,7 @@ impl HttpProxy {
                 // Signed DELETE of regular object — invalidate cache after successful S3 response
                 // (Requirements 5.1, 5.2, 5.3)
                 let path = uri.path().to_string();
-                let host_for_cache = host.clone();
+                let host_for_cache = crate::origin_identity::write_invalidation_host(&host);
                 let response = Self::forward_signed_request(
                     req,
                     host,
@@ -7299,9 +7857,7 @@ impl HttpProxy {
                     let origin = cache_manager
                         .origin_verdict_budgeted(&cache_key, &host_for_cache, &budget)
                         .await;
-                    if !origin.permits_cache()
-                        && origin != crate::origin_identity::OriginVerdict::Unresolved
-                    {
+                    if !origin.invalidates_writes() {
                         origin.record_bypass();
                         debug!(
                             "Signed DELETE ({}): not invalidating — the cached entry for this \
@@ -7523,8 +8079,12 @@ impl HttpProxy {
             }
         };
 
+        // An anonymous or presigned request: the proxy builds the request it sends, so it
+        // carries the proxy's Referer as every other request the proxy forwards does.
+        let mut headers = headers;
+        add_proxy_referer(&mut headers, proxy_referer);
         // Build S3 request context
-        let host_for_cache = host.clone();
+        let host_for_cache = crate::origin_identity::write_invalidation_host(&host);
         let context =
             build_s3_request_context(method.clone(), uri.clone(), headers, body_bytes, host);
 
@@ -7610,7 +8170,7 @@ impl HttpProxy {
         let origin = cache_manager
             .origin_verdict_budgeted(&cache_key, host_for_cache, &budget)
             .await;
-        if !origin.permits_cache() && origin != crate::origin_identity::OriginVerdict::Unresolved {
+        if !origin.invalidates_writes() {
             origin.record_bypass();
             debug!(
                 "DELETE ({}): not invalidating — the cached entry for this key \
@@ -7769,10 +8329,6 @@ impl HttpProxy {
     /// This is the canonical conversion used by request handlers when a cache-layer
     /// error should surface to the client. The mapping matches S3 error semantics:
     ///
-    /// - `ProxyError::CacheError` → HTTP 400 `InvalidArgument` (malformed cache key,
-    ///   e.g. path traversal attempts rejected by `parse_cache_key`). These are
-    ///   deterministic client errors — retrying will not help (Requirement 4.3),
-    ///   so we return a terminal 4xx rather than falling through to S3.
     /// - `ProxyError::RequestBodyTooLarge` → HTTP 413 `EntityTooLarge` (Requirement 11.2)
     /// - `ProxyError::UpstreamTlsValidationFailed` → HTTP 400 `UpstreamTLSValidationFailed`
     ///   naming the upstream `host:port`. A TlsValidated upstream override whose
@@ -7785,9 +8341,6 @@ impl HttpProxy {
     fn proxy_error_to_response(err: &crate::ProxyError) -> Response<BoxBody<Bytes, hyper::Error>> {
         use crate::ProxyError;
         match err {
-            ProxyError::CacheError(msg) => {
-                Self::build_error_response(StatusCode::BAD_REQUEST, "InvalidArgument", msg, None)
-            }
             ProxyError::UpstreamTlsValidationFailed { endpoint, .. } => {
                 // 400 (not 5xx) so S3 client retry/backoff is not triggered for a
                 // condition that cannot succeed on retry (Requirement 4.3). The
@@ -8616,8 +9169,8 @@ impl HttpProxy {
         // that buffer. `widened_reservation`, `page_size` taken by `try_widened_range_request`
         // before this was called, covers it and rides on the response body until it is sent. A
         // fallback fetch of the client's own suffix (`n` < `page_size`) is covered by the same
-        // reservation. The store's share of the buffer, past the response, is under its backlog
-        // slot instead.
+        // reservation, and starts after the widened buffer is dropped. The store's share of the
+        // buffer, past the response, is under its backlog slot instead.
         let mut context =
             build_s3_request_context(Method::GET, uri.clone(), headers, None, host.to_string());
         context.allow_streaming = false; // We need to buffer to slice + learn the size.
@@ -8645,6 +9198,7 @@ impl HttpProxy {
                     proxy_referer,
                     permit,
                     widened_reservation,
+                    Some(range_handler.get_cache_manager()),
                 )
                 .await;
             }
@@ -8682,6 +9236,9 @@ impl HttpProxy {
         proxy_referer: &Option<String>,
         permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
         widened_reservation: crate::inflight_ledger::Reservation,
+        // The cache S3's answer is acted on in (R5), or `None` where the caller already acted
+        // on the widened answer this one follows.
+        act_on: Option<&Arc<CacheManager>>,
     ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
         let mut headers = client_headers.clone();
         headers.retain(|k, _| k.to_lowercase() != "range");
@@ -8698,6 +9255,20 @@ impl HttpProxy {
         context.body_reserved_by_caller = Some(widened_reservation.held_bytes()); // Covers the body.
         match s3_client.forward_request(context).await {
             Ok(s3_response) => {
+                if let Some(cache_manager) = act_on {
+                    // S3's answer to the client's own range is about the current object: acted
+                    // on at its headers, storing nothing.
+                    let _ = Self::act_on_origin_answer_at_headers(
+                        cache_manager,
+                        cache_key,
+                        crate::cache::FillWitness::unestablished(),
+                        s3_response.status,
+                        &s3_response.headers,
+                        None,
+                        Self::request_if_match(client_headers).as_deref(),
+                    )
+                    .await;
+                }
                 Self::convert_s3_response_to_http_reserved(s3_response, permit, widened_reservation)
             }
             Err(e) => {
@@ -8735,6 +9306,16 @@ impl HttpProxy {
         widened_reservation: crate::inflight_ledger::Reservation,
     ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
         let status = s3_response.status;
+        let (fill_witness, version_declined) = Self::act_on_origin_answer_at_headers(
+            range_handler.get_cache_manager(),
+            cache_key,
+            fill_witness,
+            status,
+            &s3_response.headers,
+            None,
+            Self::request_if_match(client_headers).as_deref(),
+        )
+        .await;
         // Non-206 outcomes are passed through unchanged (Requirement 2.6): a
         // 304/412 conditional mismatch, or a 200-full response (e.g. object
         // smaller than the requested suffix, or a stale If-Range). We do not
@@ -8802,6 +9383,61 @@ impl HttpProxy {
             None => Bytes::new(),
         };
 
+        // Slice the client's originally requested last-n bytes from the returned data. Checked
+        // before the store: an answer that falls back to the client's own range is not cached,
+        // and its buffer, with any reservation past the Page riding on it, is dropped before
+        // the fallback fetches.
+        let requested_start = total_size.saturating_sub(n);
+        let requested_end = total_size.saturating_sub(1);
+        if requested_start < returned_start || requested_end > returned_end {
+            // Should not happen (widening is always a superset), but guard defensively.
+            warn!(
+                "[page-widening] widened suffix response did not cover requested bytes: cache_key={}, requested={}-{}, returned={}-{}",
+                cache_key, requested_start, requested_end, returned_start, returned_end
+            );
+            if let Some(ref mm) = metrics_manager {
+                mm.read().await.record_page_fallback().await;
+            }
+            drop(body_bytes);
+            return Self::fallback_original_suffix_range(
+                cache_key,
+                n,
+                client_headers,
+                s3_client,
+                host,
+                uri,
+                proxy_referer,
+                permit,
+                widened_reservation,
+                None,
+            )
+            .await;
+        }
+        let slice_start = (requested_start - returned_start) as usize;
+        let slice_end = slice_start + (requested_end - requested_start + 1) as usize;
+        if slice_end > body_bytes.len() {
+            warn!(
+                "[page-widening] widened suffix slice out of bounds: cache_key={}, slice_end={}, body_len={}",
+                cache_key, slice_end, body_bytes.len()
+            );
+            if let Some(ref mm) = metrics_manager {
+                mm.read().await.record_page_fallback().await;
+            }
+            drop(body_bytes);
+            return Self::fallback_original_suffix_range(
+                cache_key,
+                n,
+                client_headers,
+                s3_client,
+                host,
+                uri,
+                proxy_referer,
+                permit,
+                widened_reservation,
+                None,
+            )
+            .await;
+        }
         // Cache the returned range as an ordinary range (Requirement 3.7): it
         // composes with the existing merge path exactly like any other range.
         let mut object_metadata =
@@ -8821,7 +9457,13 @@ impl HttpProxy {
         // waiting before anything is copied or spawned and held until the store ends. None free: the
         // store is skipped and counted (`note_buffered_fill_backlog_full`) and the response is served
         // unchanged.
-        if let Some(commit_slot) = crate::disk_cache::try_take_get_miss_commit_slot() {
+        if version_declined {
+            debug!(
+                "[page-widening] widened suffix not cached: S3 named another version than the \
+                 cached one: cache_key={}",
+                cache_key
+            );
+        } else if let Some(commit_slot) = crate::disk_cache::try_take_get_miss_commit_slot() {
             let cache_key_owned = cache_key.to_string();
             let range_handler_clone = range_handler.clone();
             let data = body_bytes.clone();
@@ -8851,54 +9493,6 @@ impl HttpProxy {
             crate::disk_cache::note_buffered_fill_backlog_full(cache_key);
         }
 
-        // Slice the client's originally requested last-n bytes from the returned data.
-        let requested_start = total_size.saturating_sub(n);
-        let requested_end = total_size.saturating_sub(1);
-        if requested_start < returned_start || requested_end > returned_end {
-            // Should not happen (widening is always a superset), but guard defensively.
-            warn!(
-                "[page-widening] widened suffix response did not cover requested bytes: cache_key={}, requested={}-{}, returned={}-{}",
-                cache_key, requested_start, requested_end, returned_start, returned_end
-            );
-            if let Some(ref mm) = metrics_manager {
-                mm.read().await.record_page_fallback().await;
-            }
-            return Self::fallback_original_suffix_range(
-                cache_key,
-                n,
-                client_headers,
-                s3_client,
-                host,
-                uri,
-                proxy_referer,
-                permit,
-                widened_reservation,
-            )
-            .await;
-        }
-        let slice_start = (requested_start - returned_start) as usize;
-        let slice_end = slice_start + (requested_end - requested_start + 1) as usize;
-        if slice_end > body_bytes.len() {
-            warn!(
-                "[page-widening] widened suffix slice out of bounds: cache_key={}, slice_end={}, body_len={}",
-                cache_key, slice_end, body_bytes.len()
-            );
-            if let Some(ref mm) = metrics_manager {
-                mm.read().await.record_page_fallback().await;
-            }
-            return Self::fallback_original_suffix_range(
-                cache_key,
-                n,
-                client_headers,
-                s3_client,
-                host,
-                uri,
-                proxy_referer,
-                permit,
-                widened_reservation,
-            )
-            .await;
-        }
         let sliced = body_bytes.slice(slice_start..slice_end);
 
         let content_range_value =
@@ -9078,6 +9672,7 @@ impl HttpProxy {
                             proxy_referer,
                             permit,
                             page_reservation,
+                            Some(cache_manager),
                         )
                         .await;
                     }
@@ -9139,6 +9734,7 @@ impl HttpProxy {
                         proxy_referer,
                         permit,
                         page_reservation,
+                        Some(cache_manager),
                     )
                     .await;
                 }
@@ -9181,6 +9777,7 @@ impl HttpProxy {
                 proxy_referer,
                 permit,
                 page_reservation,
+                Some(cache_manager),
             )
             .await;
         }
@@ -9264,6 +9861,7 @@ impl HttpProxy {
                     proxy_referer,
                     permit,
                     page_reservation,
+                    Some(cache_manager),
                 )
                 .await;
             }
@@ -9293,6 +9891,7 @@ impl HttpProxy {
                 proxy_referer,
                 permit,
                 page_reservation,
+                Some(cache_manager),
             )
             .await;
         };
@@ -9374,6 +9973,7 @@ impl HttpProxy {
             proxy_referer,
             permit,
             page_reservation,
+            None,
         )
         .await
     }
@@ -9460,58 +10060,6 @@ impl HttpProxy {
             cache_manager.invalidate_cache_hierarchy(cache_key).await
         }
     }
-    /// S3 answered `404` for a key this cache holds, on a path that returns that answer: remove
-    /// the entry and stamp the key's write-order marker
-    /// ([`CacheManager::invalidate_after_origin_change`]). A `404`
-    /// answers every caller alike: S3 answers `403`, not `404`, to a caller it does not
-    /// authorise.
-    async fn remove_after_origin_not_found(
-        cache_manager: &Arc<CacheManager>,
-        cache_key: &str,
-        site: &str,
-    ) {
-        if let Err(e) = cache_manager
-            .invalidate_after_origin_change(cache_key)
-            .await
-        {
-            warn!(
-                "{}: failed to remove an entry S3 answered 404 for: cache_key={}, error={}",
-                site, cache_key, e
-            );
-        }
-        cache_manager.invalidate_fill_visibility(cache_key);
-    }
-    /// Invalidate `cache_key`'s cached entry when `response_headers` name an ETag other
-    /// than `cached_etag`: S3 has shown the entry is superseded, so the removal stamps the key's
-    /// write-order marker. An absent or empty ETag on either side proves nothing and leaves the
-    /// entry alone.
-    async fn invalidate_if_superseded(
-        cache_manager: &Arc<CacheManager>,
-        cache_key: &str,
-        response_headers: &HashMap<String, String>,
-        cached_etag: &str,
-    ) {
-        if crate::revalidation::classify(response_headers, Some(cached_etag))
-            != crate::revalidation::CacheVerdict::Stale
-        {
-            return;
-        }
-        debug!(
-            "Coalescing waiter (validated): S3 named another ETag than the cached {}; invalidating: cache_key={}",
-            cached_etag, cache_key
-        );
-        if let Err(e) = cache_manager
-            .invalidate_after_origin_change(cache_key)
-            .await
-        {
-            warn!(
-                "Coalescing waiter (validated): failed to invalidate a superseded entry: cache_key={}, error={}",
-                cache_key, e
-            );
-        }
-        cache_manager.invalidate_fill_visibility(cache_key);
-    }
-
     /// `headers` without the preconditions the proxy injected (each marked by its
     /// sentinel), for forwarding a client's request once the cached version is
     /// known to be gone. Client-sent preconditions are kept.
@@ -9687,7 +10235,8 @@ impl HttpProxy {
 
         // Conditional Range requests (`If-Range` / `If-Match` / `If-None-Match`,
         // Requirement 2.6) must have their precondition evaluated by S3 on
-        // every request, exactly like the non-widened path's Mode A default —
+        // every request, as the non-widened path does in Mode A
+        // (`evaluate_conditions_from_cache: false`) —
         // the cache holds no record of what an `If-Range`/`If-Match` outcome
         // would be, so a cache-hit fast path here would silently skip
         // precondition evaluation whenever the Page happens to already be
@@ -9712,7 +10261,7 @@ impl HttpProxy {
                 None,
             )
         } else {
-            Self::find_page_overlap(
+            Self::find_page_overlap_across_fold(
                 cache_key,
                 &page_range,
                 current_etag,
@@ -9791,7 +10340,7 @@ impl HttpProxy {
                         Ok(Ok(Ok(()))) => {
                             // Fetcher completed — load the now-committed Page
                             // from cache rather than re-fetching from S3.
-                            let (overlap, object_size, head) = Self::find_page_overlap(
+                            let (overlap, object_size, head) = Self::find_page_overlap_across_fold(
                                 cache_key,
                                 &page_range,
                                 current_etag,
@@ -10103,6 +10652,9 @@ impl HttpProxy {
     /// metadata-backed branch. The journal fallback branch below labels each
     /// extent with the ETag its own journal entry recorded, and counts it as
     /// coverage only for the version the read is for (see its own comment).
+    ///
+    /// `judged_ranges` is set to the listing of the `.meta` this lookup read, `None` when it read
+    /// none, for [`Self::find_page_overlap_across_fold`].
     async fn find_page_overlap(
         cache_key: &str,
         page_range: &RangeSpec,
@@ -10110,6 +10662,7 @@ impl HttpProxy {
         range_handler: &Arc<RangeHandler>,
         origin: crate::origin_identity::OriginVerdict,
         get_ttl: std::time::Duration,
+        judged_ranges: &mut Option<Vec<crate::cache_types::RangeSpec>>,
     ) -> Result<(
         crate::range_handler::RangeOverlap,
         u64,
@@ -10154,6 +10707,7 @@ impl HttpProxy {
             let disk_cache = range_handler.get_disk_cache_manager().read().await;
             disk_cache.get_metadata(cache_key).await?
         };
+        *judged_ranges = metadata.as_ref().map(|m| m.ranges.clone());
         let overlap = range_handler
             .find_cached_ranges(
                 cache_key,
@@ -10199,6 +10753,12 @@ impl HttpProxy {
                     .map(|m| m.object_metadata.etag.clone())
                     .filter(|etag| !etag.is_empty())
             });
+        #[cfg(test)]
+        crate::fill_visibility_tracker::fold_straddle_seam::run(
+            crate::fill_visibility_tracker::fold_straddle_seam::Site::PageOverlapJournal,
+            cache_key,
+        )
+        .await;
         let disk_cache = range_handler.get_disk_cache_manager().read().await;
         let pending = disk_cache
             .find_pending_journal_ranges_with_etags(cache_key, page_range.start, page_range.end)
@@ -10303,6 +10863,56 @@ impl HttpProxy {
         Ok((overlap, object_size, head))
     }
 
+    /// [`Self::find_page_overlap`], looked up once more when it finds the Page not covered and the
+    /// key's `.meta` lists other extents than the one it read. A fold renames the `.meta` in,
+    /// listing the extents it folded, before the cycle's `cleanup_consolidated_entries` removes
+    /// their journal lines. So a lookup that read the `.meta` before the rename and the journals
+    /// after the clean-up finds a committed Page in neither, and the second lookup reads both
+    /// again. The extra `.meta` read is taken only on the way to an S3 fetch.
+    async fn find_page_overlap_across_fold(
+        cache_key: &str,
+        page_range: &RangeSpec,
+        current_etag: Option<&str>,
+        range_handler: &Arc<RangeHandler>,
+        origin: crate::origin_identity::OriginVerdict,
+        get_ttl: std::time::Duration,
+    ) -> Result<(
+        crate::range_handler::RangeOverlap,
+        u64,
+        Option<crate::cache_types::ObjectMetadata>,
+    )> {
+        let mut judged = None;
+        let found = Self::find_page_overlap(
+            cache_key,
+            page_range,
+            current_etag,
+            range_handler,
+            origin,
+            get_ttl,
+            &mut judged,
+        )
+        .await?;
+        if found.0.can_serve_from_cache || !origin.permits_cache() {
+            return Ok(found);
+        }
+        let now = {
+            let disk_cache = range_handler.get_disk_cache_manager().read().await;
+            disk_cache.get_metadata(cache_key).await?
+        };
+        if now.map(|m| m.ranges) == judged {
+            return Ok(found);
+        }
+        Self::find_page_overlap(
+            cache_key,
+            page_range,
+            current_etag,
+            range_handler,
+            origin,
+            get_ttl,
+            &mut None,
+        )
+        .await
+    }
     /// Compute the gaps in `page_range` not covered by `covered` (sorted or
     /// unsorted, possibly overlapping). Mirrors
     /// `RangeHandler::calculate_missing_ranges` (private to that type).
@@ -10400,6 +11010,9 @@ impl HttpProxy {
         proxy_referer: &Option<String>,
         permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
         page_reservation: crate::inflight_ledger::Reservation,
+        // The cache S3's answer is acted on in (R5), or `None` where the caller already
+        // removed the cached version.
+        act_on: Option<&Arc<CacheManager>>,
     ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
         let mut headers = client_headers.clone();
         headers.retain(|k, _| k.to_lowercase() != "range");
@@ -10419,6 +11032,20 @@ impl HttpProxy {
         context.body_reserved_by_caller = Some(page_reservation.held_bytes()); // Covers the body.
         match s3_client.forward_request(context).await {
             Ok(s3_response) => {
+                if let Some(cache_manager) = act_on {
+                    // S3's answer to the client's own range is about the current object: acted
+                    // on at its headers, storing nothing.
+                    let _ = Self::act_on_origin_answer_at_headers(
+                        cache_manager,
+                        cache_key,
+                        crate::cache::FillWitness::unestablished(),
+                        s3_response.status,
+                        &s3_response.headers,
+                        Some(original_range.start),
+                        Self::request_if_match(client_headers).as_deref(),
+                    )
+                    .await;
+                }
                 Self::convert_s3_response_to_http_reserved(s3_response, permit, page_reservation)
             }
             Err(e) => {
@@ -11232,6 +11859,21 @@ impl HttpProxy {
                                                 == crate::revalidation::CacheVerdict::Current;
                                             let cache_is_stale =
                                                 verdict == crate::revalidation::CacheVerdict::Stale;
+                                            // One rule for every revalidation answer, through the
+                                            // one answer step: one that proves the cached version
+                                            // superseded removes the whole object, every range and
+                                            // the HEAD entry with it, and one that proves nothing
+                                            // removes nothing.
+                                            let range_superseded =
+                                                Self::act_on_revalidation_answer(
+                                                    &cache_manager,
+                                                    &cache_key,
+                                                    response.status,
+                                                    &response.headers,
+                                                    etag.as_deref(),
+                                                    &client_headers,
+                                                )
+                                                .await;
                                             if verdict
                                                 == crate::revalidation::CacheVerdict::Undetermined
                                             {
@@ -11436,6 +12078,13 @@ impl HttpProxy {
                                                     warn!("Failed to refresh object TTL: {}", e);
                                                 }
                                                 drop(disk_cache_guard);
+                                                Self::graduate_after_origin_304(
+                                                    &cache_manager,
+                                                    &cache_key,
+                                                    preloaded_metadata.as_ref(),
+                                                    "range",
+                                                )
+                                                .await;
 
                                                 if let Some(g) = fetcher_guard.take() {
                                                     g.complete_success();
@@ -11636,18 +12285,12 @@ impl HttpProxy {
                                                 );
 
                                                 // Requirement 5.3: changed-object
-                                                // refetch is a distinct log outcome.
-                                                if let Err(e) = cache_manager
-                                                    .invalidate_after_origin_change(&cache_key)
-                                                    .await
-                                                {
-                                                    warn!(
-                                                        "Failed to invalidate changed object's cached coverage: cache_key={}, error={}",
-                                                        cache_key, e
-                                                    );
+                                                // refetch is a distinct log outcome. The answer
+                                                // step above removed the whole object.
+                                                if range_superseded {
+                                                    cache_manager
+                                                        .invalidate_fill_visibility(&cache_key);
                                                 }
-                                                cache_manager
-                                                    .invalidate_fill_visibility(&cache_key);
 
                                                 if let Some(g) = fetcher_guard.take() {
                                                     g.complete_success();
@@ -11746,38 +12389,12 @@ impl HttpProxy {
                                                 response.status, cache_key, cached_range.start, cached_range.end
                                             );
 
-                                                // Remove the expired range since we couldn't validate it
-                                                if response.status == StatusCode::NOT_FOUND {
-                                                    // S3 holds no object under the key: the whole entry goes, and the key's write
-                                                    // marker is stamped as an acknowledged DELETE stamps it, so a fill of the
-                                                    // deleted object still in flight cannot publish or be folded into a rebuilt
-                                                    // document.
-                                                    if let Err(e) = cache_manager
-                                                        .invalidate_after_origin_change(&cache_key)
-                                                        .await
-                                                    {
-                                                        warn!(
-            "Failed to remove an entry S3 answered 404 for: cache_key={}, error={}",
-            cache_key, e
-        );
-                                                    }
-                                                } else {
-                                                    let disk_cache_guard = disk_cache.read().await;
-                                                    if let Err(e) = disk_cache_guard
-                                                        .remove_invalidated_range(
-                                                            &cache_key,
-                                                            cached_range.start,
-                                                            cached_range.end,
-                                                        )
-                                                        .await
-                                                    {
-                                                        warn!(
-                                                        "Failed to remove invalidated range: {}",
-                                                        e
-                                                    );
-                                                    }
-                                                    drop(disk_cache_guard);
-                                                }
+                                                // The answer step above removed the whole
+                                                // entry, and stamped the key's write marker, for
+                                                // a `404`, a `416` inside the cached length or a
+                                                // `412` to an `If-Match` naming the cached ETag.
+                                                // Any other status proves nothing and removes
+                                                // nothing.
 
                                                 if let Some(g) = fetcher_guard.take() {
                                                     g.complete_error(format!(
@@ -11801,10 +12418,7 @@ impl HttpProxy {
                                                     );
                                                 }
                                                 // R3.5: an all-missing overlap, never
-                                                // the stale one. `remove_invalidated_range`
-                                                // above only touched
-                                                // `cached_ranges[0]`, so with several
-                                                // extents the old overlap still claims
+                                                // the old one, which may still claim
                                                 // complete coverage and would take
                                                 // `forward_range_request_to_s3`'s
                                                 // cache-serve short-circuit.
@@ -11838,22 +12452,8 @@ impl HttpProxy {
                                             e, cache_key, cached_range.start, cached_range.end
                                         );
 
-                                            // Remove the expired range since we couldn't validate it
-                                            let disk_cache_guard = disk_cache.read().await;
-                                            if let Err(err) = disk_cache_guard
-                                                .remove_invalidated_range(
-                                                    &cache_key,
-                                                    cached_range.start,
-                                                    cached_range.end,
-                                                )
-                                                .await
-                                            {
-                                                warn!(
-                                                    "Failed to remove invalidated range: {}",
-                                                    err
-                                                );
-                                            }
-                                            drop(disk_cache_guard);
+                                            // A request error proves nothing about the
+                                            // cached version: nothing is removed.
 
                                             if let Some(g) = fetcher_guard.take() {
                                                 g.complete_error(format!(
@@ -11869,17 +12469,8 @@ impl HttpProxy {
                                             }
 
                                             // R3.5: an all-missing overlap, so the
-                                            // stale one cannot reach the cache-serve
-                                            // short-circuit. Note this arm still
-                                            // deletes the range on a TRANSPORT error,
-                                            // which is pre-existing and arguably wrong
-                                            // — a network failure is not evidence the
-                                            // object changed. Left as-is deliberately:
-                                            // changing cache-retention behaviour on
-                                            // transport errors is a separate decision
-                                            // from the stale-serve fix, and bundling
-                                            // them would make a future regression hard
-                                            // to attribute.
+                                            // old one cannot reach the cache-serve
+                                            // short-circuit.
                                             return Self::forward_range_request_to_s3(
                                                 method,
                                                 uri.clone(),
@@ -12136,7 +12727,8 @@ impl HttpProxy {
             }
             RangeParseResult::MultipleRanges => {
                 // S3 serves no multi-range request: it answers `200` with the whole object.
-                // Forward it uncached so the client gets exactly that.
+                // Forward it uncached so the client gets exactly that. The answer names the
+                // current version, so it is acted on at its headers (R5); nothing is stored.
                 debug!(
                     "Multi-range request forwarded to S3 without caching: cache_key={}",
                     cache_key
@@ -12147,12 +12739,14 @@ impl HttpProxy {
                         mgr.record_cache_bypass(MULTI_RANGE_BYPASS_REASON).await;
                     });
                 }
-                Self::forward_get_head_to_s3_without_caching(
+                Self::forward_uncached_acting_on_answer(
                     method,
                     uri,
                     host,
                     client_headers,
                     s3_client,
+                    &cache_manager,
+                    &cache_key,
                     Some("multi-range"),
                     proxy_referer,
                     permit,
@@ -12168,17 +12762,23 @@ impl HttpProxy {
                 // body at offset 0 under the object's total length, so caching it would
                 // serve those bytes to a later `bytes=0-99`. The client still receives S3's
                 // own answer, byte for byte, with S3's status and headers (requirement 3.5).
+                // The other shape is a range that starts at or past the cached version's
+                // length. S3's answer to it is about the current object, so it is acted on at
+                // its headers as a fill's is: another ETag or a `404` removes the cached
+                // version although nothing is stored (R5).
                 debug!(
                     "Range the proxy cannot represent for cache_key={}, forwarding to S3 \
                      without caching: {}",
                     cache_key, error
                 );
-                Self::forward_get_head_to_s3_without_caching(
+                Self::forward_uncached_acting_on_answer(
                     method,
                     uri,
                     host,
                     client_headers,
                     s3_client,
+                    &cache_manager,
+                    &cache_key,
                     Some("invalid_range"),
                     proxy_referer,
                     permit,
@@ -12250,9 +12850,7 @@ impl HttpProxy {
             // The no-Range full-object degrade heals like the ranged one.
             // `full_object: true` makes the upstream fetch carry no Range header, so S3
             // answers a `200` with `accept-ranges` and `content-length` = the object
-            // length, and the body is stored as the single range `0..len-1`. Only a
-            // request the miss path itself refuses (bypass headers,
-            // `read_cache_enabled: false`, a HEAD) still forwards uncached.
+            // length, and the body is stored as the single range `0..len-1`.
             return Self::forward_over_buffered_bound(
                 method,
                 range_spec,
@@ -12263,7 +12861,7 @@ impl HttpProxy {
                 headers,
                 reason,
                 permit,
-                Some((&range_handler, &config, resolved)),
+                (&range_handler, &config, resolved),
                 true,
                 proxy_referer,
             )
@@ -12331,6 +12929,7 @@ impl HttpProxy {
             return Ok(Self::forward_on_version_disagreement(
                 method,
                 cache_key,
+                &cache_manager,
                 &format!("the head names {}", cached_metadata.etag),
                 &label,
                 s3_client,
@@ -12618,6 +13217,7 @@ impl HttpProxy {
                 return Ok(Self::forward_on_version_disagreement(
                     method,
                     cache_key,
+                    &cache_manager,
                     "no document states the object's length",
                     &label,
                     s3_client,
@@ -12774,7 +13374,7 @@ impl HttpProxy {
                         headers,
                         BufferedServeDegradeReason::ForwardUnresolved,
                         permit,
-                        Some((&range_handler, &config, resolved)),
+                        (&range_handler, &config, resolved),
                         false,
                         proxy_referer,
                     )
@@ -13001,9 +13601,18 @@ impl HttpProxy {
         .await
     }
 
-    /// Forward a cached-range GET to S3 without caching because materialising it would
-    /// exceed `BUFFERED_OPERATION_BOUND` (buffered-serve-memory-bound R1.5, R2.x). Never
-    /// a `503`; only a URI that fails to re-parse is answered locally (502).
+    /// Refetch a cached-range GET that cannot be served within `BUFFERED_OPERATION_BOUND`
+    /// (buffered-serve-memory-bound R1.5, R2.x) through the streamed cache-miss path a range
+    /// with no cached overlap takes ([`Self::stream_range_from_s3_with_caching`]): S3's body
+    /// streams to the client through the TeeStream and is written as one new range, so the next
+    /// identical request is a single-extent hit. `full_object` suppresses the upstream Range
+    /// header so a no-Range GET heals as a `200`. Never a `503`; only a URI that fails to
+    /// re-parse is answered locally (502).
+    ///
+    /// Only a GET the main path found cacheable reaches this: a HEAD is answered from metadata
+    /// before the arms that call it (`serve_range_from_cache`, and `serve_full_object_from_cache`
+    /// calls it for a GET only), and a read with a cache-bypass header or whose rules turn
+    /// `read_cache_enabled` off returns from `handle_get_head_request` before any cached serve.
     async fn forward_over_buffered_bound(
         method: Method,
         range_spec: &RangeSpec,
@@ -13014,89 +13623,52 @@ impl HttpProxy {
         headers: &HeaderMap,
         reason: BufferedServeDegradeReason,
         permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
-        heal: Option<(
+        heal: (
             &Arc<RangeHandler>,
             &Arc<Config>,
             &crate::bucket_settings::ResolvedSettings,
-        )>,
+        ),
         full_object: bool,
         proxy_referer: &Option<String>,
     ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
         note_buffered_serve_degraded(reason);
-        // The client's request, without a precondition the proxy injected.
-        let header_map =
+        let Ok(forward_uri) = uri.parse::<hyper::Uri>() else {
+            return Ok(Self::build_error_response(
+                StatusCode::BAD_GATEWAY,
+                "InternalError",
+                "Cached range could not be served and the request URI could not be forwarded.",
+                None,
+            ));
+        };
+        let (range_handler, config, resolved) = heal;
+        warn!(
+            "Cached range {}-{} cannot be served within the buffered-operation bound ({}); refetching it from S3 through the streamed cache-miss path, cache_key={}",
+            range_spec.start, range_spec.end, reason.as_str(), cache_key
+        );
+        BUFFERED_SERVE_HEALING_REFETCHES_TOTAL.fetch_add(1, Ordering::Relaxed);
+        // The client's request, without a precondition the proxy injected. The streamed
+        // cache-miss path adds no Referer of its own, so the refetch takes the proxy's here, as
+        // every other request the proxy sends to S3 does.
+        let mut header_map =
             Self::without_proxy_injected_preconditions(crate::s3_client::header_map_to_string_map(
                 headers,
                 crate::s3_client::NonTextHeaderValue::Drop,
             ));
-        // A GET degrade heals the cache. It takes the same streamed
-        // cache-miss path a range with no cached overlap takes
-        // (`stream_range_from_s3_with_caching`: S3's body streams to the client through
-        // the TeeStream and is written as one new range), so the next identical request
-        // is a single-extent hit. Only a key that is not cacheable for this request is
-        // forwarded uncached: a HEAD, `read_cache_enabled: false`, or a cache-bypass
-        // header. `full_object` suppresses the upstream Range header so a no-Range GET
-        // heals as a `200`.
-        if let Some((range_handler, config, resolved)) = heal {
-            let bypass =
-                parse_cache_bypass_headers(&header_map, config.cache.cache_bypass_headers_enabled);
-            if method == Method::GET
-                && resolved.read_cache_enabled
-                && bypass == CacheBypassMode::None
-            {
-                if let Ok(forward_uri) = uri.parse::<hyper::Uri>() {
-                    warn!(
-                        "Cached range {}-{} cannot be served within the buffered-operation bound ({}); refetching it from S3 through the streamed cache-miss path, cache_key={}",
-                        range_spec.start, range_spec.end, reason.as_str(), cache_key
-                    );
-                    BUFFERED_SERVE_HEALING_REFETCHES_TOTAL.fetch_add(1, Ordering::Relaxed);
-                    // The streamed cache-miss path adds no Referer of its own, so the refetch
-                    // takes the proxy's here, as every other request the proxy sends to S3 does.
-                    let mut header_map = header_map;
-                    add_proxy_referer(&mut header_map, proxy_referer);
-                    return Self::stream_range_from_s3_with_caching(
-                        method,
-                        forward_uri,
-                        host.to_string(),
-                        header_map,
-                        cache_key.to_string(),
-                        range_spec.clone(),
-                        Arc::clone(range_handler),
-                        s3_client,
-                        Arc::clone(config),
-                        resolved,
-                        None,
-                        permit,
-                        full_object,
-                    )
-                    .await;
-                }
-            }
-        }
-        warn!(
-            "Cached range {}-{} cannot be served within the buffered-operation bound ({}); forwarding to S3 without caching, cache_key={}",
-            range_spec.start, range_spec.end, reason.as_str(), cache_key
-        );
-        let forward_uri = match uri.parse::<hyper::Uri>() {
-            Ok(u) => u,
-            Err(_) => {
-                return Ok(Self::build_error_response(
-                    StatusCode::BAD_GATEWAY,
-                    "InternalError",
-                    "Cached range could not be served and the request URI could not be forwarded.",
-                    None,
-                ));
-            }
-        };
-        Self::forward_get_head_to_s3_without_caching(
+        add_proxy_referer(&mut header_map, proxy_referer);
+        Self::stream_range_from_s3_with_caching(
             method,
             forward_uri,
             host.to_string(),
             header_map,
+            cache_key.to_string(),
+            range_spec.clone(),
+            Arc::clone(range_handler),
             s3_client,
-            Some("buffered-bound"),
-            proxy_referer,
+            Arc::clone(config),
+            resolved,
+            None,
             permit,
+            full_object,
         )
         .await
     }
@@ -13229,12 +13801,18 @@ impl HttpProxy {
                 );
             }
         };
-        match Self::forward_get_head_to_s3_without_caching(
+        // An unusable refetch removed nothing, so S3's answer to the forward is acted on:
+        // another ETag or a `404` removes the cached version (R5). A changed object was
+        // invalidated above.
+        let act_on = (verdict != RecoveryRefetchVerdict::ChangedObject)
+            .then_some((cache_manager, cache_key));
+        match Self::forward_uncached_then_act(
             Method::GET,
             forward_uri,
             host.to_string(),
             Self::without_proxy_injected_preconditions(client_headers.clone()),
             s3_client,
+            act_on,
             Some("recovery-refetch-fallback"),
             proxy_referer,
             None,
@@ -13332,7 +13910,7 @@ impl HttpProxy {
             headers,
             reason,
             permit,
-            Some((&range_handler, &config, resolved)),
+            (&range_handler, &config, resolved),
             false,
             proxy_referer,
         )
@@ -13414,6 +13992,15 @@ impl HttpProxy {
             // Checked before the head: a later extent refused after it is sent can only
             // terminate the connection.
             if disk_cache.check_legacy_range(&spec).await.is_err() {
+                return Err(BufferedServeDegradeReason::ForwardStreamFailed);
+            }
+            // The stream's refusals of an uncompressed file (another length, or an LZ4
+            // frame), before the head for the same reason.
+            if disk_cache
+                .check_uncompressed_range_file(&spec)
+                .await
+                .is_err()
+            {
                 return Err(BufferedServeDegradeReason::ForwardStreamFailed);
             }
             specs.push((spec, skip, take));
@@ -13593,7 +14180,7 @@ impl HttpProxy {
                     headers,
                     BufferedServeDegradeReason::ForwardUnresolved,
                     permit,
-                    Some((&range_handler, &config, resolved)),
+                    (&range_handler, &config, resolved),
                     false,
                     proxy_referer,
                 )
@@ -13686,7 +14273,7 @@ impl HttpProxy {
                     headers,
                     reason,
                     permit,
-                    Some((&range_handler, &config, resolved)),
+                    (&range_handler, &config, resolved),
                     false,
                     proxy_referer,
                 )
@@ -14046,6 +14633,7 @@ impl HttpProxy {
             return Ok(Self::forward_on_version_disagreement(
                 method,
                 cache_key,
+                &cache_manager,
                 &format!("the head names {}", cached_metadata.etag),
                 &label,
                 s3_client,
@@ -14215,12 +14803,15 @@ impl HttpProxy {
     /// forwarding the client's own request to S3, uncached, so the body, ETag and length all
     /// come from S3's current version. A precondition the proxy injected into `client_headers`
     /// (marked by its sentinel) is removed first: it names the cached version, so S3's `412` to
-    /// it would reach a client that sent none. Nothing is invalidated: what disagrees
-    /// with the bytes' label is usually a newer version another proxy cached, which is not
-    /// stale. `reason` names the check that declined, for the log.
+    /// it would reach a client that sent none. S3's answer is acted on at its headers and
+    /// nothing is stored ([`Self::forward_uncached_acting_on_answer`]): another ETag than the
+    /// version this request's lookup found, or a `404`, removes the cached version, which may
+    /// be a newer one another proxy cached (a removal of a current version costs a refetch).
+    /// `reason` names the check that declined, for the log.
     async fn forward_on_version_disagreement(
         method: Method,
         cache_key: &str,
+        cache_manager: &Arc<CacheManager>,
         reason: &str,
         label: &str,
         s3_client: Arc<dyn S3ClientApi + Send + Sync>,
@@ -14261,12 +14852,14 @@ impl HttpProxy {
                 );
             }
         };
-        match Self::forward_get_head_to_s3_without_caching(
+        match Self::forward_uncached_acting_on_answer(
             method,
             forward_uri,
             host.to_string(),
             client_headers,
             s3_client,
+            cache_manager,
+            cache_key,
             Some("cache-version-disagreement"),
             proxy_referer,
             permit,
@@ -14441,8 +15034,9 @@ impl HttpProxy {
                     Ok(result) => result,
                     Err(crate::ProxyError::BufferedOperationBoundExceeded { .. }) => {
                         // The merge backstop (buffered-serve-memory-bound R1.2): the range or an
-                        // extent is over BUFFERED_OPERATION_BOUND, so forward uncached rather than
-                        // materialise it. The caller's permit stays on the caller's own body.
+                        // extent is over BUFFERED_OPERATION_BOUND, so refetch it through the streamed
+                        // cache-miss path rather than materialise it. The caller's permit stays on the
+                        // caller's own body.
                         let forwarded = Self::forward_over_buffered_bound(
                             Method::GET,
                             range_spec,
@@ -14453,7 +15047,7 @@ impl HttpProxy {
                             headers,
                             BufferedServeDegradeReason::MergeBackstop,
                             None,
-                            Some((range_handler, config, resolved)),
+                            (range_handler, config, resolved),
                             false,
                             proxy_referer,
                         )
@@ -14561,6 +15155,7 @@ impl HttpProxy {
                         return Err(Self::forward_on_version_disagreement(
                             method.clone(),
                             cache_key,
+                            cache_manager,
                             &e.to_string(),
                             &cached_range.etag,
                             Arc::clone(&s3_client),
@@ -14730,6 +15325,48 @@ impl HttpProxy {
                             }
                         };
 
+                        // Classified on the answer's status and headers before its body
+                        // is read. Only the extent's length is claimed above, so an answer
+                        // whose `Content-Length`, ETag or `Content-Range` cannot be the
+                        // extent (an origin that answers the `Range` with `200` and the
+                        // whole object, say) goes to the fallback with its body dropped
+                        // unread rather than collected in full outside the ledger. A body
+                        // with no `Content-Length` is collected only up to the extent's
+                        // length, and one that runs past it goes to the fallback too.
+                        let recovery_extent = RangeSpec {
+                            start: cached_range.start,
+                            end: cached_range.end,
+                        };
+                        let declared_len = s3_response
+                            .headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, v)| v.trim().parse::<u64>().ok());
+                        let head_verdict = Self::classify_recovery_refetch(
+                            s3_response.status,
+                            &s3_response.headers,
+                            &cached_etag,
+                            injected_if_match,
+                            declared_len.unwrap_or(recovery_fetch_bytes),
+                            &recovery_extent,
+                        );
+                        if head_verdict != RecoveryRefetchVerdict::SameVersion {
+                            drop(s3_response.body);
+                            drop(_recovery_claim);
+                            return Err(Self::recovery_refetch_fallback(
+                                head_verdict,
+                                cache_key,
+                                cache_manager,
+                                range_handler,
+                                s3_client,
+                                host,
+                                uri,
+                                &fallback_headers,
+                                proxy_referer,
+                            )
+                            .await);
+                        }
+
                         // Keep the collected body as `Bytes`. This previously did
                         // `.to_vec()` here and `fetched_data.clone()` below for the
                         // caching task, so a recovery fetch held the range three times
@@ -14737,8 +15374,29 @@ impl HttpProxy {
                         // Requirement: IMA 5.3
                         let fetched_data = match s3_response.body {
                             Some(body) => {
-                                match body.into_bytes(s3_client.upstream_idle_timeout()).await {
-                                    Ok(bytes) => bytes,
+                                match body
+                                    .into_bytes_at_most(
+                                        s3_client.upstream_idle_timeout(),
+                                        recovery_fetch_bytes,
+                                    )
+                                    .await
+                                {
+                                    Ok(Some(bytes)) => bytes,
+                                    Ok(None) => {
+                                        drop(_recovery_claim);
+                                        return Err(Self::recovery_refetch_fallback(
+                                            RecoveryRefetchVerdict::Unusable,
+                                            cache_key,
+                                            cache_manager,
+                                            range_handler,
+                                            s3_client,
+                                            host,
+                                            uri,
+                                            &fallback_headers,
+                                            proxy_referer,
+                                        )
+                                        .await);
+                                    }
                                     Err(e) => {
                                         error!("Failed to collect fetched range body: {}", e);
                                         return Err(Self::build_error_response(
@@ -15017,8 +15675,9 @@ impl HttpProxy {
                 }
                 Err(crate::ProxyError::BufferedOperationBoundExceeded { .. }) => {
                     // The merge backstop (buffered-serve-memory-bound R1.2): the range or an
-                    // extent is over BUFFERED_OPERATION_BOUND, so forward uncached rather than
-                    // materialise it. The caller's permit stays on the caller's own body.
+                    // extent is over BUFFERED_OPERATION_BOUND, so refetch it through the streamed
+                    // cache-miss path rather than materialise it. The caller's permit stays on the
+                    // caller's own body.
                     let forwarded = Self::forward_over_buffered_bound(
                         Method::GET,
                         range_spec,
@@ -15029,7 +15688,7 @@ impl HttpProxy {
                         headers,
                         BufferedServeDegradeReason::MergeBackstop,
                         None,
-                        Some((range_handler, config, resolved)),
+                        (range_handler, config, resolved),
                         false,
                         proxy_referer,
                     )
@@ -15108,8 +15767,204 @@ impl HttpProxy {
         method: Method,
         uri: hyper::Uri,
         host: String,
+        headers: HashMap<String, String>,
+        s3_client: Arc<dyn S3ClientApi + Send + Sync>,
+        operation_type: Option<&str>,
+        proxy_referer: &Option<String>,
+        permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
+        Self::forward_uncached_then_act(
+            method,
+            uri,
+            host,
+            headers,
+            s3_client,
+            None,
+            operation_type,
+            proxy_referer,
+            permit,
+        )
+        .await
+    }
+
+    /// [`Self::forward_get_head_to_s3_without_caching`] for a cacheable read the proxy forwards
+    /// without storing, whose answer is about the current object: S3's answer is acted on when
+    /// its headers arrive, before it is relayed ([`Self::act_on_origin_answer_at_headers`]), so
+    /// a cached version it shows is not current is removed although nothing is stored. A key
+    /// this request found nothing cached for gains no cache-volume work.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the uncached forward's arguments plus the key the answer is acted on for"
+    )]
+    async fn forward_uncached_acting_on_answer(
+        method: Method,
+        uri: hyper::Uri,
+        host: String,
+        headers: HashMap<String, String>,
+        s3_client: Arc<dyn S3ClientApi + Send + Sync>,
+        cache_manager: &Arc<CacheManager>,
+        cache_key: &str,
+        operation_type: Option<&str>,
+        proxy_referer: &Option<String>,
+        permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
+        Self::forward_uncached_then_act(
+            method,
+            uri,
+            host,
+            headers,
+            s3_client,
+            Some((cache_manager, cache_key)),
+            operation_type,
+            proxy_referer,
+            permit,
+        )
+        .await
+    }
+
+    /// The key S3's answer to a read forwarded uncached ahead of the main path's guards is
+    /// acted on for ([`Self::forward_uncached_then_act`]): the request's own cache key, when a
+    /// cached version of the object it reads can exist there and this proxy may act on it.
+    /// `None` for a request naming a version ([`Self::names_a_version`]: its answer is about
+    /// that version), checked first so such a read neither reads the volume nor claims a
+    /// bucket. `None` also for a path spelling the proxy never caches, an unshardable key, a
+    /// volume this proxy treats as stalled (exempt under R5), a key with no cached document,
+    /// and a bucket
+    /// whose marker records another origin, does not parse, or was not read in time: another
+    /// origin's answer is not about the cached object. A bucket with no memoised verdict is
+    /// judged as the main path judges it ([`CacheManager::origin_verdict`]), and only when a
+    /// document is cached at the key: a bucket with no marker is claimed for this origin, as a
+    /// GET of the key would claim it before serving the document, so this origin's answer is
+    /// about that document.
+    async fn uncached_answer_key(
+        cache_manager: &Arc<CacheManager>,
+        uri: &hyper::Uri,
+        path: &str,
+        host: &str,
+    ) -> Option<String> {
+        if Self::names_a_version(&Self::parse_query_params(uri)) {
+            return None;
+        }
+        if CacheManager::is_uncacheable_request_spelling(path, Some(host)) {
+            return None;
+        }
+        let cache_key = CacheManager::generate_cache_key(path, Some(host));
+        if !CacheManager::is_shardable_cache_key(&cache_key) || cache_manager.volume_stalled() {
+            return None;
+        }
+        let verdict = match cache_manager.origin_verdict_memoised(&cache_key, host) {
+            Some(verdict) => verdict,
+            None => {
+                // Unjudged, as the step reads it: an append-md5 entry is a cached version too.
+                // A document that exists and does not read is one as well.
+                let cached = !matches!(
+                    cache_manager.metadata_cached_unjudged(&cache_key).await,
+                    Ok(None)
+                );
+                if !cached {
+                    return None;
+                }
+                #[cfg(test)]
+                crate::cache::origin_judgement_gate::hit(&cache_key).await;
+                cache_manager.origin_verdict(&cache_key, host).await
+            }
+        };
+        verdict.permits_cache().then_some(cache_key)
+    }
+
+    /// Remove the cached copy of a key whose resolved settings turn read caching off, before
+    /// its read is forwarded uncached, so the first GET or HEAD after the rule takes effect
+    /// purges the stale bytes (and stamps the key's marker). A key never cached costs one
+    /// metadata probe and no lock. A failed removal is logged and the read still forwards.
+    async fn invalidate_read_disabled_copy(
+        cache_manager: &Arc<CacheManager>,
+        cache_key: &str,
+        metrics_manager: &Option<Arc<tokio::sync::RwLock<crate::metrics::MetricsManager>>>,
+    ) {
+        // Unjudged: an append-md5 entry, which the judged read reports absent, is a cached copy
+        // to purge too.
+        let has_cached_copy = cache_manager
+            .metadata_cached_unjudged(cache_key)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+        if !has_cached_copy {
+            return;
+        }
+        if let Err(e) = cache_manager
+            .invalidate_cache_unified_for_operation(cache_key, "read_cache_disabled_eager")
+            .await
+        {
+            warn!(
+                "Eager invalidation failed on read_cache_enabled=false gate: cache_key={}, error={}",
+                cache_key, e
+            );
+            return;
+        }
+        debug!(
+            "Eagerly invalidated cached copy (read_cache_enabled=false): cache_key={}",
+            cache_key
+        );
+        if let Some(ref mm) = metrics_manager {
+            let mm = mm.clone();
+            tokio::spawn(async move {
+                mm.read()
+                    .await
+                    .record_read_cache_disabled_invalidation()
+                    .await;
+            });
+        }
+    }
+
+    /// The uncached forward, acting on S3's answer for `act_on` when it is given.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the uncached forward's arguments plus the key the answer is acted on for"
+    )]
+    async fn forward_uncached_then_act(
+        method: Method,
+        uri: hyper::Uri,
+        host: String,
+        headers: HashMap<String, String>,
+        s3_client: Arc<dyn S3ClientApi + Send + Sync>,
+        act_on: Option<(&Arc<CacheManager>, &str)>,
+        operation_type: Option<&str>,
+        proxy_referer: &Option<String>,
+        permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
+        Self::forward_uncached_then_act_judged(
+            method,
+            uri,
+            host,
+            headers,
+            s3_client,
+            act_on,
+            None,
+            operation_type,
+            proxy_referer,
+            permit,
+        )
+        .await
+    }
+    /// [`Self::forward_uncached_then_act`], also acting on S3's answer for the key `judged`'s
+    /// judgement names, once it lands ([`Self::act_on_answer_once_judged`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the uncached forward's arguments plus the keys the answer is acted on for"
+    )]
+    async fn forward_uncached_then_act_judged(
+        method: Method,
+        uri: hyper::Uri,
+        host: String,
         mut headers: HashMap<String, String>,
         s3_client: Arc<dyn S3ClientApi + Send + Sync>,
+        act_on: Option<(&Arc<CacheManager>, &str)>,
+        judged: Option<(
+            Arc<CacheManager>,
+            crate::cache::JudgingPending,
+            tokio::task::JoinHandle<Option<String>>,
+        )>,
         operation_type: Option<&str>,
         proxy_referer: &Option<String>,
         permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
@@ -15143,12 +15998,44 @@ impl HttpProxy {
             operation_type.map(|s| s.to_string()),
         );
 
+        // A request naming a version is answered about that version, not the cached current
+        // object, so its answer is never acted on (R5's `versionId` exemption). Checked here,
+        // where every uncached forward that acts passes, whichever arm chose the key.
+        let names_a_version = Self::names_a_version(&Self::parse_query_params(&uri));
+        let act_on = act_on.filter(|_| !names_a_version);
+        let judged = judged.filter(|_| !names_a_version);
         match s3_client.forward_request(context).await {
             Ok(s3_response) => {
                 debug!(
                     "Successfully received response from S3: {}",
                     s3_response.status
                 );
+                if let Some((cache_manager, cache_key)) = act_on {
+                    // Nothing is stored, so the step's witness is unestablished: an answer
+                    // naming another version removes the cached one.
+                    let _ = Self::act_on_origin_answer_at_headers(
+                        cache_manager,
+                        cache_key,
+                        crate::cache::FillWitness::unestablished(),
+                        s3_response.status,
+                        &s3_response.headers,
+                        Self::range_request_start(&headers),
+                        Self::request_if_match(&headers).as_deref(),
+                    )
+                    .await;
+                }
+                if let Some((cache_manager, held, judgement)) = judged {
+                    Self::act_on_answer_once_judged(
+                        cache_manager,
+                        held,
+                        judgement,
+                        s3_response.status,
+                        s3_response.headers.clone(),
+                        Self::range_request_start(&headers),
+                        Self::request_if_match(&headers),
+                    )
+                    .await;
+                }
 
                 // Return S3 response directly without caching - Requirements 1.4, 2.3, 3.3, 4.3, 5.3, 6.9
                 // Error responses are passed through without modification - Requirements 1.5, 2.4, 3.4, 4.4, 5.4, 6.10
@@ -15163,6 +16050,230 @@ impl HttpProxy {
         }
     }
 
+    /// Act on S3's answer to an uncached forward (`status`, `headers`) for the key `judgement`
+    /// names, a judgement of the bucket's origin started beside the forward
+    /// ([`Self::uncached_answer_key`]): here when it has already landed, and otherwise in a
+    /// background task once it lands, so the response never waits on it and a judgement that
+    /// lands after S3's answer still acts. A judgement naming no key acts on nothing. Nothing is
+    /// stored, so the step's witness is unestablished. `held` keeps the key pending on this
+    /// proxy until the answer has been acted on, or the judgement named no key.
+    async fn act_on_answer_once_judged(
+        cache_manager: Arc<CacheManager>,
+        held: crate::cache::JudgingPending,
+        judgement: tokio::task::JoinHandle<Option<String>>,
+        status: StatusCode,
+        headers: HashMap<String, String>,
+        requested_start: Option<u64>,
+        if_match_sent: Option<String>,
+    ) {
+        let landed = judgement.is_finished();
+        let act = async move {
+            if let Ok(Some(cache_key)) = judgement.await {
+                let _ = Self::act_on_origin_answer_at_headers(
+                    &cache_manager,
+                    &cache_key,
+                    crate::cache::FillWitness::unestablished(),
+                    status,
+                    &headers,
+                    requested_start,
+                    if_match_sent.as_deref(),
+                )
+                .await;
+            }
+            drop(held);
+        };
+        if landed {
+            act.await;
+        } else {
+            let cache_work = crate::shutdown::CacheWorkGuard::begin();
+            tokio::spawn(async move {
+                let _cache_work = cache_work;
+                act.await;
+            });
+        }
+    }
+    /// What a read's origin answer says about the cached version, acted on when its headers
+    /// arrive and before any store decision ([`CacheManager::act_on_origin_answer`]): another
+    /// non-empty ETag on a `2xx` or a `304`, a `404`, a `416` to a range that starts at
+    /// `requested_start` (the first byte the request asked S3 for, when the proxy knows it), or
+    /// a `412` to `if_match_sent`, the `If-Match` the request carried, when it is one strong
+    /// entity tag.
+    /// The one step a GET's and a HEAD's answer take, whichever path forwarded the read.
+    /// Returns the witness the fill goes on with, and whether it declines: the cached version
+    /// was removed and neither version is cached.
+    pub(crate) async fn act_on_origin_answer_at_headers(
+        cache_manager: &Arc<CacheManager>,
+        cache_key: &str,
+        fill_witness: crate::cache::FillWitness,
+        status: StatusCode,
+        headers: &HashMap<String, String>,
+        requested_start: Option<u64>,
+        if_match_sent: Option<&str>,
+    ) -> (crate::cache::FillWitness, bool) {
+        use crate::cache::{AnswerStep, OriginAnswer};
+        let header = |name: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        };
+        let (answer, not_modified) = if status.is_success() {
+            match header("etag") {
+                Some(etag) => (
+                    OriginAnswer::Version {
+                        etag,
+                        last_modified: header("last-modified"),
+                    },
+                    false,
+                ),
+                None => return (fill_witness, false),
+            }
+        } else if status == StatusCode::NOT_FOUND {
+            (OriginAnswer::Gone, false)
+        } else if status == StatusCode::RANGE_NOT_SATISFIABLE {
+            match requested_start {
+                Some(start) => (OriginAnswer::RangeNotSatisfiable { start }, false),
+                None => return (fill_witness, false),
+            }
+        } else if status == StatusCode::PRECONDITION_FAILED {
+            // For a GET or HEAD, a false `If-Match` is the only way to a `412` while one is
+            // present: S3 evaluates it first (RFC 9110 section 13.2.2), and answers `200` when
+            // it holds and `If-Unmodified-Since` fails. So a `412` to one strong entity tag shows
+            // S3 holds no object of that version, and removes the cached copy when it is that
+            // version. `*`, a weak tag or a list proves nothing here.
+            match if_match_sent.and_then(Self::single_strong_if_match) {
+                Some(etag) => (OriginAnswer::NotVersion { etag }, false),
+                None => return (fill_witness, false),
+            }
+        } else if status == StatusCode::NOT_MODIFIED {
+            // Amazon S3 sends the current object's `ETag` and `Last-Modified` on every `304`,
+            // and no body. One naming another ETag than the cached version's shows that version
+            // is not current, as a `200` naming it does: the cached version is removed under the
+            // version rule, with no fill witness because nothing is stored from a `304`. One
+            // naming the cached version's ETag changes nothing here.
+            let Some(etag) = header("etag") else {
+                return (fill_witness, false);
+            };
+            (
+                OriginAnswer::Version {
+                    etag,
+                    last_modified: header("last-modified"),
+                },
+                true,
+            )
+        } else {
+            return (fill_witness, false);
+        };
+        // A key pending on this proxy: the answer goes to its retry in memory, and the fill
+        // declines, as a pending key's fills do.
+        if cache_manager
+            .note_origin_answer_while_pending(cache_key, &answer)
+            .await
+        {
+            return (crate::cache::FillWitness::unestablished(), true);
+        }
+        // The step holds the response for at most `ORIGIN_ANSWER_STEP_BUDGET`, whatever holds
+        // the key's slot lock and however slow the volume is. Past it the answer goes to the
+        // key's retry, which keeps the key pending on this proxy until it lands, and the fill
+        // declines.
+        let unestablished = crate::cache::FillWitness::unestablished();
+        let witness = if not_modified {
+            &unestablished
+        } else {
+            &fill_witness
+        };
+        let Ok(step) = tokio::time::timeout(
+            crate::cache::ORIGIN_ANSWER_STEP_BUDGET,
+            cache_manager.act_on_origin_answer(cache_key, witness, answer),
+        )
+        .await
+        else {
+            cache_manager
+                .hand_origin_answer_to_retry(cache_key, &answer)
+                .await;
+            return (unestablished, true);
+        };
+        if not_modified {
+            return (fill_witness, !matches!(step, AnswerStep::Unchanged));
+        }
+        match step {
+            AnswerStep::Unchanged => (fill_witness, false),
+            AnswerStep::Adopt(adopted) => (adopted, false),
+            AnswerStep::Decline => (crate::cache::FillWitness::unestablished(), true),
+        }
+    }
+    /// The `If-Match` a request's headers carry, as sent.
+    fn request_if_match(headers: &HashMap<String, String>) -> Option<String> {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("if-match"))
+            .map(|(_, v)| v.clone())
+    }
+    /// The entity tag of an `If-Match` value that is one strong entity tag, without its quotes:
+    /// not `*`, not weak (`W/`), not a list. `None` otherwise.
+    fn single_strong_if_match(value: &str) -> Option<&str> {
+        let value = value.trim();
+        if value == "*"
+            || value.contains(',')
+            || value.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("w/"))
+        {
+            return None;
+        }
+        let tag = strip_etag_quotes(value);
+        (!tag.is_empty()).then_some(tag)
+    }
+    /// S3's answer (`status`, `response_headers`) to a revalidation of `cache_key`'s cached
+    /// version `cached_etag`, sent with the client's `request_headers` plus the proxy's
+    /// validators, acted on through the one answer step ([`Self::act_on_origin_answer_at_headers`]).
+    /// An answer whose ETag is the cached one confirms it and takes no step. Any other goes to
+    /// the step, which removes the whole cached object (every range, the HEAD entry, the RAM copy
+    /// and any part layout) when the answer proves the cached version superseded: another ETag
+    /// on a `2xx` or a `304`, a `404`, a `416` to a range that starts inside the cached length,
+    /// or a `412` to a single strong `If-Match` naming the cached ETag. An answer that proves
+    /// nothing (a `5xx`, a `403`, a `401`, another `412`) removes nothing, and a request error
+    /// never reaches here. The step holds the response for at most its budget, then hands the
+    /// answer to the key's retry. Returns whether the step declined: the cached version was
+    /// removed, or the key is pending on this proxy.
+    async fn act_on_revalidation_answer(
+        cache_manager: &Arc<CacheManager>,
+        cache_key: &str,
+        status: StatusCode,
+        response_headers: &HashMap<String, String>,
+        cached_etag: Option<&str>,
+        request_headers: &HashMap<String, String>,
+    ) -> bool {
+        if crate::revalidation::classify(response_headers, cached_etag)
+            == crate::revalidation::CacheVerdict::Current
+        {
+            return false;
+        }
+        let if_match = Self::request_if_match(request_headers);
+        // Inside the GET's or HEAD's own record when it has one; a caller without one gets its
+        // own, so the step looks the key up and compares the answer with what is cached.
+        crate::cache::with_request_documents(Self::act_on_origin_answer_at_headers(
+            cache_manager,
+            cache_key,
+            crate::cache::FillWitness::unestablished(),
+            status,
+            response_headers,
+            Self::range_request_start(request_headers),
+            if_match.as_deref(),
+        ))
+        .await
+        .1
+    }
+    /// The first byte of a single `bytes=N-` or `bytes=N-M` request range, or `None`.
+    fn range_request_start(headers: &HashMap<String, String>) -> Option<u64> {
+        let value = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("range"))?
+            .1;
+        let spec = value.trim().strip_prefix("bytes=")?;
+        if spec.contains(',') {
+            return None;
+        }
+        spec.split_once('-')?.0.trim().parse().ok()
+    }
     /// Helper function to cache response based on whether it's a part-number request or regular GET
     /// For part requests, also completes the active part fetch tracking to allow waiting requests to proceed.
     async fn cache_response_appropriately(
@@ -15190,15 +16301,21 @@ impl HttpProxy {
 
         if let Some(part_number_str) = query_params.get("partNumber") {
             if let Ok(part_number) = part_number_str.parse::<u32>() {
-                // This is a part-number response - cache it as a part
-                let content_range = response_headers
+                // This is a part-number response - cache it as a part. One that does not
+                // state its extent is served and not stored: no fill invents the offsets it is
+                // filed under.
+                let Some(content_range) = response_headers
                     .get("content-range")
                     .or_else(|| response_headers.get("Content-Range"))
                     .cloned()
-                    .unwrap_or_else(|| {
-                        let part_size = bytes.len() as u64;
-                        format!("bytes 0-{}/{}", part_size - 1, part_size)
-                    });
+                else {
+                    debug!(
+                        "Part response without Content-Range served and not cached: \
+                         cache_key={}, part_number={}",
+                        cache_key, part_number
+                    );
+                    return Ok(());
+                };
 
                 // Witnessed like the full-object store below: a part GET that began
                 // before an acknowledged write does not cache the old part after it.
@@ -16246,7 +17363,22 @@ impl HttpProxy {
             host.clone(),
         );
 
-        match s3_client.forward_request(context).await {
+        let forwarded = s3_client.forward_request(context).await;
+        // One rule for every revalidation answer, through the one answer step: one that proves
+        // the cached version superseded removes the whole object, and one that proves nothing
+        // removes nothing. Acted on before any arm below, for a HEAD as for a GET.
+        if let Ok(response) = &forwarded {
+            Self::act_on_revalidation_answer(
+                &cache_manager,
+                &cache_key,
+                response.status,
+                &response.headers,
+                Some(etag.as_str()),
+                &headers,
+            )
+            .await;
+        }
+        match forwarded {
             Ok(response)
                 if response.status == StatusCode::NOT_MODIFIED && client_sent_conditional =>
             {
@@ -16260,15 +17392,7 @@ impl HttpProxy {
                     cache_key
                 );
                 // A `304` naming another ETag (`If-None-Match: *` after an overwrite) also
-                // shows the cached entry is superseded: invalidate it, as the range waiter
-                // does in the same case, so other requests stop being served it.
-                Self::invalidate_if_superseded(
-                    &cache_manager,
-                    &cache_key,
-                    &response.headers,
-                    &etag,
-                )
-                .await;
+                // shows the cached entry is superseded: the answer step above removed it.
                 if let Some(ref mm) = metrics_manager {
                     mm.read()
                         .await
@@ -16536,6 +17660,11 @@ impl HttpProxy {
                         .await;
                 }
 
+                // A `200` naming another ETag than the cached one shows the entry is
+                // superseded, for a HEAD as for a GET: the answer step above removed it and
+                // stamped the key's write-order marker, so the HEAD store below (witnessed from
+                // before the revalidation) records nothing over it.
+
                 // For HEAD we can emit the response directly — there's no
                 // body to buffer for the cache update. Fire-and-forget
                 // refresh the HEAD cache with the new headers.
@@ -16544,7 +17673,9 @@ impl HttpProxy {
                     let response_headers = response.headers.clone();
                     let cache_key_clone = cache_key.clone();
                     let cache_manager_clone = Arc::clone(&cache_manager);
+                    let cache_work = crate::shutdown::CacheWorkGuard::begin();
                     tokio::spawn(async move {
+                        let _cache_work = cache_work;
                         if let Err(e) = cache_manager_clone
                             .store_head_cache_entry_unified_witnessed(
                                 &cache_key_clone,
@@ -16565,30 +17696,16 @@ impl HttpProxy {
 
                 // GET: S3's body is streamed to the waiter, never collected. The object can
                 // be any size, and a collected body held all of it in memory with no in-flight
-                // ledger reservation. This response does not refresh the cache; when it names
-                // another ETag the cached entry is superseded and is invalidated, so the next
-                // request refills it from S3.
-                Self::invalidate_if_superseded(
-                    &cache_manager,
-                    &cache_key,
-                    &response.headers,
-                    &etag,
-                )
-                .await;
+                // ledger reservation. This response does not refresh the cache; a superseded
+                // entry was invalidated above, so the next request refills it from S3.
                 Self::convert_s3_response_to_http(response, permit)
             }
             Ok(response) if response.status.is_client_error() => {
-                // A `404` says S3 holds no object under the key, whatever the waiter's credentials:
-                // the entry is removed. Any other 4xx (credentials, a client issue) is returned unchanged
-                // and the cache left: other principals may still be authorised.
-                if response.status == StatusCode::NOT_FOUND {
-                    Self::remove_after_origin_not_found(
-                        &cache_manager,
-                        &cache_key,
-                        "Coalescing waiter (validated)",
-                    )
-                    .await;
-                }
+                // A `404` says S3 holds no object under the key, whatever the waiter's credentials,
+                // and a `412` to an `If-Match` naming the cached ETag shows it superseded: the
+                // answer step above removed the entry. Any other 4xx (credentials, a client
+                // issue) is returned unchanged and the cache left: other principals may still be
+                // authorised.
                 debug!(
                     "Coalescing waiter (validated): 4xx ({}) for {}, returning S3 response unchanged",
                     response.status, cache_key
@@ -16691,6 +17808,7 @@ impl HttpProxy {
         range_handler: &Arc<RangeHandler>,
         get_ttl: Duration,
         proxy_referer: &Option<String>,
+        metrics_manager: &Option<Arc<tokio::sync::RwLock<crate::metrics::MetricsManager>>>,
         permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     ) -> Option<std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible>> {
         let metadata = match cache_manager.get_metadata_cached(cache_key).await {
@@ -16718,6 +17836,11 @@ impl HttpProxy {
             None,
             host.to_string(),
         );
+        // A TTL-driven revalidation, as the mainline ones: counted when it is sent, and by
+        // S3's answer below.
+        if let Some(mm) = metrics_manager {
+            mm.read().await.record_ttl_revalidation().await;
+        }
         let asked_at = std::time::SystemTime::now();
         let response = match s3_client.forward_request(context).await {
             Ok(response) => response,
@@ -16733,6 +17856,24 @@ impl HttpProxy {
         let current = crate::revalidation::classify(&response.headers, Some(etag.as_str()))
             == crate::revalidation::CacheVerdict::Current;
         let status = response.status;
+        // One rule for every revalidation answer, through the one answer step: one that proves
+        // the cached version superseded removes the whole object, and one that proves nothing
+        // removes nothing.
+        Self::act_on_revalidation_answer(
+            cache_manager,
+            cache_key,
+            status,
+            &response.headers,
+            Some(etag.as_str()),
+            header_map,
+        )
+        .await;
+        if let Some(mm) = metrics_manager {
+            mm.read()
+                .await
+                .record_ttl_revalidation_outcome(status)
+                .await;
+        }
         if current && (status == StatusCode::NOT_MODIFIED || status == StatusCode::OK) {
             debug!(
                 "HEAD revalidation of a write-expired entry: S3 answered {} with the cached \
@@ -16768,15 +17909,15 @@ impl HttpProxy {
                  cache_key={}",
                 status, cache_key
             );
-            // A `404`, or a `200` naming another ETag, stamps the key's write marker, as an acknowledged write or DELETE does, so a fill
-            // of the deleted or replaced object still in flight cannot publish or be folded.
+            // A `404`, or a `200` naming another ETag, was acted on by the answer step above,
+            // which removed the entry and stamped the key's write marker, as an acknowledged
+            // write or DELETE does, so a fill of the deleted or replaced object still in flight
+            // cannot publish or be folded.
             let removed = if status == StatusCode::NOT_FOUND
                 || crate::revalidation::classify(&response.headers, Some(etag.as_str()))
                     == crate::revalidation::CacheVerdict::Stale
             {
-                cache_manager
-                    .invalidate_after_origin_change(cache_key)
-                    .await
+                Ok(())
             } else {
                 cache_manager.invalidate_cache_hierarchy(cache_key).await
             };
@@ -16839,7 +17980,7 @@ impl HttpProxy {
     ///
     /// `metadata` is the document the fallback would serve. It must also be within the
     /// resolved `get_ttl` on the live verdict (age from the later of `created_at` and the last
-    /// origin `304`), because stored expiry alone can be years out for an entry cached under
+    /// origin `304`), and not a staged entry past `put_ttl`, because stored expiry alone can be years out for an entry cached under
     /// an older, longer `get_ttl`. `None` when the caller's cached copy already passed that
     /// verdict (the part waiter's `lookup_part`).
     fn waiter_may_serve_stale_on_error(
@@ -16852,6 +17993,9 @@ impl HttpProxy {
         match metadata {
             // A write S3 answered `5xx` may have replaced or deleted the object.
             Some(m) if m.is_write_expired() => false,
+            // A staged entry past `put_ttl` that no `304` has confirmed since is not served
+            // without S3 (the verdict `expiration_verdict` and the part read apply).
+            Some(m) if m.is_put_ttl_expired_unvalidated(std::time::SystemTime::now()) => false,
             Some(m) => {
                 let age = std::time::SystemTime::now()
                     .duration_since(m.freshness_anchor())
@@ -17018,7 +18162,11 @@ impl HttpProxy {
     /// Mirror of [`serve_from_cache_validated`] for range requests. The
     /// waiter's `Range: bytes={start}-{end}` header is preserved verbatim
     /// on the conditional, and `If-None-Match` / `If-Modified-Since` are
-    /// injected from the cached object's metadata.
+    /// injected from the cached object's metadata when the client sent neither
+    /// and sent no `If-Range`, or one that strong-matches the cached ETag. When the
+    /// validation fails (S3 answers `5xx`, or does not answer), a waiter whose `If-Range`
+    /// does not strong-match gets the error, as the same request gets uncoalesced, and
+    /// never the cached range.
     pub async fn serve_range_from_cache_validated(
         method: Method,
         uri: hyper::Uri,
@@ -17146,8 +18294,22 @@ impl HttpProxy {
         // the version they name they fail, and a client that sent no precondition got
         // S3's `412`. The arms below that forward still pass `headers`, whose sentinels
         // their consumers strip and recover from.
+        //
+        // A client `If-Range` that does not strong-match the cached ETag asks S3 for the
+        // whole object unless the object is still the version it names. S3 evaluates an
+        // `If-None-Match` before `If-Range` (RFC 7232 section 6), so an injected one naming
+        // the current version made S3 answer `304` and this waiter served a cached `206`
+        // where RFC 7233 section 3.2 requires `200` and the whole object. Such a request
+        // goes to S3 with the client's own conditionals only, and S3's answer is passed
+        // through by the `200`/`206` arm below. A matching `If-Range` keeps the injection:
+        // a `304` then proves the current version is the one the client named.
+        let client_if_range_permits_injection = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("if-range"))
+            .is_none_or(|(_, v)| if_range_strong_match(v, &etag));
+        let inject_validators = !client_sent_conditional && client_if_range_permits_injection;
         let mut conditional_headers = Self::without_proxy_injected_preconditions(headers.clone());
-        if !client_sent_conditional {
+        if inject_validators {
             if !etag.is_empty() {
                 conditional_headers.insert("if-none-match".to_string(), etag.clone());
             }
@@ -17156,7 +18318,7 @@ impl HttpProxy {
             }
         } else {
             debug!(
-                "Coalescing range waiter (validated): client sent its own conditional; not injecting proxy validators: cache_key={}",
+                "Coalescing range waiter (validated): client sent its own conditional, or an If-Range the cached ETag does not strong-match; not injecting proxy validators: cache_key={}",
                 cache_key
             );
         }
@@ -17180,7 +18342,22 @@ impl HttpProxy {
             host.clone(),
         );
 
-        match s3_client.forward_request(context).await {
+        let forwarded = s3_client.forward_request(context).await;
+        // One rule for every revalidation answer, through the one answer step: one that proves
+        // the cached version superseded removes the whole object, and one that proves nothing
+        // removes nothing.
+        if let Ok(response) = &forwarded {
+            Self::act_on_revalidation_answer(
+                &cache_manager,
+                &cache_key,
+                response.status,
+                &response.headers,
+                Some(etag.as_str()),
+                &headers,
+            )
+            .await;
+        }
+        match forwarded {
             Ok(response)
                 if response.status == StatusCode::NOT_MODIFIED
                     && crate::revalidation::classify(&response.headers, Some(etag.as_str()))
@@ -17193,21 +18370,12 @@ impl HttpProxy {
                 // "unexpected status" case below, which serves stale cached
                 // bytes via `serve_cached_fallback_range` — that path is for
                 // S3 being UNREACHABLE, not for S3 having just confirmed the
-                // object changed. Invalidate all coverage and refetch, same
+                // object changed. The answer step above removed all coverage; refetch, same
                 // as the mainline range site's changed-object arm.
                 debug!(
                     "Coalescing range waiter (validated): 304 carries a DIFFERENT ETag — treating as changed: cache_key={}, range={}-{}",
                     cache_key, range_spec.start, range_spec.end
                 );
-                if let Err(e) = cache_manager
-                    .invalidate_after_origin_change(&cache_key)
-                    .await
-                {
-                    warn!(
-                        "Coalescing range waiter (validated): failed to invalidate stale coverage: cache_key={}, error={}",
-                        cache_key, e
-                    );
-                }
                 cache_manager.invalidate_fill_visibility(&cache_key);
                 // The `304` answers the client's own conditional (`If-None-Match: *`, say),
                 // so it is the client's answer; the invalidation above is the cache's.
@@ -17509,27 +18677,13 @@ impl HttpProxy {
                         .await;
                 }
                 // S3's body is returned directly and does not refresh the cache. When it names
-                // another ETag than the cached one, the cached entry is superseded and is
-                // invalidated, as the full-object waiter does, so the next request refills it
-                // from S3.
-                Self::invalidate_if_superseded(
-                    &cache_manager,
-                    &cache_key,
-                    &response.headers,
-                    &etag,
-                )
-                .await;
+                // another ETag than the cached one, the answer step above removed the cached
+                // entry, as for the full-object waiter, so the next request refills it from S3.
                 Self::convert_s3_response_to_http(response, permit)
             }
             Ok(response) if response.status.is_client_error() => {
-                if response.status == StatusCode::NOT_FOUND {
-                    Self::remove_after_origin_not_found(
-                        &cache_manager,
-                        &cache_key,
-                        "Coalescing range waiter (validated)",
-                    )
-                    .await;
-                }
+                // A `404`, a `416` inside the cached length and a `412` to an `If-Match` naming
+                // the cached ETag were acted on by the answer step above.
                 debug!(
                     "Coalescing range waiter (validated): 4xx ({}) for {}:{}-{}",
                     response.status, cache_key, range_spec.start, range_spec.end
@@ -17553,7 +18707,12 @@ impl HttpProxy {
                         .record_coalesce_waiter_conditional_error()
                         .await;
                 }
-                if !Self::waiter_may_serve_stale_on_error(resolved, Some(&metadata)) {
+                // A client `If-Range` the cached ETag does not strong-match asks for S3's
+                // answer, which the cached range is not: the request gets S3's error, as it
+                // does when it is forwarded uncoalesced.
+                if !client_if_range_permits_injection
+                    || !Self::waiter_may_serve_stale_on_error(resolved, Some(&metadata))
+                {
                     return Self::convert_s3_response_to_http(response, permit);
                 }
                 Self::serve_cached_fallback_range(
@@ -17583,6 +18742,15 @@ impl HttpProxy {
                         .await
                         .record_coalesce_waiter_conditional_error()
                         .await;
+                }
+                // As in the arm above: the forwarded request's answer to the same failure.
+                if !client_if_range_permits_injection {
+                    return Ok(Self::s3_forward_error_response(
+                        &uri,
+                        &method,
+                        &e,
+                        "Failed to forward range request to S3",
+                    ));
                 }
                 if !Self::waiter_may_serve_stale_on_error(resolved, Some(&metadata)) {
                     return Ok(Self::waiter_upstream_failure_response());
@@ -17811,7 +18979,22 @@ impl HttpProxy {
             host.clone(),
         );
 
-        match s3_client.forward_request(context).await {
+        let forwarded = s3_client.forward_request(context).await;
+        // One rule for every revalidation answer, through the one answer step: one that proves
+        // the cached version superseded removes the whole object, and one that proves nothing
+        // removes nothing.
+        if let Ok(response) = &forwarded {
+            Self::act_on_revalidation_answer(
+                &cache_manager,
+                &cache_key,
+                response.status,
+                &response.headers,
+                Some(etag.as_str()),
+                &headers,
+            )
+            .await;
+        }
+        match forwarded {
             Ok(response)
                 if response.status == StatusCode::NOT_MODIFIED
                     && crate::revalidation::classify(&response.headers, Some(etag.as_str()))
@@ -17827,15 +19010,7 @@ impl HttpProxy {
                     "Coalescing part waiter (validated): 304 carries a DIFFERENT ETag — treating as changed: cache_key={}, part={}",
                     cache_key, part_number
                 );
-                if let Err(e) = cache_manager
-                    .invalidate_after_origin_change(&cache_key)
-                    .await
-                {
-                    warn!(
-                        "Coalescing part waiter (validated): failed to invalidate stale coverage: cache_key={}, error={}",
-                        cache_key, e
-                    );
-                }
+                // The answer step above removed the cached object.
                 cache_manager.invalidate_fill_visibility(&cache_key);
                 return Self::forward_get_head_to_s3_and_cache(
                     method,
@@ -17897,25 +19072,12 @@ impl HttpProxy {
                         .await;
                 }
                 // As the range waiter: an answer naming another ETag shows the cached entry is
-                // superseded.
-                Self::invalidate_if_superseded(
-                    &cache_manager,
-                    &cache_key,
-                    &response.headers,
-                    &etag,
-                )
-                .await;
+                // superseded, and the answer step above removed it.
                 Self::convert_s3_response_to_http(response, permit)
             }
             Ok(response) if response.status.is_client_error() => {
-                if response.status == StatusCode::NOT_FOUND {
-                    Self::remove_after_origin_not_found(
-                        &cache_manager,
-                        &cache_key,
-                        "Coalescing part waiter (validated)",
-                    )
-                    .await;
-                }
+                // A `404`, a `416` inside the cached length and a `412` to an `If-Match` naming
+                // the cached ETag were acted on by the answer step above.
                 debug!(
                     "Coalescing part waiter (validated): 4xx ({}) for {}:part{}",
                     response.status, cache_key, part_number
@@ -17965,6 +19127,112 @@ impl HttpProxy {
         }
     }
 
+    /// Graduate a still-staged entry once an origin `304` has confirmed it, through
+    /// [`CacheManager::refresh_write_cache_ttl`]. The GET's own graduation call before its
+    /// freshness check defers for a staged entry past `put_ttl`, so the verdict revalidates it;
+    /// the `304` just recorded (`last_validated_at`) lifts that deferral. `preloaded` is the
+    /// GET's document, which answers the not-staged case without a read.
+    async fn graduate_after_origin_304(
+        cache_manager: &Arc<CacheManager>,
+        cache_key: &str,
+        preloaded: Option<&crate::cache_types::NewCacheMetadata>,
+        path: &str,
+    ) {
+        if let Err(e) = cache_manager
+            .refresh_write_cache_ttl(cache_key, preloaded)
+            .await
+        {
+            warn!(
+                "Write-cache graduation after a 304 failed ({} path): cache_key={}, error={}",
+                path, cache_key, e
+            );
+        }
+    }
+
+    /// The origin verdict a SPELLING BYPASS write takes on its settle key before settling
+    /// anything, as the write path's ORIGIN GUARD takes it (`origin_verdict_budgeted`).
+    /// `false` when the guard would skip its invalidation: the bucket's recorded origin differs
+    /// from this request's, or its marker cannot be read. The write is then forwarded and
+    /// settles no key, so another origin's entries stay cached. `Unresolved` settles, as the
+    /// guard's `Unresolved` arm invalidates, and so does a stalled volume, whose marker the
+    /// volume-stall breaker does not read either.
+    async fn spelling_bypass_may_settle(
+        cache_manager: &Arc<CacheManager>,
+        settle_key: &str,
+        host_for_cache: &str,
+        budget: &crate::cache::CacheDelayBudget,
+    ) -> bool {
+        if cache_manager.volume_stalled() {
+            return true;
+        }
+        let origin = cache_manager
+            .origin_verdict_budgeted(settle_key, host_for_cache, budget)
+            .await;
+        if origin.invalidates_writes() {
+            return true;
+        }
+        origin.record_bypass();
+        debug!(
+            "Cache bypass ({}) write: bucket's recorded origin differs from this request's ({}); \
+             forwarding without settling the recorded origin's entries: settle_key={}",
+            UNCACHEABLE_PATH_SPELLING_REASON,
+            origin.bypass_reason(),
+            settle_key
+        );
+        false
+    }
+    /// `spelling` without the keys a SPELLING BYPASS write must not settle: a key in a bucket
+    /// other than `settle_key`'s (`/bkt/../other/k` names `other/k`) whose own origin verdict
+    /// [`Self::spelling_bypass_may_settle`] refuses, because that bucket's recorded origin
+    /// differs from this request's. [`Self::spelling_bypass_may_settle`] has already passed
+    /// `settle_key`'s bucket, so its keys are kept. A path that is not a spelling the proxy
+    /// sends uncached has no keys outside `settle_key`'s bucket to judge and is returned as is.
+    async fn retain_spelling_keys_of_this_origin(
+        cache_manager: &Arc<CacheManager>,
+        spelling: Option<(Vec<String>, &'static str)>,
+        path: &str,
+        host: &str,
+        settle_key: &str,
+        budget: &crate::cache::CacheDelayBudget,
+    ) -> Option<(Vec<String>, &'static str)> {
+        let (keys, operation) = spelling?;
+        if !CacheManager::is_uncacheable_request_spelling(path, Some(host)) {
+            return Some((keys, operation));
+        }
+        let host_for_cache = crate::origin_identity::write_invalidation_host(host);
+        let bucket_of = |key: &str| {
+            crate::disk_cache::parse_cache_key(key)
+                .ok()
+                .map(|(bucket, _)| bucket.to_string())
+        };
+        let settle_bucket = bucket_of(settle_key);
+        let mut settles_by_bucket: HashMap<String, bool> = HashMap::new();
+        let mut kept = Vec::with_capacity(keys.len());
+        for key in keys {
+            let Some(bucket) = bucket_of(&key).filter(|b| Some(b) != settle_bucket.as_ref()) else {
+                kept.push(key);
+                continue;
+            };
+            let settles = match settles_by_bucket.get(&bucket) {
+                Some(settles) => *settles,
+                None => {
+                    let settles = Self::spelling_bypass_may_settle(
+                        cache_manager,
+                        &key,
+                        &host_for_cache,
+                        budget,
+                    )
+                    .await;
+                    settles_by_bucket.insert(bucket, settles);
+                    settles
+                }
+            };
+            if settles {
+                kept.push(key);
+            }
+        }
+        (!kept.is_empty()).then_some((kept, operation))
+    }
     /// Conditional revalidation of a cached `?partNumber=` part whose live `get_ttl` verdict
     /// is expired: the part-path counterpart of the full-object and range
     /// revalidations. One request to S3 carries the cached validators.
@@ -17992,6 +19260,7 @@ impl HttpProxy {
         config: Arc<Config>,
         resolved: &crate::bucket_settings::ResolvedSettings,
         proxy_referer: &Option<String>,
+        metrics_manager: &Option<Arc<tokio::sync::RwLock<crate::metrics::MetricsManager>>>,
         permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
         let etag = cached_part.headers.get("etag").cloned().unwrap_or_default();
@@ -18015,8 +19284,34 @@ impl HttpProxy {
             None,
             host.clone(),
         );
+        // A TTL-driven revalidation, as the mainline ones: counted when it is sent, and by
+        // S3's answer.
+        if let Some(mm) = metrics_manager {
+            mm.read().await.record_ttl_revalidation().await;
+        }
         let part_asked_at = std::time::SystemTime::now();
-        match s3_client.forward_request(context).await {
+        let forwarded = s3_client.forward_request(context).await;
+        if let (Some(mm), Ok(response)) = (metrics_manager, &forwarded) {
+            mm.read()
+                .await
+                .record_ttl_revalidation_outcome(response.status)
+                .await;
+        }
+        // One rule for every revalidation answer, through the one answer step: one that proves
+        // the cached version superseded removes the whole object, and one that proves nothing
+        // removes nothing.
+        if let Ok(response) = &forwarded {
+            Self::act_on_revalidation_answer(
+                &cache_manager,
+                &cache_key,
+                response.status,
+                &response.headers,
+                Some(etag.as_str()),
+                &headers,
+            )
+            .await;
+        }
+        match forwarded {
             Ok(response)
                 if response.status == StatusCode::NOT_MODIFIED
                     && crate::revalidation::classify(&response.headers, Some(etag.as_str()))
@@ -18040,6 +19335,7 @@ impl HttpProxy {
                         );
                     }
                 }
+                Self::graduate_after_origin_304(&cache_manager, &cache_key, None, "part").await;
                 cache_manager.invalidate_metadata_cache(&cache_key).await;
                 cache_manager
                     .record_bucket_cache_access(&cache_key, true, false, &resolved.source)
@@ -18056,16 +19352,6 @@ impl HttpProxy {
                     "Part revalidation: {} for {}:part{}, the cached entry is not current",
                     response.status, cache_key, part_number
                 );
-                if let Err(e) = cache_manager
-                    .invalidate_after_origin_change(&cache_key)
-                    .await
-                {
-                    warn!(
-                        "Part revalidation: failed to invalidate {}: {}",
-                        cache_key, e
-                    );
-                }
-                cache_manager.invalidate_fill_visibility(&cache_key);
                 if response.status == StatusCode::NOT_MODIFIED {
                     return Self::forward_get_head_to_s3_and_cache(
                         method,
@@ -18084,15 +19370,6 @@ impl HttpProxy {
                     )
                     .await;
                 }
-                Self::convert_s3_response_to_http(response, permit)
-            }
-            Ok(response) if response.status == StatusCode::NOT_FOUND => {
-                Self::remove_after_origin_not_found(
-                    &cache_manager,
-                    &cache_key,
-                    "Part revalidation",
-                )
-                .await;
                 Self::convert_s3_response_to_http(response, permit)
             }
             Ok(response) => Self::convert_s3_response_to_http(response, permit),
@@ -18453,10 +19730,23 @@ impl HttpProxy {
                     cache_headers.keys().map(String::as_str),
                     &uri,
                 );
+                // What S3's answer says about the cached version, acted on now, whether or not
+                // anything below is stored. A GET and a HEAD take the same step.
+                let (fill_witness, version_declined) = Self::act_on_origin_answer_at_headers(
+                    &cache_manager,
+                    &cache_key,
+                    fill_witness,
+                    status,
+                    &cache_headers,
+                    Self::range_request_start(&headers),
+                    Self::request_if_match(&headers).as_deref(),
+                )
+                .await;
 
-                // HEAD requests: cache headers only, no body
+                // HEAD requests: cache headers only, no body. Nothing is stored when the step
+                // declined: the cached version was removed and neither version is cached.
                 if method == Method::HEAD {
-                    if status.is_success() {
+                    if status.is_success() && !version_declined {
                         if let Err(e) = cache_manager
                             .store_head_cache_entry_unified_witnessed(
                                 &cache_key,
@@ -18515,7 +19805,11 @@ impl HttpProxy {
                             })
                         });
 
-                        if status.is_success() && !partial_response_not_part && fill_storable {
+                        if status.is_success()
+                            && !partial_response_not_part
+                            && fill_storable
+                            && !version_declined
+                        {
                             // Streaming success response - use TeeStream to stream to client while caching in background
                             debug!("Streaming GET response to client while caching in background: cache_key={}", cache_key);
 
@@ -19185,6 +20479,7 @@ impl HttpProxy {
                     coordination_guard,
                     permit,
                     fill_witness,
+                    Self::request_if_match(&client_headers),
                 )
                 .await
             }
@@ -19225,8 +20520,19 @@ impl HttpProxy {
         coordination_guard: Option<FetchGuard>,
         permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
         fill_witness: crate::cache::FillWitness,
+        if_match_sent: Option<String>,
     ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
         let status = s3_response.status;
+        let (fill_witness, version_declined) = Self::act_on_origin_answer_at_headers(
+            range_handler.get_cache_manager(),
+            &cache_key,
+            fill_witness,
+            status,
+            &s3_response.headers,
+            Some(range_spec.start),
+            if_match_sent.as_deref(),
+        )
+        .await;
         // Settings are resolved once per logical request and threaded in; the
         // spawned per-range cache-write tasks reuse these values rather than
         // re-resolving (Requirement 8.2). The effective decision additionally
@@ -19261,7 +20567,8 @@ impl HttpProxy {
                     // 200 only when it is the whole object; see `content_range_fits_range_spec`
                     // and `whole_object_200_fits_range_spec`. Otherwise the client still gets
                     // S3's response and nothing is cached.
-                    if !overlap.missing_ranges.is_empty()
+                    if !version_declined
+                        && !overlap.missing_ranges.is_empty()
                         && etag.is_some()
                         && (if status == StatusCode::PARTIAL_CONTENT {
                             content_range_fits_range_spec(&s3_response.headers, &range_spec)
@@ -19830,13 +21137,17 @@ impl HttpProxy {
             // The Referer, when configured, was already added to `headers` above.
             // Forwarded without the proxy's own `If-Match`: nothing cached is combined
             // with this response, and a client that sent no precondition must not get
-            // S3's `412` to the proxy's.
-            return Self::forward_get_head_to_s3_without_caching(
+            // S3's `412` to the proxy's. S3's answer is about the current object, so it is
+            // acted on at its headers: another ETag or a `404` removes the cached version
+            // although nothing is stored (R5).
+            return Self::forward_uncached_acting_on_answer(
                 method,
                 uri,
                 host,
                 Self::client_request_headers(headers, synthesized_full_object, &range_spec),
                 s3_client,
+                &cache_manager,
+                &cache_key,
                 Some("buffered-bound"),
                 &None,
                 permit,
@@ -19978,36 +21289,41 @@ impl HttpProxy {
                 // store is skipped and counted (`note_buffered_fill_backlog_full`) and the response is served
                 // unchanged.
                 if let Some(commit_slot) = crate::disk_cache::try_take_get_miss_commit_slot() {
-                    let stores: Vec<_> = fetched_ranges
-                        .iter()
-                        .map(|(fetched_spec, fetched_data, response_headers)| {
-                            // Use the new method to create ObjectMetadata with all S3 response headers
-                            // Note: extract_object_metadata_from_response already extracts total object size
-                            // from Content-Range header, so we should NOT override content_length
-                            let mut object_metadata =
-                                s3_client.extract_object_metadata_from_response(response_headers);
-                            object_metadata.upload_state =
-                                crate::cache_types::UploadState::Complete;
+                    // A consolidated span can cover cached bytes between two holes. Only the
+                    // holes are stored, each as its own extent sliced from the span, so no
+                    // extent is stored twice (R15).
+                    let mut stores = Vec::new();
+                    for (fetched_spec, fetched_data, response_headers) in fetched_ranges.iter() {
+                        // Use the new method to create ObjectMetadata with all S3 response headers
+                        // Note: extract_object_metadata_from_response already extracts total object size
+                        // from Content-Range header, so we should NOT override content_length
+                        let mut object_metadata =
+                            s3_client.extract_object_metadata_from_response(response_headers);
+                        object_metadata.upload_state = crate::cache_types::UploadState::Complete;
+                        for (start, end) in holes_within_span(&overlap.missing_ranges, fetched_spec)
+                        {
+                            let from = (start - fetched_spec.start) as usize;
+                            let to = (end - fetched_spec.start + 1) as usize;
+                            if to > fetched_data.len() {
+                                continue;
+                            }
+                            let mut object_metadata = object_metadata.clone();
                             // cumulative_size tracks how much data we've cached, not total object size
-                            object_metadata.cumulative_size =
-                                fetched_spec.end - fetched_spec.start + 1;
+                            object_metadata.cumulative_size = end - start + 1;
                             // Reuse the once-per-request resolved settings (Req 8.2), combined
                             // with the size threshold and built-in denylist (rules-win).
-                            let compression_enabled =
-                                range_handler.get_cache_manager().effective_compression(
-                                    resolved,
-                                    &cache_key,
-                                    fetched_spec.end - fetched_spec.start + 1,
-                                );
-                            (
-                                fetched_spec.start,
-                                fetched_spec.end,
-                                fetched_data.clone(),
+                            let compression_enabled = range_handler
+                                .get_cache_manager()
+                                .effective_compression(resolved, &cache_key, end - start + 1);
+                            stores.push((
+                                start,
+                                end,
+                                fetched_data.slice(from..to),
                                 object_metadata,
                                 compression_enabled,
-                            )
-                        })
-                        .collect();
+                            ));
+                        }
+                    }
                     let range_handler_clone = range_handler.clone();
                     let cache_key_clone = cache_key.clone();
                     let ttl = resolved.get_ttl;
@@ -20106,6 +21422,7 @@ impl HttpProxy {
                                     return Ok(Self::forward_on_version_disagreement(
                                         method,
                                         &cache_key,
+                                        &cache_manager,
                                         &format!(
                                             "the metadata names {}",
                                             metadata.object_metadata.etag
@@ -20146,6 +21463,7 @@ impl HttpProxy {
                                         return Ok(Self::forward_on_version_disagreement(
                                             method,
                                             &cache_key,
+                                            &cache_manager,
                                             "no document or hole response states the object's length",
                                             &label,
                                             s3_client,
@@ -20254,7 +21572,7 @@ impl HttpProxy {
                         }
                         // Without the proxy's own `If-Match`, as at the pre-fetch bound
                         // arm above.
-                        Self::forward_get_head_to_s3_without_caching(
+                        Self::forward_uncached_acting_on_answer(
                             method,
                             uri,
                             host,
@@ -20264,6 +21582,8 @@ impl HttpProxy {
                                 &range_spec,
                             ),
                             s3_client,
+                            &cache_manager,
+                            &cache_key,
                             Some("buffered-bound"),
                             &None,
                             permit,
@@ -20488,6 +21808,24 @@ impl HttpProxy {
                     "Received S3 response for streaming: status={}",
                     s3_response.status
                 );
+                let (fill_witness, version_declined) = Self::act_on_origin_answer_at_headers(
+                    range_handler.get_cache_manager(),
+                    &cache_key,
+                    fill_witness,
+                    s3_response.status,
+                    &s3_response.headers,
+                    Some(range_spec.start),
+                    Self::request_if_match(&headers).as_deref(),
+                )
+                .await;
+                if version_declined && s3_response.status.is_success() {
+                    if let Some(guard) = coordination_guard {
+                        guard.complete_error(
+                            "S3 named another version than the cached one".to_string(),
+                        );
+                    }
+                    return Self::convert_s3_response_to_http(s3_response, permit);
+                }
 
                 if s3_response.status == StatusCode::PARTIAL_CONTENT {
                     let range_size = range_spec.end - range_spec.start + 1;
@@ -20674,6 +22012,19 @@ impl HttpProxy {
                     "Successfully received range response from S3: {}",
                     s3_response.status
                 );
+                let (fill_witness, version_declined) = Self::act_on_origin_answer_at_headers(
+                    range_handler.get_cache_manager(),
+                    &cache_key,
+                    fill_witness,
+                    s3_response.status,
+                    &s3_response.headers,
+                    Some(range_spec.start),
+                    Self::request_if_match(&headers).as_deref(),
+                )
+                .await;
+                if version_declined && s3_response.status.is_success() {
+                    return Self::convert_s3_response_to_http(s3_response, permit);
+                }
 
                 if s3_response.status == StatusCode::PARTIAL_CONTENT {
                     // Use the new streaming with caching function
@@ -20996,7 +22347,7 @@ impl HttpProxy {
         cache_manager: &Arc<CacheManager>,
         cache_key: Option<&str>,
         operation: &'static str,
-        spelling: Option<(String, &'static str)>,
+        spelling: Option<(Vec<String>, &'static str)>,
         budget: &crate::cache::CacheDelayBudget,
         what: &'static str,
     ) {
@@ -21083,9 +22434,13 @@ impl HttpProxy {
         // here is in one bucket. Capped at `PUT_ROUTER_READ_BOUND` within the budget; an
         // `Unresolved` verdict invalidates, as the PUT router's does.
         let origin = cache_manager
-            .origin_verdict_budgeted(first, host, budget)
+            .origin_verdict_budgeted(
+                first,
+                &crate::origin_identity::write_invalidation_host(host),
+                budget,
+            )
             .await;
-        if !origin.permits_cache() && origin != crate::origin_identity::OriginVerdict::Unresolved {
+        if !origin.invalidates_writes() {
             origin.record_bypass();
             debug!(
                 "{} ({}): not invalidating {} keys — this bucket's cache belongs to a \
@@ -21168,16 +22523,19 @@ impl HttpProxy {
         );
     }
 
-    /// The cache key a proxy on an earlier version uses for this request (the path as the
-    /// client spelled it), when it differs from the canonical `cache_key` and `method`
-    /// with `uri`'s query writes the object (a PUT that is not an UploadPart, a
-    /// CompleteMultipartUpload, or a DELETE).
+    /// The cache keys a write through `uri` settles besides the canonical `cache_key`, when
+    /// `method` with `uri`'s query writes the object (a PUT that is not an UploadPart, a
+    /// CompleteMultipartUpload, or a DELETE): the key a proxy on an earlier version uses for
+    /// this request (the path as the client spelled it), and, for a spelling the proxy sends
+    /// uncached, every key a store's reading of it gives
+    /// ([`CacheManager::uncacheable_spelling_write_keys`]). Only keys that differ from
+    /// `cache_key` and can be sharded are returned.
     fn request_spelling_write_key(
         method: &Method,
         uri: &Uri,
         host: &str,
         cache_key: &str,
-    ) -> Option<(String, &'static str)> {
+    ) -> Option<(Vec<String>, &'static str)> {
         let has = |name: &str| {
             uri.query().is_some_and(|q| {
                 q.split('&')
@@ -21190,9 +22548,20 @@ impl HttpProxy {
             Method::DELETE if !has("uploadId") => "DELETE",
             _ => return None,
         };
-        let literal = CacheManager::generate_request_spelling_cache_key(uri.path(), Some(host));
-        (literal != cache_key && CacheManager::is_shardable_cache_key(&literal))
-            .then_some((literal, operation))
+        let host = crate::origin_identity::write_invalidation_host(host);
+        let mut keys = vec![CacheManager::generate_request_spelling_cache_key(
+            uri.path(),
+            Some(&host),
+        )];
+        keys.extend(CacheManager::uncacheable_spelling_write_keys(
+            uri.path(),
+            Some(&host),
+        ));
+        let mut seen = HashSet::new();
+        keys.retain(|k| {
+            k != cache_key && CacheManager::is_shardable_cache_key(k) && seen.insert(k.clone())
+        });
+        (!keys.is_empty()).then_some((keys, operation))
     }
 
     /// Invalidate and stamp the request-spelling key from
@@ -21203,7 +22572,7 @@ impl HttpProxy {
     /// Draws on `budget`.
     async fn invalidate_request_spelling(
         cache_manager: &Arc<CacheManager>,
-        spelling: Option<(String, &'static str)>,
+        spelling: Option<(Vec<String>, &'static str)>,
         budget: &crate::cache::CacheDelayBudget,
     ) {
         Self::settle_request_spelling(
@@ -21219,22 +22588,24 @@ impl HttpProxy {
     /// is invalidated when S3 applied the write, expired when it may have, and left otherwise.
     async fn settle_request_spelling(
         cache_manager: &Arc<CacheManager>,
-        spelling: Option<(String, &'static str)>,
+        spelling: Option<(Vec<String>, &'static str)>,
         effect: crate::signed_request_proxy::WriteEffect,
         budget: &crate::cache::CacheDelayBudget,
     ) {
-        let Some((literal, operation)) = spelling else {
+        let Some((keys, operation)) = spelling else {
             return;
         };
-        Self::settle_write(
-            cache_manager,
-            &literal,
-            operation,
-            effect,
-            budget,
-            &format!("{} (the request-spelling cache key)", operation),
-        )
-        .await;
+        for key in &keys {
+            Self::settle_write(
+                cache_manager,
+                key,
+                operation,
+                effect,
+                budget,
+                &format!("{} (a request-spelling cache key)", operation),
+            )
+            .await;
+        }
     }
 
     /// Invalidate the object a CompleteMultipartUpload has published, for a completion the
@@ -21257,11 +22628,12 @@ impl HttpProxy {
         if effect == crate::signed_request_proxy::WriteEffect::NotApplied {
             return;
         }
+        let host = &crate::origin_identity::write_invalidation_host(host);
         let cache_key = CacheManager::generate_cache_key(uri.path(), Some(host));
         let origin = cache_manager
             .origin_verdict_budgeted(&cache_key, host, budget)
             .await;
-        if !origin.permits_cache() && origin != crate::origin_identity::OriginVerdict::Unresolved {
+        if !origin.invalidates_writes() {
             origin.record_bypass();
             debug!(
                 "CompleteMultipartUpload ({}): not invalidating — the cached entry for this \
@@ -21370,7 +22742,9 @@ impl HttpProxy {
         // From the forward on, the work runs in its own task: a client that disconnects
         // while S3 deletes, or while the keys are invalidated, drops only this await.
         let referer = proxy_referer.clone();
+        let cache_work = crate::shutdown::CacheWorkGuard::begin();
         let task = tokio::spawn(async move {
+            let _cache_work = cache_work;
             let forwarded = crate::signed_request_proxy::forward_signed_request_with_body(
                 method.clone(),
                 uri.clone(),
@@ -21640,7 +23014,9 @@ impl HttpProxy {
         let referer = proxy_referer.clone();
         let method = parts.method.clone();
         let uri = parts.uri.clone();
+        let cache_work = crate::shutdown::CacheWorkGuard::begin();
         let task = tokio::spawn(async move {
+            let _cache_work = cache_work;
             let forwarded = crate::signed_request_proxy::forward_signed_request_streaming(
                 &parts.method,
                 &parts.uri,
@@ -22809,7 +24185,7 @@ mod tests {
         // Test list-type parameter (ListObjects)
         query_params.insert("list-type".to_string(), "2".to_string());
         let (should_bypass, op_type, reason) =
-            HttpProxy::should_bypass_cache("/bucket/", &query_params);
+            HttpProxy::should_bypass_cache("/bucket/", &query_params, AWS_TEST_HOST);
         assert!(should_bypass);
         assert_eq!(op_type, Some("ListObjects".to_string()));
         assert_eq!(
@@ -22821,7 +24197,7 @@ mod tests {
         query_params.clear();
         query_params.insert("delimiter".to_string(), "/".to_string());
         let (should_bypass, op_type, _reason) =
-            HttpProxy::should_bypass_cache("/bucket/", &query_params);
+            HttpProxy::should_bypass_cache("/bucket/", &query_params, AWS_TEST_HOST);
         assert!(should_bypass);
         assert_eq!(op_type, Some("ListObjects".to_string()));
 
@@ -22829,7 +24205,7 @@ mod tests {
         query_params.clear();
         query_params.insert("versions".to_string(), "".to_string());
         let (should_bypass, op_type, _reason) =
-            HttpProxy::should_bypass_cache("/bucket/", &query_params);
+            HttpProxy::should_bypass_cache("/bucket/", &query_params, AWS_TEST_HOST);
         assert!(should_bypass);
         assert_eq!(op_type, Some("ListObjectVersions".to_string()));
 
@@ -22837,7 +24213,7 @@ mod tests {
         query_params.clear();
         query_params.insert("uploads".to_string(), "".to_string());
         let (should_bypass, op_type, _reason) =
-            HttpProxy::should_bypass_cache("/bucket/", &query_params);
+            HttpProxy::should_bypass_cache("/bucket/", &query_params, AWS_TEST_HOST);
         assert!(should_bypass);
         assert_eq!(op_type, Some("ListMultipartUploads".to_string()));
     }
@@ -22847,7 +24223,8 @@ mod tests {
         let query_params = HashMap::new();
 
         // Test root path (ListBuckets)
-        let (should_bypass, op_type, reason) = HttpProxy::should_bypass_cache("/", &query_params);
+        let (should_bypass, op_type, reason) =
+            HttpProxy::should_bypass_cache("/", &query_params, AWS_TEST_HOST);
         assert!(should_bypass);
         assert_eq!(op_type, Some("ListBuckets".to_string()));
         assert_eq!(
@@ -22863,7 +24240,7 @@ mod tests {
         // Test acl parameter
         query_params.insert("acl".to_string(), "".to_string());
         let (should_bypass, op_type, _) =
-            HttpProxy::should_bypass_cache("/bucket/object", &query_params);
+            HttpProxy::should_bypass_cache("/bucket/object", &query_params, AWS_TEST_HOST);
         assert!(should_bypass);
         assert_eq!(op_type, Some("GetObjectAcl".to_string()));
 
@@ -22871,7 +24248,7 @@ mod tests {
         query_params.clear();
         query_params.insert("tagging".to_string(), "".to_string());
         let (should_bypass, op_type, _) =
-            HttpProxy::should_bypass_cache("/bucket/object", &query_params);
+            HttpProxy::should_bypass_cache("/bucket/object", &query_params, AWS_TEST_HOST);
         assert!(should_bypass);
         assert_eq!(op_type, Some("GetObjectTagging".to_string()));
 
@@ -22879,11 +24256,41 @@ mod tests {
         query_params.clear();
         query_params.insert("attributes".to_string(), "".to_string());
         let (should_bypass, op_type, _) =
-            HttpProxy::should_bypass_cache("/bucket/object", &query_params);
+            HttpProxy::should_bypass_cache("/bucket/object", &query_params, AWS_TEST_HOST);
         assert!(should_bypass);
         assert_eq!(op_type, Some("GetObjectAttributes".to_string()));
     }
 
+    /// Every spelling S3 could read as `versionId` names a version.
+    #[test]
+    fn names_a_version_reads_every_spelling_of_version_id() {
+        let q = |s: &str| -> HashMap<String, String> {
+            s.split('&')
+                .map(|p| {
+                    let (k, v) = p.split_once('=').unwrap_or((p, ""));
+                    (k.to_string(), v.to_string())
+                })
+                .collect()
+        };
+        let got: Vec<bool> = [
+            "versionId=a",
+            "versionId=",
+            "version%49d=a",
+            "%76ersionId=a",
+            "VERSIONID=a",
+            "partNumber=1&versionId=a",
+            "version=a",
+            "versionIds=a",
+            "partNumber=1",
+        ]
+        .iter()
+        .map(|s| HttpProxy::names_a_version(&q(s)))
+        .collect();
+        assert_eq!(
+            got,
+            vec![true, true, true, true, true, true, false, false, false]
+        );
+    }
     #[test]
     fn test_should_not_bypass_cache_part_number() {
         let mut query_params = HashMap::new();
@@ -22891,7 +24298,7 @@ mod tests {
         // Test partNumber parameter - should NOT bypass cache anymore
         query_params.insert("partNumber".to_string(), "1".to_string());
         let (should_bypass, op_type, reason) =
-            HttpProxy::should_bypass_cache("/bucket/object", &query_params);
+            HttpProxy::should_bypass_cache("/bucket/object", &query_params, AWS_TEST_HOST);
         assert!(!should_bypass);
         assert_eq!(op_type, None);
         assert_eq!(reason, None);
@@ -22903,7 +24310,7 @@ mod tests {
 
         // Test regular GetObject (no query parameters)
         let (should_bypass, op_type, reason) =
-            HttpProxy::should_bypass_cache("/bucket/object", &query_params);
+            HttpProxy::should_bypass_cache("/bucket/object", &query_params, AWS_TEST_HOST);
         assert!(!should_bypass);
         assert_eq!(op_type, None);
         assert_eq!(reason, None);
@@ -22917,12 +24324,532 @@ mod tests {
         // versionId bypass is handled earlier in handle_get_head_request()
         query_params.insert("versionId".to_string(), "abc123".to_string());
         let (should_bypass, op_type, reason) =
-            HttpProxy::should_bypass_cache("/bucket/object", &query_params);
+            HttpProxy::should_bypass_cache("/bucket/object", &query_params, AWS_TEST_HOST);
         assert!(!should_bypass);
         assert_eq!(op_type, None);
         assert_eq!(reason, None);
     }
 
+    /// A custom access log parameter (S3 ignores an `x-` name and records it in its server
+    /// access log) alone does not bypass: the request is decided as it is without the name.
+    #[test]
+    fn test_should_not_bypass_cache_custom_log_params() {
+        for name in ["x-corr", "x-id", "x-Corr", "x-a.b_c~d-e", "x-am", "x-a"] {
+            let mut query_params = HashMap::new();
+            query_params.insert(name.to_string(), "1".to_string());
+            let decided =
+                HttpProxy::should_bypass_cache("/bucket/object", &query_params, AWS_TEST_HOST);
+            assert_eq!(decided, (false, None, None), "?{}=1 must not bypass", name);
+        }
+    }
+    /// A name that is not a custom access log parameter still fails closed: uppercase `X-`,
+    /// an `amz` remainder in any case (S3 acts on those), an empty remainder, and any name
+    /// whose remainder is not made of letters, digits, `-`, `.`, `_` and `~`.
+    #[test]
+    fn test_should_bypass_cache_refuses_names_that_are_not_custom_log_params() {
+        for name in [
+            "x-",
+            "X-corr",
+            "x-amz-corr",
+            "x-Amz-corr",
+            "x-AMZN-trace-id",
+            "x-amz",
+            "x-corr%41",
+            "x-a+b",
+            "x-a b",
+            "x-\u{e9}",
+            "y-corr",
+            "xcorr",
+        ] {
+            let mut query_params = HashMap::new();
+            query_params.insert(name.to_string(), "1".to_string());
+            let (should_bypass, op_type, _) =
+                HttpProxy::should_bypass_cache("/bucket/object", &query_params, AWS_TEST_HOST);
+            assert!(should_bypass, "?{}=1 must bypass", name);
+            assert_eq!(op_type, Some("UnrecognisedQuery".to_string()), "{}", name);
+        }
+    }
+    /// A custom access log parameter beside a parameter that bypasses leaves that decision
+    /// as it is without the name.
+    #[test]
+    fn test_custom_log_param_beside_a_bypassing_param_keeps_its_operation_type() {
+        for (other, expected) in [
+            ("tagging", "GetObjectTagging"),
+            ("uploadId", "ListParts"),
+            ("list-type", "ListObjects"),
+            ("foo", "UnrecognisedQuery"),
+        ] {
+            let mut alone = HashMap::new();
+            alone.insert(other.to_string(), "1".to_string());
+            let mut beside = alone.clone();
+            beside.insert("x-corr".to_string(), "1".to_string());
+            let without = HttpProxy::should_bypass_cache("/bucket/object", &alone, AWS_TEST_HOST);
+            let with = HttpProxy::should_bypass_cache("/bucket/object", &beside, AWS_TEST_HOST);
+            assert!(with.0, "?{}&x-corr must bypass", other);
+            assert_eq!(with.1, Some(expected.to_string()), "{}", other);
+            assert_eq!(with, without, "{}: the x- name changed the decision", other);
+        }
+    }
+    /// An Amazon S3 host, path style, for the query-rule rows.
+    const AWS_TEST_HOST: Option<&str> = Some("s3.us-east-1.amazonaws.com");
+    /// To a host that is not Amazon S3, a custom access log parameter other than `x-id`
+    /// bypasses under `UnrecognisedQuery`, and `x-id` alone does not bypass.
+    #[test]
+    fn test_custom_log_params_other_than_x_id_bypass_off_amazon_s3() {
+        for host in [
+            Some("127.0.0.1:9000"),
+            Some("minio.example.com"),
+            Some("bucket.oss-cn-hangzhou.aliyuncs.com"),
+            None,
+        ] {
+            for name in [
+                "x-corr",
+                "x-Corr",
+                "x-oss-process",
+                "x-image-process",
+                "x-minio-extract",
+                "x-obs-server-side-encryption-customer-key",
+            ] {
+                let mut query_params = HashMap::new();
+                query_params.insert(name.to_string(), "1".to_string());
+                let (should_bypass, op_type, _) =
+                    HttpProxy::should_bypass_cache("/bucket/object", &query_params, host);
+                assert!(should_bypass, "?{}=1 to {:?} must bypass", name, host);
+                assert_eq!(op_type.as_deref(), Some("UnrecognisedQuery"), "{}", name);
+            }
+            let mut query_params = HashMap::new();
+            query_params.insert("x-id".to_string(), "GetObject".to_string());
+            assert_eq!(
+                HttpProxy::should_bypass_cache("/bucket/object", &query_params, host),
+                (false, None, None),
+                "?x-id=GetObject to {:?} must not bypass",
+                host
+            );
+        }
+    }
+    /// The Amazon S3 hosts the proxy caches take the custom-log rule, whatever their shape.
+    #[test]
+    fn test_custom_log_params_do_not_bypass_on_any_amazon_s3_host_shape() {
+        for host in [
+            "s3.amazonaws.com",
+            "bucket.s3.us-west-2.amazonaws.com",
+            "s3.dualstack.eu-west-1.amazonaws.com",
+            "s3.cn-north-1.amazonaws.com.cn",
+        ] {
+            assert!(
+                crate::origin_identity::is_aws_s3_endpoint(host),
+                "fixture: {}",
+                host
+            );
+            let mut query_params = HashMap::new();
+            query_params.insert("x-corr".to_string(), "1".to_string());
+            assert_eq!(
+                HttpProxy::should_bypass_cache("/bucket/object", &query_params, Some(host)),
+                (false, None, None),
+                "?x-corr=1 to {} must not bypass",
+                host
+            );
+        }
+    }
+    /// The `Accept-Encoding` values admitted, and those that bypass.
+    #[test]
+    fn test_accept_encoding_admits_only_identity_rows() {
+        for value in [
+            "",
+            "identity",
+            "IDENTITY",
+            "Identity",
+            "identity;q=1",
+            "identity; q=1.000",
+            "gzip;q=0, identity",
+            "*;q=0",
+            "gzip;q=0.000, *;Q=0",
+            " , identity ,",
+            "identity;q=0",
+        ] {
+            assert!(
+                accept_encoding_admits_only_identity(value),
+                "{:?} must be admitted",
+                value
+            );
+        }
+        for value in [
+            "gzip",
+            "deflate, gzip",
+            "gzip, deflate",
+            "gzip, deflate, br, zstd",
+            "*",
+            "x-gzip;q=0.5",
+            "identity, gzip",
+            "gzip;q=0.001",
+            "gzip;q=0, gzip",
+            "gzip;q",
+            "gzip;q=",
+            "gzip;q=2",
+            "gzip;q=0.0000",
+            "gzip;q=0;q=0",
+            "gzip;level=1;q=0",
+            "gzip q=0",
+            ";q=0",
+            "identity;q=1.5",
+            "gz\u{e9}p;q=0",
+        ] {
+            assert!(
+                !accept_encoding_admits_only_identity(value),
+                "{:?} must bypass",
+                value
+            );
+        }
+    }
+    fn header_map_of(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.append(
+                HeaderName::from_bytes(name.as_bytes()).expect("header name"),
+                HeaderValue::from_str(value).expect("header value"),
+            );
+        }
+        headers
+    }
+    /// The headers each client sends on GetObject and HeadObject, with the
+    /// authentication and transport headers every SDK request carries. None bypasses to a host
+    /// that is not Amazon S3.
+    const CLIENT_HEADER_SETS: &[(&str, &[(&str, &str)])] = &[
+        (
+            "aws cli s3api get-object",
+            &[
+                ("accept-encoding", "identity"),
+                ("x-amz-checksum-mode", "ENABLED"),
+                (
+                    "user-agent",
+                    "aws-cli/2.37.5 md/awscrt#0.27.6 ua/2.1 os/linux",
+                ),
+                (
+                    "amz-sdk-invocation-id",
+                    "6f0c6ba4-7e5c-4a48-9d55-2a2d21a5b0d1",
+                ),
+                ("amz-sdk-request", "attempt=1"),
+                ("x-amz-date", "20261218T190100Z"),
+                (
+                    "x-amz-content-sha256",
+                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                ),
+            ],
+        ),
+        (
+            "aws cli s3 cp (CRT) get",
+            &[
+                ("content-length", "0"),
+                ("x-amz-checksum-mode", "enabled"),
+                (
+                    "amz-sdk-invocation-id",
+                    "a1d5e8f2-2f1b-4c9a-8f0e-7b1c2d3e4f50",
+                ),
+                ("amz-sdk-request", "attempt=1; max=3"),
+                (
+                    "user-agent",
+                    "aws-cli/2.37.5 md/awscrt#0.27.6 ft/s3-transfer",
+                ),
+                ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
+                ("x-amz-date", "20261218T190100Z"),
+                ("range", "bytes=0-8388607"),
+            ],
+        ),
+        (
+            "boto3 get_object",
+            &[
+                ("accept-encoding", "identity"),
+                ("x-amz-checksum-mode", "ENABLED"),
+                (
+                    "user-agent",
+                    "Boto3/1.43.3 md/Botocore#1.45.3 ua/2.1 os/linux",
+                ),
+                (
+                    "amz-sdk-invocation-id",
+                    "0b1f2e3d-4c5b-6a79-8897-a6b5c4d3e2f1",
+                ),
+                ("amz-sdk-request", "attempt=1; max=3"),
+                ("x-amz-date", "20261218T190100Z"),
+                ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
+                ("x-amz-security-token", "IQoJb3JpZ2luX2VjEXAMPLE"),
+            ],
+        ),
+        (
+            "aws sdk for rust get_object",
+            &[
+                ("user-agent", "aws-sdk-rust/1.3.0 os/linux lang/rust/1.98.0"),
+                ("x-amz-user-agent", "aws-sdk-rust/1.3.0 api/s3/1.100.0"),
+                (
+                    "amz-sdk-invocation-id",
+                    "3c2b1a09-8f7e-4d6c-b5a4-938271605f4e",
+                ),
+                ("amz-sdk-request", "attempt=1; max=3"),
+                ("x-amz-checksum-mode", "ENABLED"),
+                ("x-amz-date", "20261218T190100Z"),
+                (
+                    "x-amz-content-sha256",
+                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                ),
+            ],
+        ),
+        (
+            "aws sdk for java v2 getObject",
+            &[
+                (
+                    "user-agent",
+                    "aws-sdk-java/2.31.0 Linux/6.1 OpenJDK_64-Bit_Server_VM/21",
+                ),
+                (
+                    "amz-sdk-invocation-id",
+                    "7e6d5c4b-3a29-1807-f6e5-d4c3b2a19087",
+                ),
+                ("amz-sdk-request", "attempt=1; max=4"),
+                ("x-amz-checksum-mode", "ENABLED"),
+                ("x-amz-date", "20261218T190100Z"),
+                ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
+                ("connection", "Keep-Alive"),
+            ],
+        ),
+        (
+            "aws sdk for go v2 GetObject",
+            &[
+                ("accept-encoding", "identity"),
+                (
+                    "user-agent",
+                    "aws-sdk-go-v2/1.36.0 ua/2.1 os/linux lang/go#1.24",
+                ),
+                (
+                    "amz-sdk-invocation-id",
+                    "9a8b7c6d-5e4f-3a2b-1c0d-e9f8a7b6c5d4",
+                ),
+                ("amz-sdk-request", "attempt=1; max=3"),
+                ("x-amz-checksum-mode", "ENABLED"),
+                ("x-amz-date", "20261218T190100Z"),
+                (
+                    "x-amz-content-sha256",
+                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                ),
+            ],
+        ),
+        (
+            "aws sdk for javascript v3 on node GetObjectCommand",
+            &[
+                (
+                    "user-agent",
+                    "aws-sdk-js/3.800.0 ua/2.1 os/linux lang/js md/nodejs#24.22.1",
+                ),
+                ("x-amz-user-agent", "aws-sdk-js/3.800.0"),
+                (
+                    "amz-sdk-invocation-id",
+                    "1f2e3d4c-5b6a-7980-8a9b-0c1d2e3f4a5b",
+                ),
+                ("amz-sdk-request", "attempt=1; max=3"),
+                ("x-amz-checksum-mode", "ENABLED"),
+                ("x-amz-date", "20261218T190100Z"),
+                ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
+            ],
+        ),
+        (
+            "mountpoint for amazon s3 get",
+            &[
+                ("accept", "*/*"),
+                ("range", "bytes=0-1048575"),
+                ("if-match", "\"etag-v1\""),
+                ("x-amz-checksum-mode", "enabled"),
+                (
+                    "user-agent",
+                    "mountpoint-s3/1.19.0 mountpoint-s3-client/0.15.0",
+                ),
+                ("x-amz-request-payer", "requester"),
+                ("x-amz-expected-bucket-owner", "111122223333"),
+                (
+                    "amz-sdk-invocation-id",
+                    "5d4c3b2a-1908-f7e6-d5c4-b3a291807f6e",
+                ),
+                ("amz-sdk-request", "attempt=1; max=10"),
+                ("content-length", "0"),
+                ("x-amz-date", "20261218T190100Z"),
+                ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
+            ],
+        ),
+        (
+            "mountpoint for amazon s3 head",
+            &[
+                ("accept", "application/xml"),
+                ("x-amz-checksum-mode", "ENABLED"),
+                (
+                    "user-agent",
+                    "mountpoint-s3/1.19.0 mountpoint-s3-client/0.15.0",
+                ),
+                (
+                    "amz-sdk-invocation-id",
+                    "5d4c3b2a-1908-f7e6-d5c4-b3a291807f6f",
+                ),
+                ("amz-sdk-request", "attempt=1; max=10"),
+                ("x-amz-date", "20261218T190100Z"),
+                ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
+            ],
+        ),
+        (
+            "curl through HTTP_PROXY",
+            &[
+                ("user-agent", "curl/8.3.0"),
+                ("accept", "*/*"),
+                ("proxy-connection", "Keep-Alive"),
+            ],
+        ),
+    ];
+    #[test]
+    fn test_client_header_sets_do_not_bypass_off_amazon_s3() {
+        for (client, set) in CLIENT_HEADER_SETS {
+            let mut pairs = vec![
+                ("host", "127.0.0.1:9000"),
+                (
+                    "authorization",
+                    "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261218/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=0000", // gitleaks:allow
+                ),
+            ];
+            pairs.extend_from_slice(set);
+            assert!(
+                !HttpProxy::has_nonstandard_request_headers(&header_map_of(&pairs), "127.0.0.1"),
+                "{}: its headers must not bypass to a host that is not Amazon S3",
+                client
+            );
+        }
+    }
+    /// To a host that is not Amazon S3, a header outside the allowlist, an `Accept-Encoding`
+    /// admitting another coding, or one that is not text bypasses; allowlisted names and browser
+    /// fetch metadata do not. An `x-amz-` or `x-forwarded-` name that is not listed bypasses.
+    #[test]
+    fn test_has_nonstandard_request_headers_off_amazon_s3() {
+        for host in [
+            "127.0.0.1",
+            "minio.example.com:9000",
+            "storage.googleapis.com",
+        ] {
+            for name in [
+                "x-minio-extract",
+                "x-obs-server-side-encryption-customer-key",
+                "x-cos-server-side-encryption-customer-key",
+                "x-tos-server-side-encryption-customer-key",
+                "x-goog-encryption-key",
+                "x-oss-multi-range-behavior",
+                "origin",
+                "x-custom",
+                "x-amzn-other",
+                "proxy-authorization",
+                "forwarded",
+                "x-forwarded-host",
+                "x-forwarded-server",
+                "x-amz-anything",
+                "x-amz-meta-bucket",
+            ] {
+                assert!(
+                    HttpProxy::has_nonstandard_request_headers(
+                        &header_map_of(&[(name, "true")]),
+                        host
+                    ),
+                    "{} to {} must bypass",
+                    name,
+                    host
+                );
+            }
+            for value in ["gzip", "gzip, deflate, br, zstd", "*", "gzip;q"] {
+                assert!(
+                    HttpProxy::has_nonstandard_request_headers(
+                        &header_map_of(&[("accept-encoding", value)]),
+                        host
+                    ),
+                    "Accept-Encoding: {} to {} must bypass",
+                    value,
+                    host
+                );
+            }
+            // A second line admitting gzip bypasses although the first admits only identity.
+            assert!(HttpProxy::has_nonstandard_request_headers(
+                &header_map_of(&[("accept-encoding", "identity"), ("accept-encoding", "gzip")]),
+                host
+            ));
+            // A value that is not text cannot be judged, so it bypasses.
+            let mut opaque = HeaderMap::new();
+            opaque.insert(
+                "accept-encoding",
+                HeaderValue::from_bytes(b"identity\xff").expect("opaque value"),
+            );
+            assert!(HttpProxy::has_nonstandard_request_headers(&opaque, host));
+            let mut opaque_extract = HeaderMap::new();
+            opaque_extract.insert(
+                "x-minio-extract",
+                HeaderValue::from_bytes(b"\xff").expect("opaque value"),
+            );
+            assert!(HttpProxy::has_nonstandard_request_headers(
+                &opaque_extract,
+                host
+            ));
+            for name in NON_AWS_CACHEABLE_REQUEST_HEADERS {
+                assert!(
+                    !HttpProxy::has_nonstandard_request_headers(
+                        &header_map_of(&[(name, "1")]),
+                        host
+                    ),
+                    "{} to {} must not bypass",
+                    name,
+                    host
+                );
+            }
+            for name in [
+                "x-amz-date",
+                "x-amz-te",
+                "x-forwarded-for",
+                "x-forwarded-proto",
+                "User-Agent",
+                "Amz-Sdk-Invocation-Id",
+                "X-Amz-Checksum-Mode",
+                "Sec-Fetch-Mode",
+                "Proxy-Connection",
+            ] {
+                assert!(
+                    !HttpProxy::has_nonstandard_request_headers(
+                        &header_map_of(&[(name, "1")]),
+                        host
+                    ),
+                    "{} to {} must not bypass",
+                    name,
+                    host
+                );
+            }
+            assert!(!HttpProxy::has_nonstandard_request_headers(
+                &HeaderMap::new(),
+                host
+            ));
+        }
+    }
+    /// To an Amazon S3 host nothing is judged.
+    #[test]
+    fn test_has_nonstandard_request_headers_on_amazon_s3() {
+        for host in [
+            "s3.us-east-1.amazonaws.com",
+            "bucket.s3.us-west-2.amazonaws.com",
+            "s3.amazonaws.com",
+        ] {
+            assert!(
+                crate::origin_identity::is_aws_s3_endpoint(host),
+                "fixture: {}",
+                host
+            );
+            let headers = header_map_of(&[
+                ("x-minio-extract", "true"),
+                ("accept-encoding", "gzip, deflate, br"),
+                ("origin", "https://example.com"),
+                ("x-obs-server-side-encryption-customer-key", "a2V5"),
+            ]);
+            assert!(
+                !HttpProxy::has_nonstandard_request_headers(&headers, host),
+                "nothing bypasses to {}",
+                host
+            );
+        }
+    }
     #[test]
     fn test_head_takes_the_get_bypass_rule() {
         let mut query_params = HashMap::new();
@@ -22931,12 +24858,13 @@ mod tests {
         // parameter that bypasses a GET bypasses a HEAD of the same key.
         query_params.insert("list-type".to_string(), "2".to_string());
         let (should_bypass, _, _) =
-            HttpProxy::should_bypass_cache("/bucket/object.txt", &query_params);
+            HttpProxy::should_bypass_cache("/bucket/object.txt", &query_params, AWS_TEST_HOST);
         assert!(should_bypass);
 
         // Test that root path detection works
         query_params.clear();
-        let (should_bypass, op_type, _) = HttpProxy::should_bypass_cache("/", &query_params);
+        let (should_bypass, op_type, _) =
+            HttpProxy::should_bypass_cache("/", &query_params, AWS_TEST_HOST);
         assert!(should_bypass);
         assert_eq!(op_type, Some("ListBuckets".to_string()));
     }
@@ -24981,6 +26909,211 @@ mod head_listing_one_read_tests {
     #[tokio::test]
     async fn chained_stream_takes_no_pending_add_of_another_version() {
         d(Arm::Chained, "test-bucket/case31/d-chained.bin").await;
+    }
+
+    /// What a fold planted inside an extent's resolution saw: whether the `.meta` listed the
+    /// extent and how many journal `Add`s held it, before and after its cycle.
+    type FoldSeen = Option<(bool, usize, bool, bool, usize)>;
+
+    /// v1's `.meta` lists `[0, LEN)`, and this proxy's own fill of v1's `[LEN, 2 LEN)` is
+    /// journal-pending. A consolidation cycle is armed at `fold_straddle_seam`'s
+    /// `PendingJournalRange` site, so it lands after the caller read a document that does not
+    /// list the extent and before the journal read: the fold lists the extent in the `.meta` and
+    /// the clean-up removes its journal line.
+    async fn fold_straddle_fixture(
+        key: &str,
+    ) -> (
+        TempDir,
+        Arc<CacheManager>,
+        Arc<RangeHandler>,
+        Arc<std::sync::Mutex<FoldSeen>>,
+    ) {
+        use crate::fill_visibility_tracker::fold_straddle_seam::{self, Site};
+        let local = TempDir::new().unwrap();
+        let (manager, rh) = setup(local.path());
+        fill(&manager, key, 0, V1, ETAG_V1).await;
+        consolidate(&manager, key).await;
+        fill(&manager, key, LEN, V1, ETAG_V1).await;
+        let meta_path = manager.get_new_metadata_file_path(key);
+        let lists = move |p: &Path| read_meta(p).ranges.iter().any(|r| r.start == LEN);
+        assert!(
+            !lists(&meta_path),
+            "fixture: the .meta does not list the extent"
+        );
+        let consolidator = manager
+            .get_journal_consolidator()
+            .await
+            .expect("journal consolidator");
+        let dcm = Arc::new(manager.create_configured_disk_cache_manager());
+        let pending = |dcm: &Arc<crate::disk_cache::DiskCacheManager>, key: String| {
+            let dcm = Arc::clone(dcm);
+            async move {
+                dcm.find_pending_journal_ranges(&key, LEN, 2 * LEN - 1)
+                    .await
+                    .map_or(usize::MAX, |r| r.len())
+            }
+        };
+        assert_eq!(
+            pending(&dcm, key.to_string()).await,
+            1,
+            "fixture: the extent is journal-pending"
+        );
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let (record, owned_key) = (Arc::clone(&seen), key.to_string());
+        fold_straddle_seam::arm(
+            Site::PendingJournalRange,
+            key,
+            Box::new(move || {
+                Box::pin(async move {
+                    let before = (lists(&meta_path), pending(&dcm, owned_key.clone()).await);
+                    let cycle = tokio::time::timeout(
+                        Duration::from_secs(30),
+                        consolidator.run_consolidation_cycle(),
+                    )
+                    .await;
+                    *record.lock().unwrap() = Some((
+                        before.0,
+                        before.1,
+                        matches!(cycle, Ok(Ok(_))),
+                        lists(&meta_path),
+                        pending(&dcm, owned_key).await,
+                    ));
+                })
+            }),
+        );
+        (local, manager, rh, seen)
+    }
+
+    fn assert_fold_landed(what: &str, seen: &Arc<std::sync::Mutex<FoldSeen>>) {
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some((false, 1, true, true, 0)),
+            "fixture ({}): the fold must land inside the extent's resolution (listed before, \
+             pending before, cycle ok, listed after, pending after)",
+            what
+        );
+    }
+
+    /// A streaming arm whose fold lands between its document read and its journal read still
+    /// serves the extent from the cache, under v1's head. S3 is unreachable (`NoS3`), so a
+    /// refetch shows as a failed serve.
+    async fn across_fold(arm: Arm, key: &str) {
+        let (_local, manager, rh, seen) = fold_straddle_fixture(key).await;
+        let served = serve(arm, key, &manager, &rh, LEN, ETAG_V1).await;
+        assert_fold_landed(&format!("{:?}", arm), &seen);
+        assert_head_names_the_bytes(&format!("across the fold {:?}", arm), &served);
+        assert!(
+            served.status.is_success(),
+            "{:?}: an extent folded during its resolution must be served from the cache, not \
+             refetched from S3 (status {})",
+            arm,
+            served.status
+        );
+        assert_eq!(version_of_etag(&served.etag), Some(V1), "{:?}: head", arm);
+        assert_eq!(
+            version_at(&served.body, served.offset),
+            Some(V1),
+            "{:?}: {} bytes",
+            arm,
+            served.body.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_match_stream_serves_an_extent_folded_during_its_resolution() {
+        across_fold(Arm::Exact, "test-bucket/case31/fold-exact.bin").await;
+    }
+
+    #[tokio::test]
+    async fn slice_stream_serves_an_extent_folded_during_its_resolution() {
+        across_fold(Arm::Slice, "test-bucket/case31/fold-slice.bin").await;
+    }
+
+    #[tokio::test]
+    async fn chained_stream_serves_an_extent_folded_during_its_resolution() {
+        across_fold(Arm::Chained, "test-bucket/case31/fold-chained.bin").await;
+    }
+
+    /// A part lookup (`CacheManager::lookup_part`) takes no journal-pending extent: v1's `.meta`
+    /// records parts 1 and 2 and lists only part 1's extent, and this proxy's fill of part 2's
+    /// extent is journal-pending. `lookup_part_inner` resolves coverage through a disk manager
+    /// with no journal access, so part 2 is a miss, and part 1, listed, is served (the control
+    /// that the fixture reaches the lookup's serve).
+    #[tokio::test]
+    async fn a_part_lookup_takes_no_journal_pending_extent() {
+        let key = "test-bucket/case31/part-journal.bin";
+        let local = TempDir::new().unwrap();
+        let (manager, _rh) = setup(local.path());
+        fill(&manager, key, 0, V1, ETAG_V1).await;
+        consolidate(&manager, key).await;
+        fill(&manager, key, LEN, V1, ETAG_V1).await;
+        let meta_path = manager.get_new_metadata_file_path(key);
+        let mut meta = read_meta(&meta_path);
+        assert!(
+            meta.ranges.iter().all(|r| r.start != LEN),
+            "fixture: the .meta does not list part 2's extent"
+        );
+        let om = &mut meta.object_metadata;
+        om.parts_count = Some(2);
+        om.part_ranges.insert(1, (0, LEN - 1));
+        om.part_ranges.insert(2, (LEN, 2 * LEN - 1));
+        om.part_layout_marked.insert(1);
+        om.part_layout_marked.insert(2);
+        om.part_layout_verified = true;
+        std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).expect("fixture: .meta");
+        manager.invalidate_metadata_cache(key).await;
+        let pending = manager
+            .create_configured_disk_cache_manager()
+            .find_pending_journal_ranges(key, LEN, 2 * LEN - 1)
+            .await
+            .expect("pending lookup");
+        assert_eq!(
+            pending.len(),
+            1,
+            "fixture: part 2's extent is journal-pending"
+        );
+        let origin = crate::origin_identity::OriginVerdict::Matches;
+        let part1 = manager
+            .lookup_part(key, 1, origin)
+            .await
+            .expect("part 1 lookup");
+        assert!(
+            part1.is_some(),
+            "control: part 1, listed in the .meta, is served from the cache"
+        );
+        let part2 = manager
+            .lookup_part(key, 2, origin)
+            .await
+            .expect("part 2 lookup");
+        assert!(
+            part2.is_none(),
+            "a part lookup took a journal-pending extent no .meta lists"
+        );
+    }
+
+    /// The range loader (`RangeHandler::load_range_data_from_new_storage`, through
+    /// `resolve_extent_spec_for_read`), which the buffered serves read every extent through:
+    /// a fold inside the extent's resolution still loads v1's bytes, not the missing-file error
+    /// that sends the caller to its S3 refetch.
+    #[tokio::test]
+    async fn range_loader_loads_an_extent_folded_during_its_resolution() {
+        let key = "test-bucket/case31/fold-loader.bin";
+        let (_local, _manager, rh, seen) = fold_straddle_fixture(key).await;
+        let range = overlap_of(LEN, 2 * LEN - 1, ETAG_V1)
+            .cached_ranges
+            .remove(0);
+        let loaded = rh.load_range_data_from_new_storage(key, &range).await;
+        assert_fold_landed("loader", &seen);
+        let bytes = loaded.expect(
+            "an extent folded during its resolution must load from the cache, not fail to the \
+             S3 refetch",
+        );
+        assert_eq!(
+            version_at(&bytes, 0),
+            Some(V1),
+            "loader: {} bytes",
+            bytes.len()
+        );
     }
 
     /// Remove `file_identity` from every range in every journal line under `dir`, as a 2.x
@@ -27973,6 +30106,104 @@ mod buffer_bounded_response_tests {
             ledger.reserved_bytes(),
             0,
             "and be released when the replay body is dropped"
+        );
+    }
+}
+
+#[cfg(test)]
+mod bucket_traffic_target_tests {
+    use super::bucket_traffic_target;
+    fn target(host: &str, path: &str) -> Option<(String, String)> {
+        bucket_traffic_target(path, host)
+    }
+    /// A virtual-hosted request is counted under the `Host`'s bucket, a root-level key
+    /// included, and `//bkt/k` to an Amazon S3 path-style host under `bkt`, as the cache
+    /// key files them.
+    ///
+    /// Red side (lever: the path split of 3.1.0 in `bucket_traffic_target`): the
+    /// virtual-hosted `/k.bin` is counted under no bucket and `/dir/k.bin` under `dir`.
+    #[test]
+    fn a_get_is_counted_under_the_bucket_its_cache_key_names() {
+        let want = |bucket: &str, key: &str| Some((bucket.to_string(), key.to_string()));
+        assert_eq!(
+            target("bkt.s3.us-east-1.amazonaws.com", "/k.bin"),
+            want("bkt", "k.bin")
+        );
+        assert_eq!(
+            target("bkt.s3.us-east-1.amazonaws.com", "/dir/k.bin"),
+            want("bkt", "dir/k.bin")
+        );
+        assert_eq!(
+            target("s3.us-east-1.amazonaws.com", "//bkt/k.bin"),
+            want("bkt", "k.bin")
+        );
+        assert_eq!(
+            target("s3.us-east-1.amazonaws.com", "/bkt%2Fk.bin"),
+            want("bkt", "k.bin")
+        );
+        assert_eq!(
+            target("s3.us-east-1.amazonaws.com", "/bkt/k.bin"),
+            want("bkt", "k.bin")
+        );
+        assert_eq!(target("10.0.0.5", "/b/dir/k.bin"), want("b", "dir/k.bin"));
+    }
+    /// A request with no object is counted under no bucket.
+    #[test]
+    fn a_bucket_level_get_is_not_counted() {
+        assert_eq!(target("s3.us-east-1.amazonaws.com", "/bkt"), None);
+        assert_eq!(target("bkt.s3.us-east-1.amazonaws.com", "/"), None);
+    }
+}
+
+#[cfg(test)]
+mod waiter_put_ttl_tests {
+    use super::*;
+    use crate::cache_types::{CompressionInfo, NewCacheMetadata, ObjectMetadata};
+
+    fn staged(write_cache_expires_at: std::time::SystemTime) -> NewCacheMetadata {
+        let now = std::time::SystemTime::now();
+        NewCacheMetadata {
+            cache_key: "bucket/staged".to_string(),
+            object_metadata: ObjectMetadata {
+                etag: "\"staged\"".to_string(),
+                last_modified: "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
+                content_length: 10,
+                is_write_cached: true,
+                write_cache_expires_at: Some(write_cache_expires_at),
+                ..Default::default()
+            },
+            ranges: Vec::new(),
+            created_at: now,
+            expires_at: now + Duration::from_secs(3600),
+            compression_info: CompressionInfo::default(),
+            head_expires_at: None,
+            head_last_accessed: None,
+            head_access_count: 0,
+            head_cached_at: None,
+            last_validated_at: None,
+            write_expired_at: None,
+        }
+    }
+
+    /// A coalesced waiter whose revalidation failed is not served a staged entry past
+    /// `put_ttl`, though it is inside `get_ttl`. Red on the verdict that tested `get_ttl` and
+    /// write expiry only. Control: the same entry inside `put_ttl` is served.
+    #[test]
+    fn a_waiter_is_not_served_a_staged_entry_past_put_ttl() {
+        let resolved = crate::bucket_settings::ResolvedSettings {
+            get_ttl: Duration::from_secs(3600),
+            ..Default::default()
+        };
+        let now = std::time::SystemTime::now();
+        let past = staged(now - Duration::from_secs(1));
+        let inside = staged(now + Duration::from_secs(3600));
+        assert_eq!(
+            (
+                HttpProxy::waiter_may_serve_stale_on_error(&resolved, Some(&past)),
+                HttpProxy::waiter_may_serve_stale_on_error(&resolved, Some(&inside)),
+            ),
+            (false, true),
+            "(staged entry past put_ttl, staged entry inside put_ttl)"
         );
     }
 }

@@ -202,16 +202,16 @@ t70_meta_count() {
     n=$(find_cache_meta "$1" | grep -c . || true)
     echo "${n:-0}"
 }
-# t70_wait_meta FRAGMENT... — waits until every fragment has a .meta; prints OK or the missing ones.
-# One walk of the bucket's metadata tree per poll (find_cache_meta walks the whole bucket).
+# t70_wait_meta KEY... — waits until every object key has a .meta; prints OK or the missing ones. Each KEY is the object's
+# whole key as its cache key spells it (dv_meta_seen looks that exact path up), never a prefix. One lookup per key per
+# poll, never a walk of the bucket's tree.
 t70_wait_meta() {
-    local deadline missing f list
+    local deadline missing f
     deadline=$(( $(date +%s) + T70_META_BOUND ))
     while true; do
         missing=""
-        list=$(find_cache_meta "${T70_PREFIX}/")
         for f in "$@"; do
-            grep -qF "$(scoped_key_pattern "$f")" <<< "$list" || missing="${missing} ${f}"
+            [[ -n "$(dv_meta_seen "$f")" ]] || missing="${missing} ${f}"
         done
         [[ -z "$missing" ]] && { echo OK; return 0; }
         (( $(date +%s) >= deadline )) && { echo "MISSING${missing}"; return 0; }
